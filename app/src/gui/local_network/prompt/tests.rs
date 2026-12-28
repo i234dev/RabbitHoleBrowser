@@ -18,7 +18,7 @@ fn browser(name: &str) -> (App, u64) {
 
 fn ask(app: &mut App, tab: u64, epoch: u64, token: u64, space: AddressSpace) -> Receiver<bool> {
     let (reply, result) = channel();
-    let q = Question { token, origin: ORIGIN.into(), space, started: Instant::now(), cancel: None, reply };
+    let q = Question { token, origin: ORIGIN.into(), space, started: Instant::now(), scope: PermissionScope::default(), reply };
     let msg = FromContent::NetworkAccess(Message::Ask(q));
     assert!(!crate::gui::ipc::codec::crosses_process(&msg));
     app.on_content(None, tab, epoch, msg);
@@ -91,9 +91,9 @@ fn dismissed_expired_cancelled_and_unowned_questions_never_create_a_decision() {
     never(expired);
     let cancelled = ask(&mut app, id, 7, 6, Local);
     settle(&mut app);
-    let token = CancelToken::new();
+    let token = rabbithole_engine::net::CancelToken::new();
     token.cancel();
-    app.network_prompt.as_mut().unwrap().waiters[0].cancel = Some(token);
+    app.network_prompt.as_mut().unwrap().waiters[0].scope.request = Some(token);
     app.choose_network(2);
     never(cancelled);
     let abandoned = ask(&mut app, id, 7, 7, Local);
@@ -111,10 +111,10 @@ fn a_silent_check_never_opens_a_prompt_and_a_lost_receiver_is_a_no() {
         tab: id, epoch: 7, decisions: app.network_permissions.clone(),
         sink: Arc::new(move |_, _, message| { drop(message); tx.send(()).unwrap(); }),
     };
-    assert!(!gate.allows(ORIGIN, Local, false, None));
-    assert!(!gate.allows("http://insecure.test", Local, true, None));
+    assert!(!gate.allows(ORIGIN, Local, false, &PermissionScope::default()));
+    assert!(!gate.allows("http://insecure.test", Local, true, &PermissionScope::default()));
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
-    assert!(!gate.allows(ORIGIN, Local, true, None));
+    assert!(!gate.allows(ORIGIN, Local, true, &PermissionScope::default()));
     assert_eq!(rx.try_recv(), Ok(()));
     assert!(app.network_permissions.list().is_empty());
 }

@@ -9,7 +9,7 @@ fn url(text: &str) -> Url { Url::parse_absolute(text).unwrap() }
 struct Grants(AtomicBool);
 
 impl Permission for Grants {
-    fn allows(&self, origin: &str, space: AddressSpace, _: bool, _: Option<&crate::CancelToken>) -> bool {
+    fn allows(&self, origin: &str, space: AddressSpace, _: bool, _: &crate::local_network::PermissionScope) -> bool {
         origin == "https://page.test" && space == AddressSpace::Local && self.0.load(SeqCst)
     }
 }

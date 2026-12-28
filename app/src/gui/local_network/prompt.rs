@@ -6,7 +6,7 @@ use crate::gui::chrome::{draw_centered, pal};
 use crate::gui::content::{FromContent, Sink};
 use crate::gui::App;
 use rabbithole_engine::gfx::Rect;
-use rabbithole_engine::net::{local_network::Permission, CancelToken};
+use rabbithole_engine::net::local_network::{Permission, PermissionScope};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -23,13 +23,13 @@ pub struct Question {
     origin: String,
     space: AddressSpace,
     started: Instant,
-    cancel: Option<CancelToken>,
+    scope: PermissionScope,
     reply: Sender<bool>,
 }
 
 impl Question {
     fn live(&self) -> bool {
-        self.started.elapsed() < WAIT && !self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+        self.started.elapsed() < WAIT && !self.scope.is_cancelled()
     }
 }
 
@@ -48,8 +48,8 @@ struct Asker {
 }
 
 impl Permission for Asker {
-    fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, cancel: Option<&CancelToken>) -> bool {
-        if space == AddressSpace::Public || origin_url(origin).is_none() || cancel.is_some_and(CancelToken::is_cancelled) {
+    fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool {
+        if space == AddressSpace::Public || origin_url(origin).is_none() || scope.is_cancelled() {
             return false;
         }
         if let Some(known) = self.decisions.get(origin, space) { return known; }
@@ -58,17 +58,17 @@ impl Permission for Asker {
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = channel();
         let started = Instant::now();
-        let question = Question { token, origin: origin.to_owned(), space, started, cancel: cancel.cloned(), reply };
+        let question = Question { token, origin: origin.to_owned(), space, started, scope: scope.clone(), reply };
         let send = |m| (self.sink)(self.tab, self.epoch, FromContent::NetworkAccess(m));
         send(Message::Ask(question));
         loop {
             let left = WAIT.saturating_sub(started.elapsed());
-            if left.is_zero() || cancel.is_some_and(CancelToken::is_cancelled) {
+            if left.is_zero() || scope.is_cancelled() {
                 send(Message::Gone(token));
                 return false;
             }
             match answer.recv_timeout(left.min(Duration::from_millis(100))) {
-                Ok(allowed) => return allowed && !cancel.is_some_and(CancelToken::is_cancelled),
+                Ok(allowed) => return allowed && !scope.is_cancelled(),
                 Err(RecvTimeoutError::Disconnected) => return false,
                 Err(RecvTimeoutError::Timeout) => {}
             }

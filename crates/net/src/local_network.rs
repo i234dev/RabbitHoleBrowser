@@ -5,7 +5,7 @@
 use crate::client::CancelToken;
 use crate::{Initiator, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 /// The peer that supplied the response determines its address space.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -65,12 +65,27 @@ pub fn declared_local(url: &Url) -> bool {
     host.ends_with(".local") || literal.is_ok_and(|ip| AddressSpace::of(ip) == AddressSpace::Local)
 }
 
+/// A question may wait for the user while the frame navigates, even to
+/// the same origin. It must not keep the previous document alive.
+#[derive(Clone, Debug, Default)]
+pub struct PermissionScope {
+    pub request: Option<CancelToken>,
+    document: Option<Weak<Document>>,
+}
+
+impl PermissionScope {
+    pub fn is_cancelled(&self) -> bool {
+        self.request.as_ref().is_some_and(CancelToken::is_cancelled)
+            || self.document.as_ref().is_some_and(|doc| doc.strong_count() == 0)
+    }
+}
+
 /// A request for permission, produced in the browser after resolution.
 /// The renderer never supplies the stored decision or the address space.
 pub trait Permission: Send + Sync {
     /// Speculation and retries after a grant can only consult existing
     /// decisions. The implementation must fail closed on cancellation.
-    fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, cancel: Option<&CancelToken>) -> bool;
+    fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool;
 }
 
 #[derive(Clone, Debug)]
@@ -85,7 +100,7 @@ struct Document {
 /// (including worker loaders). Each frame receives its own document cell.
 #[derive(Clone, Default)]
 pub struct LocalNetwork {
-    document: Arc<RwLock<Option<Document>>>,
+    document: Arc<RwLock<Option<Arc<Document>>>>,
     permission: Option<Arc<dyn Permission>>,
 }
 
@@ -104,7 +119,7 @@ impl LocalNetwork {
     /// Its own response must never replace that of the parent.
     pub fn child(&self) -> Self {
         Self {
-            document: Arc::new(RwLock::new(self.current())),
+            document: Arc::new(RwLock::new(self.current().map(Arc::new))),
             permission: self.permission.clone(),
         }
     }
@@ -112,12 +127,12 @@ impl LocalNetwork {
     /// A new renderer starts the first navigation on behalf of the
     /// previous document. Keep the receiver's own prompt and lifetime.
     pub fn inherit(&self, parent: &Self) {
-        let source = parent.current();
+        let source = parent.current().map(Arc::new);
         *self.document.write().unwrap_or_else(|e| e.into_inner()) = source;
     }
 
     fn current(&self) -> Option<Document> {
-        self.document.read().ok()?.clone()
+        self.document.read().ok()?.as_deref().cloned()
     }
 
     pub fn represents(&self, client: &Initiator) -> bool {
@@ -134,7 +149,7 @@ impl LocalNetwork {
             local: local && url.scheme == "https",
             loopback: loopback && url.scheme == "https",
         });
-        *self.document.write().unwrap_or_else(|e| e.into_inner()) = doc;
+        *self.document.write().unwrap_or_else(|e| e.into_inner()) = doc.map(Arc::new);
     }
 
     pub fn forget_document(&self) {
@@ -144,20 +159,26 @@ impl LocalNetwork {
     /// Bind permissions to the origin that the browser actually loaded.
     /// Only a browser-issued navigation may speak on behalf of the user.
     pub(crate) fn request(&self, client: &Initiator, navigation: bool, cancel: Option<&CancelToken>) -> Check {
+        let mut scope = PermissionScope { request: cancel.cloned(), document: None };
         let source = match client {
             Initiator::Browser if navigation => Source::User,
             Initiator::Opaque(Some(u)) if navigation && Initiator::is_browser_page(u) => Source::User,
-            Initiator::Page(url) => match self.current().filter(|d| d.origin == url.origin()) {
-                Some(doc) if doc.space != AddressSpace::Public => Source::Local,
-                Some(doc) => Source::Web(doc),
-                None => Source::Unknown,
-            },
+            Initiator::Page(url) => {
+                let current = self.document.read().ok();
+                match current.as_deref().and_then(Option::as_ref).filter(|d| d.origin == url.origin()) {
+                    Some(doc) => {
+                        scope.document = Some(Arc::downgrade(doc));
+                        if doc.space == AddressSpace::Public { Source::Web((**doc).clone()) } else { Source::Local }
+                    }
+                    None => Source::Unknown,
+                }
+            }
             _ => Source::Unknown,
         };
         Check {
             source,
             permission: self.permission.clone(),
-            cancel: cancel.cloned(),
+            scope,
             may_prompt: true,
             expected: None,
         }
@@ -178,7 +199,7 @@ enum Source {
 pub(crate) struct Check {
     source: Source,
     permission: Option<Arc<dyn Permission>>,
-    cancel: Option<CancelToken>,
+    scope: PermissionScope,
     may_prompt: bool,
     expected: Option<AddressSpace>,
 }
@@ -218,19 +239,20 @@ impl Check {
     }
 
     pub(crate) fn allows(&self, ip: IpAddr) -> bool {
-        if !self.matches(ip) || self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        if !self.matches(ip) || self.scope.request.as_ref().is_some_and(CancelToken::is_cancelled) {
             return false;
         }
         let space = AddressSpace::of(ip);
         if space == AddressSpace::Public { return true; }
+        if self.scope.is_cancelled() { return false; }
         match &self.source {
             Source::User | Source::Local => true,
             Source::Unknown => false,
             Source::Web(doc) => {
                 let allowed = if space == AddressSpace::Local { doc.local } else { doc.loopback };
                 allowed && self.permission.as_ref().is_some_and(|p| {
-                    p.allows(&doc.origin, space, self.may_prompt, self.cancel.as_ref())
-                })
+                    p.allows(&doc.origin, space, self.may_prompt, &self.scope)
+                }) && !self.scope.is_cancelled()
             }
         }
     }
@@ -279,7 +301,7 @@ mod tests {
 
     struct Grant(AtomicBool);
     impl Permission for Grant {
-        fn allows(&self, origin: &str, space: AddressSpace, _: bool, _: Option<&CancelToken>) -> bool {
+        fn allows(&self, origin: &str, space: AddressSpace, _: bool, _: &PermissionScope) -> bool {
             origin == "https://page.test" && space == Local && self.0.load(SeqCst)
         }
     }
@@ -306,8 +328,38 @@ mod tests {
         frame.delivered(&page, Some(ip("192.0.2.1")), true, true);
         assert!(!frame.request(&Initiator::of(&page), false, None).allows(target));
         assert!(check().allows(target));
+        let local = check();
         policy.forget_document();
         assert!(!check().allows(target));
+        assert!(!local.allows(target));
+    }
+
+    #[test]
+    fn permission_answer_cannot_outlive_a_same_origin_document_replacement() {
+        struct Replace(RwLock<Option<LocalNetwork>>);
+        impl Permission for Replace {
+            fn allows(&self, _: &str, _: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool {
+                assert!(may_prompt && !scope.is_cancelled());
+                let tab = self.0.write().unwrap().take().unwrap();
+                tab.delivered(&url("https://page.test/reload"), Some(ip("192.0.2.3")), true, true);
+                assert!(scope.is_cancelled());
+                true
+            }
+        }
+        let asker = Arc::new(Replace(RwLock::new(None)));
+        let tab = LocalNetwork::new(asker.clone());
+        *asker.0.write().unwrap() = Some(tab.clone());
+        let page = url("https://page.test/");
+        tab.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        let frame = tab.child();
+        let other = LocalNetwork::default();
+        other.inherit(&tab);
+        let request = tab.request(&Initiator::of(&page), false, None);
+        assert!(!request.allows(ip("192.168.1.1")));
+        assert!(request.scope.is_cancelled());
+        assert!(request.allows(ip("192.0.2.1"))); // Public keepalive.
+        assert!(frame.represents(&Initiator::of(&page)));
+        assert!(other.represents(&Initiator::of(&page)));
     }
 
     #[test]
@@ -334,7 +386,7 @@ mod tests {
     fn no_insecure_or_undelegated_prompt_and_no_guessing_from_the_name() {
         struct NoPrompt;
         impl Permission for NoPrompt {
-            fn allows(&self, _: &str, _: AddressSpace, _: bool, _: Option<&CancelToken>) -> bool {
+            fn allows(&self, _: &str, _: AddressSpace, _: bool, _: &PermissionScope) -> bool {
                 panic!("unexpected permission request")
             }
         }

@@ -7274,6 +7274,35 @@ pub(crate) mod tests {
         (entry, rx)
     }
 
+    #[test]
+    fn a_shared_renderer_does_not_inherit_the_first_tabs_local_network_authority() {
+        use rabbithole_engine::net::local_network::LocalNetwork;
+        let (mut cfg, _) = cfg_with_jar();
+        let page = u("https://page.test/");
+        let other = u("https://page.test:9443/");
+        let first = LocalNetwork::default();
+        first.delivered(&page, Some("10.0.0.1".parse().unwrap()), false, false);
+        cfg.loader.fetcher.local_network = Some(first);
+        let (process, end) = rig(&["https://page.test"], true, &cfg);
+        let _one = rig_tab(&process, 1, 7, &cfg, &page.to_string());
+        let second = LocalNetwork::default();
+        second.delivered(&other, Some("192.0.2.2".parse().unwrap()), true, true);
+        cfg.loader.fetcher.local_network = Some(second);
+        let _two = rig_tab(&process, 2, 8, &cfg, &other.to_string());
+
+        let network = |tab, epoch| {
+            lock(&process.net_tabs).insert(1, (tab, epoch));
+            let owner = process.take_net_tab(1);
+            process.fetcher_for(owner.as_deref(), false).local_network.unwrap()
+        };
+        assert!(network(1, 7).represents(&Initiator::of(&page)));
+        assert!(!network(2, 8).represents(&Initiator::of(&page)));
+        assert!(network(2, 8).represents(&Initiator::of(&other)));
+        assert!(!network(1, 8).represents(&Initiator::of(&page)));
+        assert!(!process.fetcher_for(None, true).local_network.unwrap().represents(&Initiator::of(&page)));
+        end.shutdown();
+    }
+
     /// The names that lead to this machine in the tests of this program: they
     /// can be set once only.
     pub(crate) fn test_hosts() {
