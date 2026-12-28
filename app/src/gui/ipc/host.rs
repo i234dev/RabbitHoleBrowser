@@ -607,9 +607,9 @@ struct NetStream {
     /// The tab the request belongs to, when the renderer named one the
     /// process has.
     tab: Option<Arc<TabEntryRef>>,
-    /// HTTP requests normally end with their tab. Keepalive and beacon
-    /// requests can outlive it. WebSockets have their own close protocol.
-    cancel_on_close: bool,
+    /// Keepalive and beacon requests can outlive a tab. An opening
+    /// WebSocket is cancelled with it until it has its own close protocol.
+    cancel_on_close: AtomicBool,
 }
 
 /// A tab of the process, by id.
@@ -630,7 +630,7 @@ struct NetState {
 
 impl NetStream {
     fn new(tab: Option<Arc<TabEntryRef>>, cancel_on_close: bool) -> NetStream {
-        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0), tab, cancel_on_close }
+        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0), tab, cancel_on_close: AtomicBool::new(cancel_on_close) }
     }
 
     /// Stop the stream: wake its thread and abort the transfer.
@@ -754,7 +754,7 @@ impl Process {
     /// Other tabs may be using the same process, even the same connection.
     fn cancel_tab_requests(&self, tab: u64, epoch: u64) {
         let streams: Vec<_> = lock(&self.streams).values().filter(|s| {
-            s.cancel_on_close && s.tab.as_ref().is_some_and(|t| (t.tab, t.epoch) == (tab, epoch))
+            s.cancel_on_close.load(Ordering::SeqCst) && s.tab.as_ref().is_some_and(|t| (t.tab, t.epoch) == (tab, epoch))
         }).cloned().collect();
         for stream in streams { stream.cancel(); }
     }
@@ -764,7 +764,7 @@ impl Process {
     fn wake_streams(&self) {
         let streams: Vec<_> = lock(&self.streams).values().cloned().collect();
         for stream in streams {
-            if stream.cancel_on_close {
+            if stream.cancel_on_close.load(Ordering::SeqCst) {
                 stream.cancel();
                 continue;
             }
@@ -2589,7 +2589,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
-    if stream.cancel_on_close && process.closing.load(Ordering::SeqCst) {
+    if stream.cancel_on_close.load(Ordering::SeqCst) && process.closing.load(Ordering::SeqCst) {
         return fail(FetchError::Other("tab closed".into()));
     }
     let tab = stream.tab.clone();
@@ -2805,7 +2805,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
 
 /// `WsConnect`: the handshake and the socket pump on threads of their own.
 fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Initiator) {
-    let Some(stream) = process.open_stream(id, None, false) else {
+    let Some(stream) = process.open_stream(id, None, true) else {
         process.refuse("websocket", "too many streams in flight or a reused id");
         process.send(&ToRenderer::WsOpen { id, result: Err("too many connections in flight".into()) });
         return;
@@ -2845,7 +2845,13 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
     }
     let tab = stream.tab.clone();
     let fetcher = process.fetcher_for(tab.as_deref(), credentials);
-    let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, &initiator) {
+    let token = CancelToken::new();
+    let opening = token.clone();
+    *lock(&stream.abort) = Some(Box::new(move || opening.cancel()));
+    if process.closing.load(Ordering::SeqCst) || lock(&stream.state).cancelled {
+        return fail("WebSocket closed".into());
+    }
+    let socket = match (LocalNetworkBroker { fetcher }).websocket_connect_cancellable(&url, &protocols, &initiator, &token) {
         Ok(socket) => socket,
         Err(e) => {
             if let Some(t) = &tab {
@@ -2861,6 +2867,7 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
         *lock(&stream.abort) = Some(Box::new(move || closer.shutdown()));
         *lock(&stream.ws_tx) = Some(tx);
     }
+    stream.cancel_on_close.store(false, Ordering::SeqCst);
     if lock(&stream.state).cancelled {
         writer.shutdown();
         return;

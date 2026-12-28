@@ -97,6 +97,15 @@ pub trait NetworkBroker: Send + Sync {
     /// the message for the script's `error` event.
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String>;
 
+    /// As above, with cancellation while the browser is waiting for a
+    /// permission decision. Simple embedders need only implement the former.
+    fn websocket_connect_cancellable(
+        &self, url: &Url, protocols: &[String], client: &crate::Initiator, cancel: &crate::CancelToken,
+    ) -> Result<BrokeredSocket, String> {
+        if cancel.is_cancelled() { return Err("WebSocket closed".into()); }
+        self.websocket_connect(url, protocols, client)
+    }
+
     /// Connect ahead of the requests of a document of `client` (see
     /// [`Fetcher::preconnect`]). Only a hint: by default nothing happens.
     fn preconnect(&self, _url: &Url, _client: &crate::Initiator) {}
@@ -145,8 +154,14 @@ impl NetworkBroker for LocalNetworkBroker {
     }
 
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String> {
+        self.websocket_connect_cancellable(url, protocols, client, &crate::CancelToken::new())
+    }
+
+    fn websocket_connect_cancellable(
+        &self, url: &Url, protocols: &[String], client: &crate::Initiator, cancel: &crate::CancelToken,
+    ) -> Result<BrokeredSocket, String> {
         let _browser = transport::browser_side();
-        crate::websocket::connect_raw(&self.fetcher, url, protocols, client)
+        crate::websocket::connect_raw(&self.fetcher, url, protocols, client, cancel)
     }
 
     fn preconnect(&self, url: &Url, client: &crate::Initiator) {

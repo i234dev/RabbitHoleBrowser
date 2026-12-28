@@ -27,7 +27,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
+use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CancelToken, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
 use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
 use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
 
@@ -868,6 +868,13 @@ impl NetworkBroker for RemoteNetworkBroker {
     }
 
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
+        self.websocket_connect_cancellable(url, protocols, client, &CancelToken::new())
+    }
+
+    fn websocket_connect_cancellable(
+        &self, url: &Url, protocols: &[String], client: &rabbithole_engine::net::Initiator, cancel: &CancelToken,
+    ) -> Result<BrokeredSocket, String> {
+        if cancel.is_cancelled() { return Err("WebSocket closed".into()); }
         let id = self.net.next_id();
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
         lock(&self.net.sockets).insert(id, socket.clone());
@@ -876,9 +883,17 @@ impl NetworkBroker for RemoteNetworkBroker {
         }
         self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: client.clone() });
         let opened = {
+            // Queue WsClose after WsConnect even if the script already
+            // closed its socket while this thread was starting.
+            let wake = socket.clone();
+            let _waiting = cancel.on_cancel(move || {
+                drop(lock(&wake.state));
+                wake.cv.notify_all();
+            });
             let deadline = std::time::Instant::now() + WS_OPEN_TIMEOUT;
             let mut state = lock(&socket.state);
             loop {
+                if cancel.is_cancelled() { break None; }
                 if let Some(open) = state.open.take() {
                     break Some(open);
                 }
@@ -895,6 +910,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             None => {
                 lock(&self.net.sockets).remove(&id);
                 self.net.out.send(&ToBrowser::WsClose { id });
+                if cancel.is_cancelled() { return Err("WebSocket closed".into()); }
                 return Err("WebSocket opening handshake timed out".into());
             }
         };
@@ -2675,6 +2691,27 @@ mod self_check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_websocket_waiting_for_permission_cancels_the_browser_handshake() {
+        use rabbithole_engine::net::{Initiator, WebSocket, WsEvent};
+        let (browser, end) = Channel::pair().unwrap();
+        let (net, rpc) = connect_for_tests(Arc::new(end));
+        let fetcher = tab_fetcher_for_tests(&net, &rpc, 10, 7);
+        let target = Url::parse_absolute("ws://device.local/").unwrap();
+        let page = Url::parse_absolute("https://page.test/").unwrap();
+        let ws = WebSocket::connect(&fetcher, &target, &[], &Initiator::of(&page), None).unwrap();
+        let read = || from_bytes::<ToBrowser>(&browser.recv().unwrap().unwrap().payload).unwrap();
+        let ToBrowser::NetTab { id, tab: 10, epoch: 7 } = read() else { panic!("missing owner") };
+        assert!(matches!(read(), ToBrowser::WsConnect { id: opening, .. } if opening == id));
+        ws.close(None, "").unwrap();
+        let limit = Duration::from_secs(5);
+        assert!(matches!(ws.next_event(limit), Some(WsEvent::Error(_))));
+        assert!(matches!(ws.next_event(limit), Some(WsEvent::Close { code: 1006, .. })));
+        assert!(matches!(read(), ToBrowser::WsClose { id: closed } if closed == id));
+        assert!(lock(&net.sockets).is_empty());
+        browser.shutdown();
+    }
 
     #[test]
     fn indexed_db_calls_wake_on_disconnect() {
