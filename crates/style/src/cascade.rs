@@ -474,18 +474,22 @@ impl RuleIndex {
         // when matching, including in shadow trees.
         static QUIRKS: OnceLock<Stylesheet> = OnceLock::new();
         let layers = HashMap::new();
-        self.add_sheet(rules, true, None, &layers, 0, None);
+        self.add_sheet(rules.iter().map(|&r| (r, None)), true, &layers, 0, None);
         let start = self.rules.len();
         let mut extra = Vec::new();
         QUIRKS.get_or_init(|| parse_stylesheet(crate::ua::QUIRKS_CSS)).active_rules(env, &mut extra);
-        self.add_sheet(&extra, true, None, &layers, 0, None);
+        self.add_sheet(extra.into_iter().map(|r| (r, None)), true, &layers, 0, None);
         for rule in &mut self.rules[start..] {
             rule.quirks_only = true;
         }
     }
 
-    fn add_sheet(&mut self, rules: &[&StyleRule], is_ua: bool, base: Option<Rc<str>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize, implicit_scope: Option<NodeId>) {
-        for rule in rules {
+    fn add_sheet<'a>(&mut self, rules: impl IntoIterator<Item = (&'a StyleRule, Option<&'a str>)>, is_ua: bool, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize, implicit_scope: Option<NodeId>) {
+        let mut base: Option<Rc<str>> = None;
+        for (rule, source) in rules {
+            if base.as_deref() != source {
+                base = source.map(Rc::from);
+            }
             let layer = rule.layer.as_ref().and_then(|l| layers.get(&layer_key(l, sheet)).copied()).unwrap_or(0);
             let decls = rule.declarations.clone();
             let uses_attr = rule.flags & rabbithole_css::RULE_USES_ATTR != 0;
@@ -715,7 +719,7 @@ impl ScopeIndex {
             if sheet.shadow_scopes.is_empty() {
                 doc_rules.push((sheet.rules.clone(), sheet.base_url.clone()));
                 let (rules, functions) = active_author_rules(sheet, env);
-                doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &layers, sheet_no(author, sheet), sheet.implicit_scope);
+                doc.add_sheet(rules, false, &layers, sheet_no(author, sheet), sheet.implicit_scope);
                 doc.add_functions(functions, &layers, sheet_no(author, sheet));
                 doc_sources.push(sheet.source_id);
             }
@@ -770,7 +774,7 @@ impl ScopeIndex {
         fn flatten<'a>(rules: &'a [Rule], env: &MediaEnv, base: Option<&'a str>, out: &mut Flat<'a>) {
             for rule in rules {
                 match rule {
-                    Rule::Media { query, rules } if query.evaluate(env) => flatten(rules, env, base, out),
+                    Rule::Media { query, rules, import_base } if query.evaluate(env) => flatten(rules, env, import_base.as_deref().or(base), out),
                     Rule::Supports { matches: true, rules } => flatten(rules, env, base, out),
                     Rule::Media { .. } | Rule::Supports { .. } => {}
                     other => out.push((other, base)),
@@ -856,7 +860,7 @@ impl ScopeIndex {
             let first_new = self.doc.rules.len();
             for sheet in doc_sheets.iter().skip(self.doc_sources.len()) {
                 let (rules, _) = active_author_rules(sheet, env);
-                self.doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &HashMap::new(), sheet_no(author, sheet), sheet.implicit_scope);
+                self.doc.add_sheet(rules, false, &HashMap::new(), sheet_no(author, sheet), sheet.implicit_scope);
                 self.doc_rules.push((sheet.rules.clone(), sheet.base_url.clone()));
             }
             self.doc_sources = new_sources;
@@ -907,7 +911,7 @@ impl ScopeIndex {
                         .iter()
                         .map(|&i| {
                             let (rules, functions) = active_author_rules(&author[i], env);
-                            for r in &rules {
+                            for (r, _) in &rules {
                                 if let Some(l) = &r.layer {
                                     appearance.push(layer_key(l, i));
                                 }
@@ -918,7 +922,7 @@ impl ScopeIndex {
                     let layers = rabbithole_css::rank_layers(appearance);
                     ix.add_ua_rules(&ua_rules, env);
                     for (&i, (rules, functions)) in list.iter().zip(sheet_rules) {
-                        ix.add_sheet(&rules, false, author[i].base_url.as_deref().map(Rc::from), &layers, i, author[i].implicit_scope);
+                        ix.add_sheet(rules, false, &layers, i, author[i].implicit_scope);
                         ix.add_functions(functions, &layers, i);
                     }
                     self.shadow.push(ix);
@@ -969,11 +973,11 @@ impl ScopeIndex {
     }
 }
 
-fn active_author_rules<'a>(sheet: &'a Stylesheet, env: &MediaEnv) -> (Vec<&'a StyleRule>, Vec<&'a std::sync::Arc<FunctionRule>>) {
+fn active_author_rules<'a>(sheet: &'a Stylesheet, env: &MediaEnv) -> (Vec<(&'a StyleRule, Option<&'a str>)>, Vec<&'a std::sync::Arc<FunctionRule>>) {
     let mut styles = Vec::new();
     let mut functions = Vec::new();
-    sheet.visit_active_rules(env, &mut |rule| match rule {
-        Rule::Style(style) => styles.push(style),
+    sheet.visit_active_rules_with_base(env, &mut |rule, base| match rule {
+        Rule::Style(style) => styles.push((style, base)),
         Rule::Function(function) => functions.push(function),
         _ => {}
     });
@@ -3198,15 +3202,13 @@ pub fn apply_over_resolving(
 pub(crate) fn collect_font_faces(author: &[Stylesheet], env: &MediaEnv, opts: &StyleOptions) -> Vec<FontFace> {
     let mut out = Vec::new();
     for sheet in author {
-        let mut faces = Vec::new();
-        sheet.font_faces(env, &mut faces);
-        let base = sheet.base_url.as_deref().unwrap_or(opts.document_base);
-        for decls in faces {
-            if let Some(mut f) = parse_font_face(decls, base, opts) {
+        sheet.visit_active_rules_with_base(env, &mut |rule, base| {
+            let Rule::FontFace(decls) = rule else { return };
+            if let Some(mut f) = parse_font_face(decls, base.unwrap_or(opts.document_base), opts) {
                 f.from_script = sheet.from_script();
                 out.push(f);
             }
-        }
+        });
     }
     out
 }

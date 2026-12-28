@@ -2202,16 +2202,16 @@ impl Loader {
                     let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
                     imported.base_url = Some(url.to_string());
                     self.resolve_imports(&mut imported, &url, depth + 1, env, request.render_blocking, quirks);
-                    // Nested sheets keep their own base URL through a
-                    // wrapper sheet: flatten rules but url() values were
-                    // not rewritten, so remember the base per rule group.
-                    let mut imported_rules = rebase_rules(Arc::unwrap_or_clone(imported.rules), &url.to_string());
+                    // Preserve the declaring sheet, not just resolved URL
+                    // strings: the source of a referrer is this sheet.
+                    let import_base = imported.base_url.map(String::into_boxed_str);
+                    let mut imported_rules = Arc::unwrap_or_clone(imported.rules);
                     if let Some(name) = &layer {
                         let (declaration, rules) = rabbithole_css::import_into_layer(imported_rules, name);
                         new_rules.push(declaration);
                         imported_rules = rules;
                     }
-                    new_rules.push(Rule::Media { query, rules: imported_rules });
+                    new_rules.push(Rule::Media { query, import_base, rules: imported_rules });
                 }
                 continue;
             }
@@ -5207,7 +5207,9 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
                         out.push(Rule::Style(rabbithole_css::StyleRule { selectors: Default::default(), declarations: Default::default(), layer: sr.layer.clone(), container: None, scopes: None, flags: 0 }));
                     }
                 }
-                Rule::Media { query, rules } => out.push(Rule::Media { query: query.clone(), rules: filter(rules, vars, keep) }),
+                Rule::Media { query, rules, import_base } => out.push(Rule::Media {
+                    query: query.clone(), rules: filter(rules, vars, keep), import_base: import_base.clone(),
+                }),
                 Rule::Supports { matches, rules } => out.push(Rule::Supports { matches: *matches, rules: filter(rules, vars, keep) }),
                 Rule::Keyframes { .. } => {}
                 other => out.push(other.clone()),
@@ -5226,7 +5228,7 @@ fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
         None => sheet,
         Some(m) => Stylesheet {
             base_url: sheet.base_url.clone(),
-            rules: Arc::new(vec![Rule::Media { query: parse_media_query(m), rules: Arc::unwrap_or_clone(sheet.rules) }]),
+            rules: Arc::new(vec![Rule::Media { import_base: None, query: parse_media_query(m), rules: Arc::unwrap_or_clone(sheet.rules) }]),
             shadow_scopes: sheet.shadow_scopes,
             source_id: sheet.source_id,
             implicit_scope: sheet.implicit_scope,
@@ -5234,59 +5236,6 @@ fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
     }
 }
 
-/// Imported sheets live inside the importing sheet, but their `url()`
-/// values must resolve against their own location: rewrite relative URLs
-/// in declarations to absolute ones.
-fn rebase_rules(rules: Vec<Rule>, base: &str) -> Vec<Rule> {
-    use rabbithole_css::Token;
-    fn rewrite(decls: &mut [rabbithole_css::Declaration], base: &str) {
-        for d in decls {
-            let mut i = 0;
-            while i < d.value.len() {
-                match &d.value[i] {
-                    // (An empty or fragment-only URL stays as written,
-                    // local to the document: CSS Values 4 §4.5.1.1.)
-                    Token::Url(u) if !u.is_empty() && !u.starts_with('#') => {
-                        if let Some(abs) = resolve_url(base, u) {
-                            d.value[i] = Token::Url(abs);
-                        }
-                    }
-                    Token::Function(f) if f.eq_ignore_ascii_case("url") => {
-                        if let Some(Token::String(s)) = d.value.get(i + 1).filter(|t| !matches!(t, Token::String(s) if s.is_empty() || s.starts_with('#'))) {
-                            if let Some(abs) = resolve_url(base, s) {
-                                d.value[i + 1] = Token::String(abs);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
-    }
-    rules
-        .into_iter()
-        .map(|r| match r {
-            Rule::Style(mut s) => {
-                let mut declarations = s.declarations.to_vec();
-                rewrite(&mut declarations, base);
-                s.declarations = declarations.into();
-                Rule::Style(s)
-            }
-            Rule::Media { query, rules } => Rule::Media { query, rules: rebase_rules(rules, base) },
-            Rule::Supports { matches, rules } => Rule::Supports { matches, rules: rebase_rules(rules, base) },
-            Rule::FontFace(mut d) => {
-                rewrite(&mut d, base);
-                Rule::FontFace(d)
-            }
-            Rule::ColorProfile { name, mut declarations } => {
-                rewrite(&mut declarations, base);
-                Rule::ColorProfile { name, declarations }
-            }
-            other => other,
-        })
-        .collect()
-}
 
 /// Does any element carry an inline event handler (`onclick="..."`)?
 /// Such pages need a script host even without `<script>` elements.

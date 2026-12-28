@@ -232,6 +232,9 @@ pub enum Rule {
     Media {
         query: MediaQuery,
         rules: Vec<Rule>,
+        /// The declaring sheet for a resolved @import group. Ordinary
+        /// @media blocks inherit their enclosing sheet's base.
+        import_base: Option<Box<str>>,
     },
     /// `@import url(...) media;` — the engine resolves and inlines these.
     Import {
@@ -374,17 +377,23 @@ impl Stylesheet {
 
     /// Visit rules inside active global conditional groups, in source order.
     pub fn visit_active_rules<'a>(&'a self, env: &MediaEnv, visit: &mut impl FnMut(&'a Rule)) {
-        fn walk<'a>(rules: &'a [Rule], env: &MediaEnv, visit: &mut impl FnMut(&'a Rule)) {
+        self.visit_active_rules_with_base(env, &mut |rule, _| visit(rule));
+    }
+
+    /// The base of a declaration also names the sheet supplying the
+    /// referrer for its requests, even for an already absolute URL.
+    pub fn visit_active_rules_with_base<'a>(&'a self, env: &MediaEnv, visit: &mut impl FnMut(&'a Rule, Option<&'a str>)) {
+        fn walk<'a>(rules: &'a [Rule], env: &MediaEnv, base: Option<&'a str>, visit: &mut impl FnMut(&'a Rule, Option<&'a str>)) {
             for rule in rules {
                 match rule {
-                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, visit),
-                    Rule::Supports { matches: true, rules } => walk(rules, env, visit),
+                    Rule::Media { query, rules, import_base } if query.evaluate(env) => walk(rules, env, import_base.as_deref().or(base), visit),
+                    Rule::Supports { matches: true, rules } => walk(rules, env, base, visit),
                     Rule::Media { .. } | Rule::Supports { .. } => {}
-                    other => visit(other),
+                    other => visit(other, base),
                 }
             }
         }
-        walk(&self.rules, env, visit);
+        walk(&self.rules, env, self.base_url.as_deref(), visit);
     }
 
     /// All `@font-feature-values` rules (inside active media blocks too):
@@ -394,7 +403,7 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::FontFeatureValues { families, values } => out.push((families, values)),
-                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, out),
+                    Rule::Media { query, rules, .. } if query.evaluate(env) => walk(rules, env, out),
                     Rule::Supports { matches: true, rules } => walk(rules, env, out),
                     _ => {}
                 }
@@ -410,7 +419,7 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::ColorProfile { name, declarations } => out.push((name, declarations)),
-                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, out),
+                    Rule::Media { query, rules, .. } if query.evaluate(env) => walk(rules, env, out),
                     Rule::Supports { matches: true, rules } => walk(rules, env, out),
                     _ => {}
                 }
@@ -425,7 +434,7 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::FontFace(d) => out.push(d),
-                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, out),
+                    Rule::Media { query, rules, .. } if query.evaluate(env) => walk(rules, env, out),
                     Rule::Supports { matches: true, rules } => walk(rules, env, out),
                     _ => {}
                 }
@@ -440,7 +449,7 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::PositionTry { name, declarations } => out.push((name,declarations)),
-                    Rule::Media { query, rules } if query.evaluate(env) => collect(rules,env,out),
+                    Rule::Media { query, rules, .. } if query.evaluate(env) => collect(rules,env,out),
                     Rule::Supports { matches: true, rules } => collect(rules,env,out),
                     _ => {}
                 }
@@ -456,7 +465,7 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::CounterStyle { name, declarations } => out.push((name, declarations)),
-                    Rule::Media { query, rules } if query.evaluate(env) => collect(rules, env, out),
+                    Rule::Media { query, rules, .. } if query.evaluate(env) => collect(rules, env, out),
                     Rule::Supports { matches: true, rules } => collect(rules, env, out),
                     _ => {}
                 }
@@ -502,7 +511,7 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::Property { name, declarations, layer } => out.push((layer.as_ref(), name, declarations)),
-                    Rule::Media { query, rules } if query.evaluate(env) => collect(rules, env, out),
+                    Rule::Media { query, rules, .. } if query.evaluate(env) => collect(rules, env, out),
                     Rule::Supports { matches: true, rules } => collect(rules, env, out),
                     _ => {}
                 }
@@ -525,7 +534,7 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::Keyframes { name, frames, layer } => out.push((layer.as_ref(), (name, frames))),
-                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, out),
+                    Rule::Media { query, rules, .. } if query.evaluate(env) => walk(rules, env, out),
                     Rule::Supports { matches: true, rules } => walk(rules, env, out),
                     _ => {}
                 }
@@ -967,6 +976,7 @@ impl<'a> Parser<'a> {
                                     let mut sub = self.subparser(inner);
                                     rules.push(Rule::Media {
                                         query,
+                                        import_base: None,
                                         rules: if let Some(p) = &parent { sub.parse_style_body(p.clone(), depth + 1) } else { sub.parse_rule_context(false, None, depth + 1) },
                                     });
                                 }

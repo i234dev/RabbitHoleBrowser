@@ -49,6 +49,8 @@ fn serve() -> (String, Hits) {
             };
             let (mime, body) = match path.rsplit('.').next() {
                 Some("css") if path == "/parent.css" => ("text/css", "@import url('nested.css' referrer-policy(unsafe-url));".to_string()),
+                Some("css") if path == "/top.css" => ("text/css", "@import 'sub/inner.css' layer(p);".into()),
+                Some("css") if path == "/sub/inner.css" => ("text/css", "@media screen { #t { background-image: url('a.svg' referrer-policy(unsafe-url)) } }".into()),
                 Some("css") => ("text/css", "#a{margin-left:5px}".to_string()),
                 Some("svg") => ("image/svg+xml", SVG.to_string()),
                 _ => ("text/plain", String::new()),
@@ -232,6 +234,16 @@ fn imports_retain_the_declaring_sheet_and_a_separate_integrity_verdict() {
     let got = engine.eval_in_page(&mut page, "var rules = document.getElementById('s').sheet.cssRules;
         [rules.length, rules[0].styleSheet.cssRules[0].styleSheet.cssRules.length, rules[1].styleSheet.cssRules.length].join()");
     assert!(got.contains("2,1,0"), "{got}");
+}
+
+#[test]
+fn nested_declarations_use_the_inner_sheet_for_resolution_and_referrer() {
+    let (origin, hits) = serve();
+    let (_, page) = open(&origin, "@import 'top.css';");
+    let hits = hits.lock().unwrap();
+    let image = hits.iter().find(|h| h.path == "/sub/a.svg").expect("image relative to inner.css");
+    assert_eq!(image.referer.as_deref(), Some(format!("{origin}/sub/inner.css").as_str()));
+    assert_eq!(page.background_images.len(), 1);
 }
 
 #[test]
