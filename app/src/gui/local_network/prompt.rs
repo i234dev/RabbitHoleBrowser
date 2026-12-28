@@ -49,7 +49,7 @@ struct Asker {
 
 impl Permission for Asker {
     fn decision(&self, origin: &str, space: AddressSpace) -> Option<bool> {
-        self.decisions.get(origin, space)
+        self.decisions.get(origin, space).or_else(|| self.decisions.is_silent(origin).then_some(false))
     }
 
     fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool {
@@ -153,6 +153,8 @@ impl App {
             let _ = q.reply.send(answer);
             return;
         }
+        // (It was on its way when the user put the one before off.)
+        if q.scope.is_put_off(q.space) || self.network_permissions.is_silent(&q.origin) { return; }
         if let Some(p) = &mut self.network_prompt {
             if (p.tab, p.epoch, p.space) == (tab, epoch, q.space) && p.origin == q.origin && p.waiters.len() < MAX_WAITERS {
                 p.waiters.push(q);
@@ -177,8 +179,19 @@ impl App {
         closed
     }
 
+    /// The user puts the question off: no to these requests, and the document
+    /// does not ask it again. (One they never saw is only taken away.)
+    pub(in crate::gui) fn put_off_network_prompt(&mut self) {
+        if let Some(p) = self.network_prompt.as_ref().filter(|p| p.painted.is_some()) {
+            let live: Vec<_> = p.waiters.iter().filter(|w| w.live()).collect();
+            for waiter in &live { waiter.scope.put_off(p.space); }
+            if !live.is_empty() { self.network_permissions.put_off(&p.origin, p.space); }
+        }
+        self.dismiss_network_prompt();
+    }
+
     fn choose_network(&mut self, button: usize) {
-        if button == 0 { self.dismiss_network_prompt(); return; }
+        if button == 0 { return self.put_off_network_prompt(); }
         let Some(p) = &self.network_prompt else { return };
         if !p.settled() || button > 2 { return; }
         let Some(mut p) = self.network_prompt.take() else { return };
@@ -207,11 +220,12 @@ impl App {
             self.dismiss_network_prompt();
             return false;
         }
-        if left {
+        // A press meant for the page must not answer.
+        if left && self.network_prompt.as_ref().is_some_and(Prompt::settled) {
             if let Some(i) = l.buttons.iter().position(|b| b.contains(x, y)) {
                 self.choose_network(i);
             } else if !l.panel.contains(x, y) {
-                self.dismiss_network_prompt();
+                self.put_off_network_prompt();
             }
         }
         true
@@ -221,7 +235,7 @@ impl App {
     pub(in crate::gui) fn network_key(&mut self, key: Option<NamedKey>, shift: bool) {
         let Some(p) = &mut self.network_prompt else { return };
         match key {
-            Some(NamedKey::Escape | NamedKey::BrowserBack) => { self.dismiss_network_prompt(); }
+            Some(NamedKey::Escape | NamedKey::BrowserBack) => self.put_off_network_prompt(),
             Some(NamedKey::Tab) => {
                 p.selected = Some(p.selected.map_or(0, |i| (i + if shift { 2 } else { 1 }) % 3));
                 self.request_redraw();

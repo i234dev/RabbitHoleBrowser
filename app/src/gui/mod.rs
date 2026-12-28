@@ -1718,7 +1718,7 @@ impl App {
     /// Back key or gesture: close the open popup or overlay, else go back
     /// in history, else (Android) send the app to the background.
     pub(crate) fn back_action(&mut self) {
-        if self.dismiss_network_prompt() { return; }
+        if self.network_prompt.is_some() { return self.put_off_network_prompt(); }
         let step = back_step(
             self.page_fullscreen,
             self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some(),
@@ -2257,7 +2257,9 @@ impl App {
         for (host, z) in &self.zoom_levels.levels {
             map.entry(host.clone()).or_insert(pages::SiteData { host: host.clone(), ..Default::default() }).zoom = Some(*z);
         }
-        for (origin, space, allowed) in self.network_permissions.list() {
+        let decided = self.network_permissions.list().into_iter().map(|(origin, space, allowed)| (origin, space, Some(allowed)));
+        let silent = self.network_permissions.silent().into_iter().map(|(origin, space)| (origin, space, None));
+        for (origin, space, allowed) in decided.chain(silent) {
             let Some(url) = Url::parse_absolute(&origin) else { continue };
             let site = map.entry(url.host.clone()).or_insert_with(|| pages::SiteData { host: url.host, ..Default::default() });
             site.network.push((origin, space, allowed));
@@ -2515,6 +2517,14 @@ impl App {
                         match self.network_permissions.reset(&origin, &feature) {
                             Ok(()) => format!("Network permission reset for {origin}"),
                             Err(error) => format!("Could not reset the network permission ({error})"),
+                        }
+                    }
+                    "allow-network" => {
+                        let origin = qv("origin").unwrap_or_default();
+                        let feature = qv("feature").unwrap_or_default();
+                        match self.network_permissions.allow(&origin, &feature) {
+                            Ok(()) => format!("Network permission given to {origin}"),
+                            Err(error) => format!("Could not save the network permission ({error})"),
                         }
                     }
                     "clear-site" => {

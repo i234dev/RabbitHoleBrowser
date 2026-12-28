@@ -5,6 +5,7 @@
 use crate::client::CancelToken;
 use crate::{Initiator, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 /// The peer that supplied the response determines its address space.
@@ -170,6 +171,17 @@ impl PermissionScope {
         self.request.as_ref().is_some_and(CancelToken::is_cancelled)
             || self.document.as_ref().is_some_and(|doc| doc.strong_count() == 0)
     }
+
+    /// The user put the question off: this document does not ask it again.
+    pub fn put_off(&self, space: AddressSpace) {
+        if let Some(doc) = self.document.as_ref().and_then(Weak::upgrade) {
+            doc.put_off.fetch_or(1 << space as u8, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_put_off(&self, space: AddressSpace) -> bool {
+        self.document.as_ref().and_then(Weak::upgrade).is_some_and(|doc| doc.has_put_off(space))
+    }
 }
 
 /// A request for permission, produced in the browser after resolution.
@@ -190,9 +202,16 @@ struct Document {
     space: AddressSpace,
     local: bool,
     loopback: bool,
+    /// The spaces whose question the user put off, one bit each. Shared with
+    /// the blank windows and frames that act for this document.
+    put_off: Arc<AtomicU8>,
 }
 
 impl Document {
+    fn has_put_off(&self, space: AddressSpace) -> bool {
+        self.put_off.load(Ordering::SeqCst) & (1 << space as u8) != 0
+    }
+
     fn restricted(&self, restrictions: Restrictions) -> Self {
         Self {
             local: self.local && !restrictions.deny_local,
@@ -256,13 +275,14 @@ impl LocalNetwork {
     /// Report a decision only for the current document and a feature
     /// enabled by its secure context and policy.
     pub fn decision(&self, origin: &str, target: AddressSpace) -> Option<bool> {
-        let eligible = self.current().is_some_and(|doc| doc.origin == origin && match target {
+        let eligible = |doc: &Document| doc.origin == origin && match target {
             AddressSpace::Public => false,
             AddressSpace::Local => doc.local,
             AddressSpace::Loopback => doc.loopback,
-        });
-        if !eligible { return Some(false); }
+        };
+        let Some(doc) = self.current().filter(eligible) else { return Some(false) };
         self.permission.as_ref().map_or(Some(false), |p| p.decision(origin, target))
+            .or_else(|| doc.has_put_off(target).then_some(false))
     }
 
     /// Called only on a trusted response, after the browser has checked
@@ -274,6 +294,7 @@ impl LocalNetwork {
             space: peer.map(Peer::space).unwrap_or(AddressSpace::Public),
             local: local && url.scheme == "https",
             loopback: loopback && url.scheme == "https",
+            put_off: Arc::default(),
         });
         *self.document.write().unwrap_or_else(|e| e.into_inner()) = doc.map(Arc::new);
     }
@@ -384,7 +405,7 @@ impl Check {
                 // A filtering resolver answers with "no address" for the hosts
                 // it blocks. Nobody serves there: that is no question.
                 let nowhere = matches!(peer, Peer::Address(ip) if ip.to_canonical().is_unspecified());
-                let may_prompt = self.may_prompt && !nowhere;
+                let may_prompt = self.may_prompt && !nowhere && !doc.has_put_off(space);
                 allowed && self.permission.as_ref().is_some_and(|p| {
                     p.allows(&doc.origin, space, may_prompt, &self.scope)
                 }) && !self.scope.is_cancelled()
@@ -402,6 +423,7 @@ impl Check {
                 space: AddressSpace::Public,
                 local: from.scheme == "https",
                 loopback: from.scheme == "https",
+                put_off: Arc::default(),
             });
             return true;
         }
@@ -562,6 +584,36 @@ mod tests {
         // Without a proxy such an answer describes nothing.
         assert!(!Peer::behind_proxy("localhost").still_describes(&url("https://localhost/")));
         assert!(at("127.0.0.1").unwrap().still_describes(&url("https://localhost/")));
+    }
+
+    #[test]
+    fn a_question_put_off_is_not_asked_again_by_the_same_document() {
+        struct Asks(AtomicBool);
+        impl Permission for Asks {
+            fn decision(&self, _: &str, _: AddressSpace) -> Option<bool> { None }
+            fn allows(&self, _: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool {
+                if may_prompt {
+                    self.0.store(true, SeqCst);
+                    scope.put_off(space);
+                }
+                false
+            }
+        }
+        let asks = Arc::new(Asks(AtomicBool::new(false)));
+        let policy = LocalNetwork::new(asks.clone());
+        let page = url("https://page.test/");
+        policy.delivered(&page, at("192.0.2.1"), true, true);
+        let asked = |by: &LocalNetwork, to: &str| {
+            assert!(!by.request(&Initiator::of(&page), false, None).allows(ip(to)));
+            asks.0.swap(false, SeqCst)
+        };
+        assert_eq!(policy.decision("https://page.test", Local), None);
+        assert!(asked(&policy, "10.0.0.5"));
+        assert!(!asked(&policy, "10.0.0.6") && !asked(&policy.child(), "10.0.0.5"));
+        assert_eq!(policy.decision("https://page.test", Local), Some(false));
+        assert!(asked(&policy, "127.0.0.1"), "another kind of target");
+        policy.delivered(&page, at("192.0.2.1"), true, true);
+        assert!(asked(&policy, "10.0.0.5"), "a new document");
     }
 
     #[test]

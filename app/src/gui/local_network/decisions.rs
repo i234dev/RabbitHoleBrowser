@@ -4,12 +4,14 @@
 use super::{AddressSpace, Url};
 use crate::profile::Profile;
 use rabbithole_engine::net::storage_io::atomic_write;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// After so many "Not now" the questions of an origin stop for the session.
+const PATIENCE: u32 = 3;
 const LIMIT: u64 = 512 * 1024;
 type Rules = BTreeMap<(String, AddressSpace), bool>;
 
@@ -67,11 +69,14 @@ impl State {
 pub(in crate::gui) struct Decisions {
     path: Option<PathBuf>,
     state: Mutex<State>,
+    /// How often each origin was put off in this session, and for what. Never
+    /// on disk: it is no decision.
+    put_off: Mutex<BTreeMap<String, (u32, BTreeSet<AddressSpace>)>>,
 }
 
 impl Decisions {
     pub(in crate::gui) fn new(profile: &Profile, private: bool) -> Self {
-        Self { path: (!private).then(|| profile.dir.join("local-network.txt")), state: Mutex::default() }
+        Self { path: (!private).then(|| profile.dir.join("local-network.txt")), state: Mutex::default(), put_off: Mutex::default() }
     }
 
     fn inspect<T>(&self, visit: impl FnOnce(&Rules) -> T) -> io::Result<T> {
@@ -83,6 +88,31 @@ impl Decisions {
 
     pub(super) fn get(&self, origin: &str, target: AddressSpace) -> Option<bool> {
         self.inspect(|rules| rules.get(&(origin.to_owned(), target)).copied()).unwrap_or(Some(false))
+    }
+
+    /// The user said "Not now".
+    pub(super) fn put_off(&self, origin: &str, target: AddressSpace) {
+        let mut all = self.put_off.lock().unwrap_or_else(|e| e.into_inner());
+        let (times, spaces) = all.entry(origin.to_owned()).or_default();
+        *times = times.saturating_add(1);
+        spaces.insert(target);
+    }
+
+    /// Was `origin` put off so often that it does not ask any more?
+    pub(super) fn is_silent(&self, origin: &str) -> bool {
+        self.put_off.lock().unwrap_or_else(|e| e.into_inner()).get(origin).is_some_and(|(times, _)| *times >= PATIENCE)
+    }
+
+    /// What silent origins asked for and has no decision, for the settings.
+    pub(in crate::gui) fn silent(&self) -> Vec<(String, AddressSpace)> {
+        let all = self.put_off.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        all.into_iter().filter(|(_, (times, _))| *times >= PATIENCE)
+            .flat_map(|(origin, (_, spaces))| spaces.into_iter().map(move |space| (origin.clone(), space)))
+            .filter(|(origin, space)| self.get(origin, *space).is_none()).collect()
+    }
+
+    fn forget_put_off(&self, gone: impl Fn(&str) -> bool) {
+        self.put_off.lock().unwrap_or_else(|e| e.into_inner()).retain(|origin, _| !gone(origin));
     }
 
     pub(in crate::gui) fn list(&self) -> Vec<(String, AddressSpace, bool)> {
@@ -124,13 +154,20 @@ impl Decisions {
         self.edit(|rules| { rules.insert((origin.to_owned(), target), allow); })
     }
 
+    /// The user allows it in the settings, without a question.
+    pub(in crate::gui) fn allow(&self, origin: &str, feature: &str) -> io::Result<()> {
+        self.remember(origin, space(feature).unwrap_or(AddressSpace::Public), true)
+    }
+
     pub(in crate::gui) fn reset(&self, origin: &str, feature: &str) -> io::Result<()> {
         let target = space(feature).filter(|_| origin_url(origin).is_some())
             .ok_or_else(|| io::Error::other("invalid local network permission"))?;
+        self.forget_put_off(|known| known == origin);
         self.edit(|rules| { rules.remove(&(origin.to_owned(), target)); })
     }
 
     pub(in crate::gui) fn clear(&self, host: Option<&str>) -> io::Result<()> {
+        self.forget_put_off(|origin| host.is_none_or(|host| origin_url(origin).is_none_or(|url| url.host == host)));
         self.edit(|rules| match host {
             Some(host) => rules.retain(|(origin, _), _| origin_url(origin).is_some_and(|url| url.host != host)),
             None => rules.clear(),

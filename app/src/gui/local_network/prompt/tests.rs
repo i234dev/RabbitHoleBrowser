@@ -189,3 +189,56 @@ fn a_question_about_another_app_and_one_about_the_network_are_never_both_on_scre
     let _after = ask(&mut app, id, 7, 3, Local);
     assert!(app.network_prompt.is_some() && app.network_permissions.list().is_empty());
 }
+
+#[test]
+fn three_times_not_now_silences_an_origin_until_the_settings_or_a_new_session_say_otherwise() {
+    use rabbithole_engine::net::Initiator;
+    let _guard = lock();
+    let (mut app, id) = browser("network-not-now");
+    let page = origin_url(ORIGIN).unwrap();
+    let authority = app.network_for_tab(id, 7);
+    let feature = Local.feature();
+    let l = |app: &App| app.network_layout().buttons[0];
+    let gone = |answer: Receiver<bool>| assert_eq!(answer.try_recv(), Err(TryRecvError::Disconnected));
+    // One that is taken away, or that nobody saw, does not count.
+    for _ in 0..4 {
+        gone({ let q = ask(&mut app, id, 7, 1, Local); app.back_action(); q });
+        gone({ let q = ask(&mut app, id, 7, 1, Local); settle(&mut app); app.dismiss_network_prompt(); q });
+    }
+    for time in 0..3 {
+        assert!(!app.network_permissions.is_silent(ORIGIN), "{time}");
+        let question = ask(&mut app, id, 7, 2, Local);
+        let not_now = l(&app);
+        app.network_prompt.as_mut().unwrap().painted = Some(Instant::now());
+        assert!(app.press_network_prompt(not_now.x + 2.0, not_now.y + 2.0, true));
+        assert!(app.network_prompt.is_some(), "too early to be an answer");
+        settle(&mut app);
+        match time {
+            0 => { app.press_network_prompt(not_now.x + 2.0, not_now.y + 2.0, true); }
+            1 => app.back_action(),
+            _ => app.network_key(Some(NamedKey::Escape), false),
+        }
+        gone(question);
+    }
+    for space in [Local, Loopback] {
+        gone(ask(&mut app, id, 7, 3, space));
+        assert!(app.network_prompt.is_none());
+    }
+    authority.delivered(&page, Some("192.0.2.1".parse().unwrap()), true, true);
+    assert_eq!(authority.decision(ORIGIN, Local), Some(false));
+    assert!(authority.represents(&Initiator::of(&page)));
+    assert!(app.network_permissions.list().is_empty(), "it is no decision");
+    assert_eq!(app.network_permissions.silent(), [(ORIGIN.to_string(), Local)]);
+    assert!(app.site_data().iter().any(|s| s.network == [(ORIGIN.to_string(), Local, None)]));
+    let restarted = Decisions::new(&app.profile, false);
+    assert!(!restarted.is_silent(ORIGIN));
+
+    app.network_permissions.allow(ORIGIN, feature).unwrap();
+    assert_eq!(authority.decision(ORIGIN, Local), Some(true));
+    assert_eq!(ask(&mut app, id, 7, 4, Local).try_recv(), Ok(true));
+    assert!(app.network_permissions.silent().is_empty());
+    assert!(app.network_permissions.allow(ORIGIN, "camera").is_err());
+    app.network_permissions.reset(ORIGIN, feature).unwrap();
+    let _again = ask(&mut app, id, 7, 5, Local);
+    assert!(app.network_prompt.is_some());
+}

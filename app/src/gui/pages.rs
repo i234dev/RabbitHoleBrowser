@@ -362,7 +362,8 @@ pub struct SiteData {
     pub host: String,
     pub cookies: usize,
     pub zoom: Option<f32>,
-    pub network: Vec<(String, rabbithole_engine::net::local_network::AddressSpace, bool)>,
+    /// None: put off so often that it does not ask in this session.
+    pub network: Vec<(String, rabbithole_engine::net::local_network::AddressSpace, Option<bool>)>,
 }
 
 fn toggle_row(label: &str, help: &str, key: &str, on: bool) -> String {
@@ -563,10 +564,15 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
                     AddressSpace::Loopback => "This device",
                     AddressSpace::Public => continue,
                 };
-                let state = if *allowed { "Allowed" } else { "Blocked" };
+                let query = format!("origin={}&amp;feature={}", percent_encode(origin), space.feature());
+                let (state, allow) = match allowed {
+                    Some(true) => ("Allowed", String::new()),
+                    Some(false) => ("Blocked", String::new()),
+                    None => ("Not asked again until the browser restarts", format!("<a class=\"toggle\" href=\"rabbithole://data/allow-network?{query}\">Allow</a> ")),
+                };
                 body.push_str(&format!(
-                    "<div><a class=\"toggle\" href=\"rabbithole://data/reset-network?origin={}&amp;feature={}\">Reset</a> {label} · {state} <span class=\"u\">{}</span></div>",
-                    percent_encode(origin), space.feature(), escape(origin)
+                    "<div>{allow}<a class=\"toggle\" href=\"rabbithole://data/reset-network?{query}\">Reset</a> {label} · {state} <span class=\"u\">{}</span></div>",
+                    escape(origin)
                 ));
             }
             body.push_str("</li>");
@@ -1041,8 +1047,9 @@ mod tests {
         use rabbithole_engine::net::local_network::AddressSpace;
         let sites = vec![SiteData {
             host: "example.com".into(), cookies: 2, zoom: Some(1.5),
-            network: vec![("https://example.com:8443".into(), AddressSpace::Local, true),
-                          ("https://example.com".into(), AddressSpace::Loopback, false)],
+            network: vec![("https://example.com:8443".into(), AddressSpace::Local, Some(true)),
+                          ("https://quiet.example.com".into(), AddressSpace::Local, None),
+                          ("https://example.com".into(), AddressSpace::Loopback, Some(false))],
         }];
         let ad = AdblockSection {
             lists: vec![rabbithole_engine::net::blocker::ListInfo { name: "easylist", version: "202612090942".into(), source: "bundled".into(), rules: Some(1234), unsupported: Some(5) }],
@@ -1064,6 +1071,8 @@ mod tests {
         assert!(page.contains("<option value=\"duckduckgo\" selected>"));
         assert!(page.contains("rabbithole://data/clear-site?example.com"));
         assert!(page.contains("rabbithole://data/reset-network?origin=https%3A%2F%2Fexample.com%3A8443&amp;feature=local-network"));
+        assert_eq!(page.matches("rabbithole://data/allow-network?").count(), 1);
+        assert!(page.contains("rabbithole://data/allow-network?origin=https%3A%2F%2Fquiet.example.com&amp;feature=local-network"));
         assert!(page.contains("Local network · Allowed") && page.contains("This device · Blocked"));
         assert!(page.contains("2 cookies, zoom 150%"));
         assert!(page.contains("<option value=\"1.00\" selected>"));
