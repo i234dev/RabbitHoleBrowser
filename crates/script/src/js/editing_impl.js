@@ -1740,9 +1740,8 @@
     }
     if (cmd === 'copy' || cmd === 'cut') {
       if (!N.hasTransientActivation()) return false;
-      // True once a gesture allows it, with or without something to copy.
-      clipboardGesture(doc, cmd);
-      return true;
+      // (A listener that supplies the data copies without a selection.)
+      return clipboardGesture(doc, cmd) !== false;
     }
     if (!enabled(cmd, t)) return false;
     if (cmd === 'selectall') {

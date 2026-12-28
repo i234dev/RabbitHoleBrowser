@@ -55,8 +55,10 @@ pub(crate) fn type_changed(n: NodeRef, old: Option<&str>, new: Option<&str>) {
             doc.set_control_value(n.node, None);
         } else if old_mode != ValueMode::Filename && new_mode == ValueMode::Filename {
             doc.set_control_value(n.node, None);
-        } else if old_mode == ValueMode::Value && new_mode == ValueMode::Value {
-            // Run the new type's value sanitization algorithm.
+        } else if old_mode == ValueMode::Value && new_mode == ValueMode::Value && doc.control_value_is_dirty(n.node) {
+            // Run the new type's value sanitization algorithm. (A value nobody
+            // set stays that of the attribute, which may still change: what
+            // reads it sanitizes it.)
             let attr = |name: &str| doc.attr(n.node, name).map(str::to_string);
             let sanitized = sanitize(new_ty, &previous, &attr);
             if sanitized != doc.control_value(n.node).unwrap_or("") {

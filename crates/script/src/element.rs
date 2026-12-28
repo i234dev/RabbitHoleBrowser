@@ -3160,8 +3160,14 @@ fn input_select(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if control_selection_applies(n) {
         set_control_selection(realm, n, 0, usize::MAX, ControlDirection::None);
     }
-    // Unlike the other selection setters, `select()` also focuses the field.
-    e_focus(realm, this, &[])
+    // Unlike the other selection setters, `select()` also focuses the field,
+    // which stays where it is.
+    let options = realm.new_object();
+    let root = realm.native_root(Value::Object(options));
+    realm.define_property(options, "preventScroll", Value::Bool(true), rabbithole_js::ENUMERABLE);
+    let focused = e_focus(realm, this, &[Value::Object(options)]);
+    realm.native_roots.truncate(root);
+    focused
 }
 
 fn input_files(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
