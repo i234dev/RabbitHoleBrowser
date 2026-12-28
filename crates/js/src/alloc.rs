@@ -133,8 +133,11 @@ fn register(base: usize) -> usize {
     }
 }
 
-/// Free blocks shared by all threads: per class, a list linked through
-/// the blocks' first word, plus the chunk being carved.
+/// Free blocks shared by all threads, plus the chunk being carved. Per class,
+/// a chain of batches: the blocks of a batch are linked through their first
+/// word, and the second word of its first block points to the next batch (the
+/// smallest class has room for both). So a list of any length is given and
+/// taken in constant time, and nobody walks one to find its end.
 struct Pool {
     lists: [usize; NCLASS],
     carve: usize,
@@ -382,6 +385,7 @@ pub fn quarantine_frees(on: bool) {
 }
 
 /// Move the quarantined blocks to the lists allocation uses.
+#[cfg(not(windows))]
 unsafe fn merge_quarantine(c: &mut Cache) {
     for k in 0..NCLASS {
         let head = c.lists[NCLASS + k];
@@ -403,29 +407,17 @@ unsafe fn merge_quarantine(c: &mut Cache) {
 }
 
 /// Move every free block this thread caches (allocation and quarantine
-/// lists) to the shared pool, where reclaim sees them. O(blocks) for the
-/// tail walk of each list, no allocation.
+/// lists) to the shared pool, where reclaim sees them. O(size classes),
+/// however long the lists are: a tab's thread does this between two messages.
 unsafe fn flush_cache(c: &mut Cache) {
-    merge_quarantine(c);
     let mut moved = false;
-    for k in 0..NCLASS {
-        let head = c.lists[k];
+    for i in 0..2 * NCLASS {
+        let head = c.lists[i];
         if head.is_null() {
             continue;
         }
-        c.lists[k] = null_mut();
-        let mut tail = head;
-        loop {
-            let n = next_of(tail);
-            if n.is_null() {
-                break;
-            }
-            tail = n;
-        }
-        POOL.with(|pool| {
-            set_next(tail, pool.lists[k] as *mut u8);
-            pool.lists[k] = head as usize;
-        });
+        c.lists[i] = null_mut();
+        POOL.with(|pool| push_batch(pool, i % NCLASS, head));
         moved = true;
     }
     if moved {
@@ -507,19 +499,81 @@ unsafe fn set_next(p: *mut u8, n: *mut u8) {
     *(p as *mut *mut u8) = n;
 }
 
+/// The batch after the one that starts with block `p` (see [`Pool`]).
+#[inline(always)]
+unsafe fn next_batch(p: *mut u8) -> *mut u8 {
+    *(p as *mut *mut u8).add(1)
+}
+
+/// Give the pool a list (linked by [`set_next`], ended by null) as a batch.
+#[inline]
+unsafe fn push_batch(pool: &mut Pool, k: usize, head: *mut u8) {
+    *(head as *mut *mut u8).add(1) = pool.lists[k] as *mut u8;
+    pool.lists[k] = head as usize;
+}
+
+/// Take a batch, null when there is none.
+#[inline]
+unsafe fn pop_batch(pool: &mut Pool, k: usize) -> *mut u8 {
+    let head = pool.lists[k] as *mut u8;
+    if !head.is_null() {
+        pool.lists[k] = next_batch(head) as usize;
+    }
+    head
+}
+
+/// Call `f` with every block of a chain of batches and join them into one
+/// list with the same first block.
+#[cfg(not(windows))]
+unsafe fn join_batches(chain: *mut u8, mut f: impl FnMut(*mut u8)) {
+    let mut batch = chain;
+    while !batch.is_null() {
+        let following = next_batch(batch);
+        let mut p = batch;
+        loop {
+            f(p);
+            let next = next_of(p);
+            if next.is_null() {
+                break;
+            }
+            p = next;
+        }
+        set_next(p, following);
+        batch = following;
+    }
+}
+
+/// The most a thread takes from the pool at once: the rest stays for others.
+const REFILL_BYTES: usize = 32 << 10;
+
 /// Fill `c`'s list for class `k` (empty) from the pool or new memory.
 #[cold]
 unsafe fn refill(c: &mut Cache, k: usize) -> bool {
     let size = class_size(k);
-    POOL.with(|pool| refill_locked(pool, c, k, size))
+    if !POOL.with(|pool| refill_locked(pool, c, k, size)) {
+        return false;
+    }
+    // Cut a long batch without holding the pool: it is this thread's now.
+    let mut last = c.lists[k];
+    for _ in 1..REFILL_BYTES / size {
+        let next = next_of(last);
+        if next.is_null() {
+            return true;
+        }
+        last = next;
+    }
+    let rest = next_of(last);
+    if !rest.is_null() {
+        set_next(last, null_mut());
+        POOL.with(|pool| push_batch(pool, k, rest));
+    }
+    true
 }
 
 unsafe fn refill_locked(pool: &mut Pool, c: &mut Cache, k: usize, size: usize) -> bool {
-    let shared = pool.lists[k];
-    if shared != 0 {
-        // Take the whole shared list.
-        pool.lists[k] = 0;
-        c.lists[k] = shared as *mut u8;
+    let shared = pop_batch(pool, k);
+    if !shared.is_null() {
+        c.lists[k] = shared;
         return true;
     }
     // Carve a batch of about 8 KiB.
@@ -562,7 +616,12 @@ unsafe fn refill_locked(pool: &mut Pool, c: &mut Cache, k: usize, size: usize) -
 
 unsafe fn free_to_pool(p: *mut u8, k: usize) {
     POOL.with(|pool| {
-        set_next(p, pool.lists[k] as *mut u8);
+        // It joins the first batch: a batch of one block would make the
+        // threads that take from the pool come for each.
+        let first = pool.lists[k] as *mut u8;
+        let following = if first.is_null() { null_mut() } else { next_batch(first) };
+        set_next(p, first);
+        *(p as *mut *mut u8).add(1) = following;
         pool.lists[k] = p as usize;
     });
 }
@@ -879,6 +938,10 @@ pub fn background_reclaim_running() -> bool {
 unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
     let n = 1usize << TABLE_BITS;
     let mut st = ReclaimStats::default();
+    // One list per class while this works (the pool is locked).
+    for k in 0..NCLASS {
+        join_batches(pool.lists[k] as *mut u8, |_| {});
+    }
     // Pass 1: free bytes per chunk.
     let count = |head: *mut u8, k: usize, total: &mut usize| {
         let mut p = head;
@@ -981,6 +1044,13 @@ unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
     for slot in 0..n {
         FREE_SCRATCH[slot].store(0, Ordering::Relaxed);
         CAND[slot].store(0, Ordering::Relaxed);
+    }
+    // What is left of each list is one batch.
+    for k in 0..NCLASS {
+        let head = std::mem::take(&mut pool.lists[k]) as *mut u8;
+        if !head.is_null() {
+            push_batch(pool, k, head);
+        }
     }
     st
 }
@@ -1147,7 +1217,8 @@ mod bg {
 
     type Done = Box<dyn FnOnce(ReclaimStats, Duration) + Send>;
 
-    /// Heads of the lists to work on: the thread cache's and the pool's.
+    /// Heads of the lists to work on: the thread cache's and the pool's (the
+    /// latter are chains of batches, see [`Pool`]).
     struct Job {
         lists: [[usize; NCLASS]; 3],
         done: Done,
@@ -1213,26 +1284,15 @@ mod bg {
         }
     }
 
-    /// Put blocks back into the pool (walking each list for its tail).
+    /// Put the blocks of a job that was not done back into the pool.
     unsafe fn restore(lists: &[[usize; NCLASS]; 3]) {
-        for g in 0..3 {
-            for k in 0..NCLASS {
+        for k in 0..NCLASS {
+            join_batches(lists[2][k] as *mut u8, |_| {});
+            for g in 0..3 {
                 let head = lists[g][k] as *mut u8;
-                if head.is_null() {
-                    continue;
+                if !head.is_null() {
+                    POOL.with(|pool| push_batch(pool, k, head));
                 }
-                let mut tail = head;
-                loop {
-                    let n = next_of(tail);
-                    if n.is_null() {
-                        break;
-                    }
-                    tail = n;
-                }
-                POOL.with(|pool| {
-                    set_next(tail, pool.lists[k] as *mut u8);
-                    pool.lists[k] = head as usize;
-                });
             }
         }
     }
@@ -1434,7 +1494,7 @@ mod bg {
     }
 
     /// Rebuild every list without the blocks `gone` names.
-    unsafe fn filter(heads: &mut Lists, tails: &mut Lists, mut gone: impl FnMut(usize, usize) -> bool) {
+    unsafe fn filter(heads: &mut Lists, mut gone: impl FnMut(usize, usize) -> bool) {
         for g in 0..3 {
             for k in 0..NCLASS {
                 let size = class_size(k);
@@ -1461,20 +1521,17 @@ mod bg {
                     set_next(tail, null_mut());
                 }
                 heads[g][k] = head;
-                tails[g][k] = tail;
             }
         }
     }
 
     #[test]
-    fn filtered_lists_keep_the_surviving_links_and_tail() {
+    fn filtered_lists_keep_the_surviving_links_and_end() {
         let mut blocks = [[0usize; 2]; 6];
         let ptrs = blocks.each_mut().map(|b| b.as_mut_ptr().cast::<u8>());
         for mask in 0..1 << ptrs.len() {
             let mut heads: Lists = [[null_mut(); NCLASS]; 3];
-            let mut tails = heads;
             heads[1][0] = ptrs[0];
-            tails[1][0] = ptrs[ptrs.len() - 1];
             // SAFETY: Each block holds a pointer-aligned link, and all
             // six remain in place throughout the walk.
             unsafe {
@@ -1482,25 +1539,35 @@ mod bg {
                     set_next(ptr, ptrs.get(i + 1).copied().unwrap_or(null_mut()));
                 }
                 let mut seen = 0;
-                filter(&mut heads, &mut tails, |p, _| {
+                filter(&mut heads, |p, _| {
                     assert_eq!(p, ptrs[seen] as usize);
                     seen += 1;
                     mask & (1 << (seen - 1)) != 0
                 });
                 assert_eq!(seen, ptrs.len());
                 let mut head = heads[1][0];
-                let mut tail = null_mut();
                 for (i, &ptr) in ptrs.iter().enumerate() {
                     if mask & (1 << i) == 0 {
                         assert_eq!(head, ptr);
-                        tail = head;
                         head = next_of(head);
                     }
                 }
                 assert!(head.is_null());
-                assert_eq!(tails[1][0], tail);
             }
         }
+    }
+
+    /// Give the surviving blocks back, each list as a batch.
+    unsafe fn give_back(heads: &Lists) {
+        POOL.with(|pool| {
+            for list in heads {
+                for (k, &head) in list.iter().enumerate() {
+                    if !head.is_null() {
+                        push_batch(pool, k, head);
+                    }
+                }
+            }
+        });
     }
 
     unsafe fn reclaim_job(job: &[[usize; NCLASS]; 3]) -> ReclaimStats {
@@ -1512,20 +1579,18 @@ mod bg {
                 heads[g][k] = job[g][k] as *mut u8;
             }
         }
-        let mut tails: Lists = [[null_mut(); NCLASS]; 3];
         let (Some(free), Some(whole), Some(maybe)) = (Arr::<usize>::zeroed(n), Arr::<u8>::zeroed(n), Arr::<u32>::zeroed(n)) else {
             restore(job);
             return st;
         };
         // Whole chunks can still be returned if page accounting cannot allocate.
         let pages = if heads.iter().flatten().any(|p| !p.is_null()) { PageCoverage::new() } else { None };
-        // Pass 1: count free bytes and remember tails for unchanged lists.
+        // Pass 1: count free bytes, and make one list of the pool's batches.
         for g in 0..3 {
             for k in 0..NCLASS {
                 let size = class_size(k);
                 let mut total = 0usize;
-                let mut p = heads[g][k];
-                while !p.is_null() {
+                let mut count = |p: *mut u8| {
                     if let Some(slot) = find_slot(p as usize & !(CHUNK - 1)) {
                         free.set(slot, free.get(slot) + size);
                         total += size;
@@ -1533,8 +1598,15 @@ mod bg {
                             pages.add(slot, p as usize, size);
                         }
                     }
-                    tails[g][k] = p;
-                    p = next_of(p);
+                };
+                if g == 2 {
+                    join_batches(heads[g][k], count);
+                } else {
+                    let mut p = heads[g][k];
+                    while !p.is_null() {
+                        count(p);
+                        p = next_of(p);
+                    }
                 }
                 if g < 2 { st.thread_free += total } else { st.pool_free += total }
             }
@@ -1569,7 +1641,7 @@ mod bg {
         // register over them any more); O(candidates).
         let bases = Arr::<usize>::zeroed(nmaybe);
         let Some(bases) = bases else {
-            restore(job);
+            give_back(&heads);
             return st;
         };
         let mut nwhole = 0usize;
@@ -1597,7 +1669,7 @@ mod bg {
         if nwhole > 0 || marked > 0 {
             // Pass 2: remove both kinds of blocks in one walk, before
             // releasing anything. Tombstoned chunks are still mapped.
-            filter(&mut heads, &mut tails, |p, size| {
+            filter(&mut heads, |p, size| {
                 let Some(slot) = find_slot(p & !(CHUNK - 1)) else { return true };
                 let hit = marked != 0 && pages.as_ref().is_some_and(|c| c.touches_marked_page(slot, p, size));
                 if hit {
@@ -1617,17 +1689,7 @@ mod bg {
         if let Some(pages) = pages.as_ref().filter(|_| marked != 0) {
             pages.decommit(&maybe, marked, &mut st);
         }
-        // Give the surviving blocks back.
-        POOL.with(|pool| {
-            for g in 0..3 {
-                for k in 0..NCLASS {
-                    if !heads[g][k].is_null() {
-                        set_next(tails[g][k], pool.lists[k] as *mut u8);
-                        pool.lists[k] = heads[g][k] as usize;
-                    }
-                }
-            }
-        });
+        give_back(&heads);
         st
     }
 }
@@ -2058,6 +2120,145 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The blocks of `k` in the pool, batch by batch, each seen once.
+    unsafe fn pool_batches(k: usize) -> Vec<Vec<usize>> {
+        POOL.with(|pool| {
+            // (System memory only: this allocator is locked. The test binary's own is another.)
+            let mut all = Vec::new();
+            let mut batch = pool.lists[k] as *mut u8;
+            while !batch.is_null() {
+                let mut one = Vec::new();
+                let mut p = batch;
+                while !p.is_null() {
+                    one.push(p as usize);
+                    p = next_of(p);
+                }
+                all.push(one);
+                batch = next_batch(batch);
+            }
+            all
+        })
+    }
+
+    /// A thread that gives a long list back does not walk it, and one that
+    /// needs blocks takes a bounded piece and leaves the rest to others.
+    #[test]
+    fn a_long_list_is_given_in_no_time_and_taken_in_pieces() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const MANY: usize = 1_000_000;
+        for size in [16, 48, 1024] {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let k = class_of(size);
+            let many = MANY / (size / 16);
+            let (blocks, took) = std::thread::spawn(move || unsafe {
+                let a = RhAlloc;
+                enable_for_this_thread();
+                let blocks: Vec<usize> = (0..many).map(|_| a.alloc(layout) as usize).collect();
+                // (In no order, as a page frees them: neighbours would be walked in no time.)
+                for i in 0..many { a.dealloc(blocks[i * 611_953 % many] as *mut u8, layout); }
+                let took = (0..5).map(|_| {
+                    request_flush();
+                    let t = std::time::Instant::now();
+                    flush_if_requested();
+                    let took = t.elapsed();
+                    // The whole of it again, for the next measure.
+                    CACHE.with(|c| (*c.get()).lists[k] = POOL.with(|pool| pop_batch(pool, k)));
+                    took
+                }).min().unwrap();
+                (blocks, took)
+            }).join().unwrap();
+            assert!(took < std::time::Duration::from_micros(500), "{many} blocks of {size}: {took:?}");
+            let before: Vec<usize> = unsafe { pool_batches(k) }.concat();
+            let seen: std::collections::HashSet<usize> = before.iter().copied().collect();
+            assert_eq!(seen.len(), before.len(), "a block is listed twice");
+            assert!(blocks.iter().all(|p| seen.contains(p)), "a block is lost");
+            // One block asked for: at most a piece leaves the pool, and with
+            // the thread's end it is all back.
+            std::thread::spawn(move || unsafe {
+                enable_for_this_thread();
+                let p = RhAlloc.alloc(layout);
+                let left = pool_batches(k).concat().len();
+                assert!(before.len() - left <= REFILL_BYTES / size, "{} of {} taken", before.len() - left, before.len());
+                assert!(before.len() > left, "nothing taken from the pool");
+                RhAlloc.dealloc(p, layout);
+            }).join().unwrap();
+            let after: Vec<usize> = unsafe { pool_batches(k) }.concat();
+            assert_eq!(after.len(), seen.len());
+            assert!(after.iter().all(|p| seen.contains(p)));
+        }
+    }
+
+    /// Threads that take, give, quarantine and end, and others that free into
+    /// the pool block by block, with reclaims of both kinds meanwhile: no
+    /// block is served twice or lost to the pool.
+    #[test]
+    fn batches_keep_every_block_across_threads_and_reclaims() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let sizes = [16usize, 32, 200, 700];
+        let live: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<usize>>> = Default::default();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, usize)>>();
+        let others = {
+            let live = live.clone();
+            std::thread::spawn(move || unsafe {
+                for blocks in rx {
+                    for &(p, size) in &blocks {
+                        assert_eq!(*(p as *const u64), p as u64 ^ size as u64, "overwritten");
+                        assert!(live.lock().unwrap().remove(&p));
+                        RhAlloc.dealloc(p as *mut u8, Layout::from_size_align(size, 8).unwrap());
+                    }
+                }
+            })
+        };
+        let threads: Vec<_> = (0..4usize).map(|t| {
+            let (live, tx) = (live.clone(), tx.clone());
+            std::thread::spawn(move || unsafe {
+                enable_for_this_thread();
+                for round in 0..40usize {
+                    let mut blocks = Vec::new();
+                    for i in 0..1500 {
+                        let size = sizes[(i + t + round) % sizes.len()];
+                        let p = RhAlloc.alloc(Layout::from_size_align(size, 8).unwrap()) as usize;
+                        *(p as *mut u64) = p as u64 ^ size as u64;
+                        assert!(live.lock().unwrap().insert(p), "served twice");
+                        blocks.push((p, size));
+                    }
+                    let away = blocks.split_off(1000);
+                    quarantine_frees(round % 3 == 0);
+                    for (p, size) in blocks {
+                        assert_eq!(*(p as *const u64), p as u64 ^ size as u64, "overwritten");
+                        assert!(live.lock().unwrap().remove(&p));
+                        RhAlloc.dealloc(p as *mut u8, Layout::from_size_align(size, 8).unwrap());
+                    }
+                    quarantine_frees(false);
+                    tx.send(away).unwrap();
+                    match (round + t) % 5 {
+                        0 => { request_flush(); flush_if_requested(); }
+                        1 => { reclaim_in_background(|_, _| ()); }
+                        2 => { quarantine_cache(); reclaim_quarantine_in_background(|_, _| ()); }
+                        3 => { reclaim_stats(); }
+                        _ => {}
+                    }
+                }
+            })
+        }).collect();
+        drop(tx);
+        for t in threads { t.join().unwrap(); }
+        others.join().unwrap();
+        while background_reclaim_running() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        assert!(live.lock().unwrap().is_empty());
+        // Every carved byte is in a list of the pool: all threads have ended.
+        let mut free = std::collections::HashMap::<usize, usize>::new();
+        for k in 0..NCLASS {
+            let all = unsafe { pool_batches(k) }.concat();
+            assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len(), "class {k}: listed twice");
+            for p in all { *free.entry(p & !(CHUNK - 1)).or_default() += class_size(k); }
+        }
+        for (base, bytes) in free {
+            let slot = find_slot(base).expect("a free block of a chunk that is gone");
+            assert_eq!(bytes, USED[slot].load(Ordering::Relaxed), "blocks lost in a chunk");
+        }
     }
 
     #[test]
