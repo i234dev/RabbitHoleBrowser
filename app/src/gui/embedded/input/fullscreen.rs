@@ -65,7 +65,9 @@ impl Tree {
         if self.input.paused.get() || exit.player.get().is_some() { return; }
         // Owners precede their children. Never use a request still awaiting
         // delegation, or an owner's report alone, as proof of a player.
-        if let Some(player) = self.nodes.iter().rev().find(|n| n.fullscreen == Fullscreen::Shown).and_then(|n| n.route()) {
+        let Some(node) = self.nodes.iter().rev().find(|n| n.fullscreen == Fullscreen::Shown) else { return };
+        if !node.shown() || !node.spec.interactive { return; }
+        if let Some(player) = node.route() {
             exit.player.set(Some((player, Instant::now() + EXIT_GRACE)));
         }
     }
@@ -117,7 +119,14 @@ impl Tree {
         match *msg {
             ToContent::PointerDown { x, y, button, mods, click_count } => {
                 exit.held.set(None);
-                let Some((_, point)) = self.exit_point((x, y), scroll) else { return false };
+                let Some((_, point)) = self.exit_point((x, y), scroll) else {
+                    // With no ownership proof, stale pixels must not enable
+                    // a popup or a fullscreen request in any document.
+                    if self.display.current(scroll) { return false; }
+                    input.press.set(None);
+                    input.hole.set(None);
+                    return true;
+                };
                 input.press.set(None);
                 input.hole.set(None);
                 input.select_intent.set(None);
@@ -151,6 +160,7 @@ impl Tree {
             }
             ToContent::PointerLeave { .. } if exit.held.get().is_some_and(|p| p.up.is_none()) => exit.held.set(None),
             ToContent::Key(ref key) if key.pressed => exit.held.set(None),
+            ToContent::Touch { phase: super::TouchPhase::Start, .. } => exit.held.set(None),
             ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::VisualViewport { .. } => exit.held.set(None),
             ToContent::Scroll { x, y } if exit.held.get().is_some_and(|p| p.scroll != (x, y)) => exit.held.set(None),
             _ if msg.is_load() => exit.clear(),

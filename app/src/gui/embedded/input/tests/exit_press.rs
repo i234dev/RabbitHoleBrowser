@@ -23,6 +23,7 @@ fn leaving(depth: usize) -> (Tab, Vec<Route>, Vec<Inbox>, Inbox) {
 
 fn left(tab: &mut Tab) {
     tab.state = tab.embeds.root_state(PageState::default());
+    tab.fullscreen_ended();
     for node in &mut tab.embeds.nodes {
         node.fullscreen = Fullscreen::None;
         node.spec.fullscreen = false;
@@ -108,6 +109,36 @@ fn only_exposed_marker_pixels_survive_the_gap_between_the_two_rasters() {
 }
 
 #[test]
+fn an_unidentified_pixel_while_the_view_is_stale_grants_nothing() {
+    let (mut tab, _, children, owner) = leaving(1);
+    tab.embeds.display.invalidate();
+    click(&tab, 310.0);
+    left(&mut tab);
+    tab.finish_fullscreen_press();
+    assert!(children[0]().is_empty() && owner().is_empty());
+    assert!(tab.presses.take(ACTIVATION).is_none());
+    tab.state.fullscreen = true;
+    assert!(!tab.covers_window());
+}
+
+#[test]
+fn an_exit_reported_by_the_page_itself_also_protects_the_press() {
+    let (mut tab, routes, children, owner) = leaving(1);
+    // No browser exit request. The page's state arrives before its layout.
+    tab.embeds.cancel_fullscreen_exit();
+    tab.state = tab.embeds.root_state(PageState::default());
+    tab.fullscreen_ended();
+    assert_eq!(tab.embeds.exiting_frame(), Some(routes[0]));
+    click(&tab, 60.0);
+    tab.finish_fullscreen_press();
+    assert!(children[0]().is_empty() && tab.presses.take(ACTIVATION).is_none());
+    left(&mut tab);
+    tab.finish_fullscreen_press();
+    got_click(&children[0], 60.0);
+    assert!(owner().is_empty());
+}
+
+#[test]
 fn the_slot_is_bounded_and_can_resume_before_the_button_is_released() {
     let (mut tab, _, children, owner) = leaving(1);
     for x in 1..100 { click(&tab, x as f32); }
@@ -152,7 +183,12 @@ fn a_moved_covered_replaced_or_abandoned_player_gets_no_click() {
             "sibling" => tab.embeds.display = Display::staged(&[(NEXT, None)], 300),
             "document" => tab.document += 1,
             "paused" => { tab.embeds.cancel_input(); tab.embeds.resume_input(); }
-            "scroll" => tab.send(ToContent::Scroll { x: 0.0, y: 5.0 }),
+            "scroll" => {
+                tab.scroll = (0.0, 5.0);
+                tab.send(ToContent::Scroll { x: 0.0, y: 5.0 });
+                assert!(matches!(owner().as_slice(), [ToContent::Scroll { .. }]));
+                tab.scroll = (0.0, 0.0);
+            }
             "drag" => {}
             _ => unreachable!(),
         }
