@@ -139,6 +139,7 @@ impl App {
         private.proxy = Some(proxy);
         private.screen = protected;
         private.next_epoch = protected.first_epoch();
+        private.os_dark = self.os_dark;
         self.pass_window(&mut private);
         let normal = Box::new(std::mem::replace(self, private));
         self.parked = Some(Parked { normal, renderers, owner });
@@ -174,7 +175,6 @@ impl App {
         next.presenter = std::mem::take(&mut self.presenter);
         next.presenter.cover(android::reveal_content);
         next.surface_geometry = None;
-        next.os_dark = self.os_dark;
         next.hidden = self.hidden;
         self.hidden = true;
         next.forget_android_window();
@@ -201,6 +201,7 @@ impl App {
             item.control.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.tabs.clear();
+        let dark = self.os_dark;
         self.pass_window(&mut normal);
         *self = *normal;
         drop(renderers);
@@ -211,6 +212,8 @@ impl App {
         rabbithole_engine::tiles::set_setting(self.settings.tiled_rendering);
         gpu::set_setting(self.settings.gpu_compositing);
         self.apply_theme();
+        // The pages of this window have not heard if the system changed.
+        self.set_os_dark(dark);
         if self.tabs.is_empty() { self.new_tab(None, false); }
         self.enter_foreground();
         self.sync_view(self.active);
