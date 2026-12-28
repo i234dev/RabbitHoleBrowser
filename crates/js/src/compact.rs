@@ -1,6 +1,6 @@
-//! Idle-time heap compaction: runs only as the tail of a requested idle
-//! collection (see `Realm::request_idle_gc` / `Realm::gc_idle`), never in
-//! the slices the allocator paces, so running programs never pay for it.
+//! Heap compaction runs between tasks, with no script frame or native
+//! holding a pointer into a buffer. A pass follows a requested idle cycle
+//! or a paced collection of a large heap.
 //!
 //! A cursor walks the object table in time-boxed slices and, for each live
 //! object,
@@ -35,8 +35,8 @@ use std::collections::HashMap;
 const MAX_DEDUP_UNITS: usize = 256;
 /// Most distinct strings the table remembers (bounds the pass's memory).
 const MAX_TABLE: usize = 1 << 21;
-/// Elements of one array, or entries of one map, between two looks at the budget.
-const PART: usize = 2048;
+/// Backing slots of a single object between clock checks.
+const PART: usize = 128;
 
 /// What a compaction pass achieved.
 #[derive(Debug, Default, Clone, Copy)]
@@ -147,16 +147,54 @@ impl Heap {
     }
 }
 
+/// Keep hash-table growth and destruction local to a small shard. The
+/// high bits pick the shard and the low bits still spread equal-length
+/// texts over its buckets. No shard can grow to the size of the heap.
+const SHARD_BITS: usize = 12;
+const SHARDS: usize = 1 << SHARD_BITS;
+
+#[derive(Default)]
+struct Strings {
+    shards: Vec<HashMap<u64, JsStr, FxBuild>>,
+    entries: usize,
+}
+
+impl Strings {
+    fn release(&mut self, budget: &mut GcBudget) -> bool {
+        if budget.exhausted() {
+            return false;
+        }
+        while let Some(shard) = self.shards.pop() {
+            let n = shard.len();
+            self.entries -= n;
+            drop(shard);
+            if budget.spend(1 + n / 4) || (n >= PART && budget.exhausted()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Passive for Strings {
+    fn step(&mut self, deadline: std::time::Instant) -> bool {
+        !self.release(&mut GcBudget::until(deadline))
+    }
+}
+
 /// State of a pass in progress (kept by the realm between slices).
 pub struct Compactor {
     cursor: usize,
-    /// Elements (or entries) already walked of the object at `cursor`, when a slice ended inside
-    /// it. The program may have changed it since, or another object may have its slot: what is
-    /// skipped then stays as it is.
+    /// Snapshot bounds keep the pass finite when the program appends to
+    /// the heap or an array faster than the collector visits it.
+    end: Option<usize>,
     inside: usize,
+    inside_end: usize,
     /// Also flush cold code (only when no frame runs at any slice).
     pub flush: bool,
-    table: HashMap<u64, JsStr, FxBuild>,
+    table: Strings,
+    forgetting: bool,
+    finishing: bool,
     pub stats: CompactStats,
 }
 
@@ -166,15 +204,45 @@ impl Default for Compactor {
     }
 }
 
-impl Compactor {
-    /// Drop the table of canonical strings (the walk's position stays).
-    pub(crate) fn forget_strings(&mut self) {
-        if !self.table.is_empty() {
-            self.table = HashMap::default();
+impl Drop for Compactor {
+    fn drop(&mut self) {
+        // Navigation can interrupt a pass before its normal release.
+        if self.table.entries > PART && teardown_deferred() {
+            park_passive(Box::new(std::mem::take(&mut self.table)));
         }
     }
+}
+
+impl Compactor {
+    /// A collection interrupted the walk. The strings are strong handles.
+    /// Release them under the next compaction budget before using the table.
+    pub(crate) fn forget_strings(&mut self) {
+        self.forgetting = !self.table.shards.is_empty();
+    }
+
+    pub(crate) fn restart(&mut self, flush: bool) {
+        self.forget_strings();
+        self.finishing = false;
+        self.flush = flush;
+        self.cursor = 0;
+        self.end = None;
+        self.inside = 0;
+        self.inside_end = 0;
+        self.stats = CompactStats::default();
+    }
+
     pub fn new() -> Compactor {
-        Compactor { cursor: 0, inside: 0, flush: false, table: HashMap::default(), stats: CompactStats::default() }
+        Compactor {
+            cursor: 0,
+            end: None,
+            inside: 0,
+            inside_end: 0,
+            flush: false,
+            table: Strings::default(),
+            forgetting: false,
+            finishing: false,
+            stats: CompactStats::default(),
+        }
     }
 }
 
@@ -185,23 +253,21 @@ fn table_key(hash: u32, len: usize) -> u64 {
     (len as u64) << 31 | (hash >> 1) as u64
 }
 
-/// The part of `len` elements to walk from `from` on, and whether it is the last one.
-fn part(from: usize, len: usize) -> (std::ops::Range<usize>, bool) {
-    let from = from.min(len);
-    let to = len.min(from + PART);
-    (from..to, to == len)
-}
-
 /// Make `v`, when it is a short flat string, the shared instance of its text.
-fn share(table: &mut HashMap<u64, JsStr, FxBuild>, stats: &mut CompactStats, v: &mut Value) {
+fn share(table: &mut Strings, stats: &mut CompactStats, v: &mut Value) {
     let s = match v.v() {
         V::String(s) if s.len() <= MAX_DEDUP_UNITS => s.clone(),
         _ => return,
     };
     // Ropes that were not read yet are left alone (not flattened here).
     let Some(units) = s.census_units() else { return };
-    let key = table_key(s.hash32(), units.len());
-    if let Some(canon) = table.get_mut(&key) {
+    let hash = s.hash32();
+    let key = table_key(hash, units.len());
+    if table.shards.is_empty() {
+        table.shards.resize_with(SHARDS, HashMap::default);
+    }
+    let shard = &mut table.shards[(hash >> (32 - SHARD_BITS)) as usize];
+    if let Some(canon) = shard.get_mut(&key) {
         if canon.bits() == s.bits() {
             return;
         }
@@ -217,8 +283,9 @@ fn share(table: &mut HashMap<u64, JsStr, FxBuild>, stats: &mut CompactStats, v: 
             *v = Value::String(canon.clone());
             stats.strings_shared += 1;
         }
-    } else if table.len() < MAX_TABLE {
-        table.insert(key, s);
+    } else if shard.len() < MAX_TABLE / SHARDS {
+        shard.insert(key, s);
+        table.entries += 1;
     }
 }
 
@@ -226,6 +293,9 @@ impl Heap {
     /// Compact objects from the cursor on until the budget is spent;
     /// returns whether the whole table was walked.
     pub(crate) fn compact_step(&mut self, c: &mut Compactor, budget: &mut GcBudget) -> bool {
+        if self.phase != GcPhase::Idle || budget.exhausted() {
+            return false;
+        }
         let mut flushed = false;
         let done = self.compact_walk(c, budget, &mut flushed);
         if flushed {
@@ -235,8 +305,18 @@ impl Heap {
     }
 
     fn compact_walk(&mut self, c: &mut Compactor, budget: &mut GcBudget, flushed: &mut bool) -> bool {
+        if c.finishing {
+            return c.table.release(budget);
+        }
+        if c.forgetting {
+            if !c.table.release(budget) {
+                return false;
+            }
+            c.forgetting = false;
+        }
         let now = self.gc_cycles;
-        while c.cursor < self.objects.len() {
+        let end = (*c.end.get_or_insert(self.objects.len())).min(self.objects.len());
+        while c.cursor < end {
             let i = c.cursor;
             c.cursor += 1;
             let from = std::mem::take(&mut c.inside);
@@ -247,50 +327,58 @@ impl Heap {
                 continue;
             };
             let Compactor { table, stats, flush, .. } = c;
-            let mut work = 1;
-            // Where to go on in this object, if there is more of it than one part.
-            let mut rest = None;
+            let props = o.props.value_slots();
             if from == 0 {
                 stats.objects += 1;
-                work += o.props.len() / 8;
-                o.props.compact_values(&mut |v| share(table, stats, v));
+                c.inside_end = props + match &o.kind {
+                    ObjectKind::Array { elements, .. } => elements.len(),
+                    ObjectKind::Scope(s) => s.slots.len(),
+                    ObjectKind::Map(m) | ObjectKind::Set(m) => m.entries.len(),
+                    _ => 0,
+                };
+            }
+            // Only indices cross a yield. A changed or recycled object
+            // may get less sharing, but every range uses its current size.
+            let mut part = TraceWindow::new(from, PART.min(c.inside_end.saturating_sub(from)));
+            let range = part.take(props);
+            let mut work = 1 + range.len() / 4;
+            if !range.is_empty() {
+                o.props.compact_values(range, &mut |v| share(table, stats, v));
+            }
+            if from == 0 {
                 stats.props_bytes += o.props.trim_values();
             }
+            let at_end = from + PART >= c.inside_end;
             match &mut o.kind {
                 ObjectKind::Array { elements, .. } => {
-                    let (range, last) = part(from, elements.len());
-                    work += range.len() / 8;
-                    if !last {
-                        rest = Some(range.end);
-                    }
+                    let range = part.take(elements.len());
+                    work += range.len() / 4;
                     for v in &mut elements[range] {
                         share(table, stats, v);
                     }
                     let (len, cap) = (elements.len(), elements.capacity());
-                    if last && cap > len + len / 2 && cap - len >= 4 {
+                    if (at_end || !part.more) && cap > len + len / 2 && cap - len >= 4 {
                         elements.shrink_to_fit();
                         stats.array_bytes += (cap - elements.capacity()) * std::mem::size_of::<Value>();
                     }
                 }
                 ObjectKind::Function(cl) => {
-                    if *flush && flush_closure(cl, FlushRule::idle(now)) {
+                    if *flush && (at_end || !part.more) && flush_closure(cl, FlushRule::idle(now)) {
                         stats.code_flushed += 1;
-                        // Call-site caches point at the code just let go.
+                        // Invalidate call-site caches even when this slice yields.
                         *flushed = true;
                     }
                 }
                 ObjectKind::Scope(s) => {
-                    work += s.slots.len() / 8;
-                    for v in s.slots.iter_mut() {
+                    let range = part.take(s.slots.len());
+                    work += range.len() / 4;
+                    for v in &mut s.slots[range] {
                         share(table, stats, v);
                     }
                 }
                 ObjectKind::Map(m) | ObjectKind::Set(m) => {
-                    let (range, last) = part(from, m.entries.len());
-                    work += range.len() / 4;
-                    if !last {
-                        rest = Some(range.end);
-                    }
+                    let range = part.take(m.entries.len());
+                    work += range.len() / 2;
                     for (k, v) in m.entries[range].iter_mut().flatten() {
                         share(table, stats, k);
                         share(table, stats, v);
@@ -298,15 +386,16 @@ impl Heap {
                 }
                 _ => {}
             }
-            if let Some(at) = rest {
-                (c.cursor, c.inside) = (i, at);
+            if part.more && !at_end {
+                (c.cursor, c.inside) = (i, from + PART);
             }
-            if budget.spend(work) {
+            if budget.spend(work) || (work >= PART / 4 && budget.exhausted()) {
                 return false;
             }
         }
-        c.stats.table_entries = c.table.len();
-        true
+        c.stats.table_entries = c.table.entries;
+        c.finishing = true;
+        c.table.release(budget)
     }
 }
 
@@ -328,6 +417,10 @@ mod tests {
 
     /// Slices that ended inside an object, and what the pass did.
     fn walk(realm: &mut crate::Realm, units: usize, between: &mut dyn FnMut(&mut crate::Realm, usize)) -> (usize, CompactStats) {
+        // The script that built the test data may have yielded mid-cycle.
+        if realm.gc_in_progress() {
+            realm.gc();
+        }
         let mut c = Compactor::new();
         let (mut slices, mut inside) = (0, 0);
         while !realm.heap.compact_step(&mut c, &mut GcBudget::units(units)) {
@@ -341,6 +434,72 @@ mod tests {
     const MAKE: &str = "var list = [], map = new Map(); for (var i = 0; i < 50000; i++) { list.push('value ' + (i % 25000)); map.set(i, 'entry ' + (i % 10000)); }\
         for (var i = 0; i < 50000; i++) { list[i].charCodeAt(0); map.get(i).charCodeAt(0); }";
     const RIGHT: &str = "var bad = 0; for (var i = 0; i < 50000; i++) { if (list[i] !== 'value ' + (i % 25000)) bad++; if (map.get(i) !== 'entry ' + (i % 10000)) bad++; } bad";
+
+    #[test]
+    fn one_cursor_covers_dictionary_slots_and_scope_values() {
+        use crate::value::PropertyKey;
+        let mut heap = Heap::new();
+        let n = 3 * PART + 9;
+        let slots = (0..n).map(|_| Value::str("repeat")).collect();
+        let mut o = Object::new(None, ObjectKind::Scope(ScopeBox::from_values(slots, None, None)));
+        for i in 0..n {
+            o.props.insert(PropertyKey::from(format!("v{i}").as_str()), Property::data(Value::str("repeat"), ALL));
+        }
+        heap.alloc(o);
+        let mut c = Compactor::new();
+        for part in 1..=6 {
+            assert!(!heap.compact_step(&mut c, &mut GcBudget::units(1)));
+            assert_eq!(c.inside, part * PART);
+        }
+        assert!(heap.compact_step(&mut c, &mut GcBudget::unlimited()));
+        assert_eq!(c.stats.objects, 1);
+        assert_eq!(c.stats.strings_shared, 2 * n - 1);
+        assert_eq!(c.stats.table_entries, 1);
+        assert!(c.table.shards.is_empty());
+    }
+
+    #[test]
+    fn a_pass_can_finish_while_the_array_and_heap_keep_growing() {
+        let mut heap = Heap::new();
+        let n = PART * 3;
+        let a = heap.alloc(Object::new(None, ObjectKind::Array { length: n as u32, elements: vec![Value::Undefined; n] }));
+        let mut c = Compactor::new();
+        let mut steps = 0;
+        while !heap.compact_step(&mut c, &mut GcBudget::units(1)) {
+            steps += 1;
+            assert!(steps <= 4);
+            let ObjectKind::Array { elements, length } = &mut heap.get_mut(a).kind else { unreachable!() };
+            elements.resize(elements.len() + PART * 2, Value::Undefined);
+            *length = elements.len() as u32;
+            heap.alloc(Object::new(None, ObjectKind::Ordinary));
+        }
+        assert_eq!(c.stats.objects, 1);
+    }
+
+    #[test]
+    fn canonical_strings_are_released_in_steps_after_interruption_and_completion() {
+        let mut heap = Heap::new();
+        let elements: Vec<_> = (0..PART * 4).map(|i| Value::str(&format!("item-{i}"))).collect();
+        let id = heap.alloc(Object::new(None, ObjectKind::Array { length: elements.len() as u32, elements }));
+        let mut c = Compactor::new();
+        assert!(!heap.compact_step(&mut c, &mut GcBudget::units(1)));
+        assert_eq!(c.inside, PART);
+        let entries = c.table.entries;
+        assert!(entries > 0);
+        c.forget_strings();
+        heap.collect(&[id]);
+        assert_eq!(c.table.entries, entries);
+        assert!(!heap.compact_step(&mut c, &mut GcBudget::units(1)));
+        assert_eq!(c.inside, PART);
+        assert!(!c.table.shards.is_empty() && c.table.shards.len() < SHARDS);
+        while !c.finishing {
+            assert!(!heap.compact_step(&mut c, &mut GcBudget::units(64)));
+        }
+        assert!(c.stats.table_entries > 0);
+        assert!(!c.table.shards.is_empty());
+        assert!(heap.compact_step(&mut c, &mut GcBudget::unlimited()));
+        assert!(c.table.shards.is_empty());
+    }
 
     /// A slice ends inside a large array or map, and the next one goes on there.
     #[test]

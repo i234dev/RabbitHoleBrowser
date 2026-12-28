@@ -405,6 +405,10 @@ fn active_frame_collect(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Va
     let before = realm.jit.live_entries;
     stats.gc_depth.set(before);
     assert_eq!(before > 0, stats.expected_native, "GC hook must retain the caller's generated frame");
+    // The getter reentered JS with a pending return to its caller. A
+    // collection is safe here but moving storage must wait for the host.
+    assert_eq!(realm.compact_now().objects, 0);
+    assert!(realm.idle_gc_requested());
     // Prove collection happened, rather than counting a request that could be
     // deferred: this fresh object has no GC root, and alloc does not collect.
     let unreachable = realm.new_object();
@@ -484,6 +488,8 @@ fn native_property_getter_keeps_generated_frame_live_during_gc() {
             assert_eq!(stats.getter_calls.get(), 3, "exercise both initial lookup and cached getter");
             assert_eq!(stats.collections.get(), 3, "all three GC probes were really reclaimed");
             assert_eq!(realm.jit.live_entries, 0);
+            assert!(realm.compact_now().objects > 0);
+            assert!(!realm.idle_gc_requested());
             if !stats.expected_native { assert_eq!(realm.jit_entries(), initial_entries); }
             assert!(realm.frames.is_empty() && realm.vstack.is_empty() && realm.new_target_stack.is_empty());
             assert!(realm.native_roots.is_empty());

@@ -109,9 +109,14 @@ pub fn settle(engine: &Engine, page: &mut Page, wait_ms: u64) -> Option<PendingN
             if wait.is_zero() {
                 break;
             }
-            // Idle until the next task: collector work first.
-            let until = Instant::now() + wait;
-            engine.idle_gc(page, until);
+            // Yield between slices when an arrival can make a task ready.
+            let until = (Instant::now() + wait).min(deadline);
+            loop {
+                let step = Instant::now() + Duration::from_millis(1);
+                if step > until || signal.zip(seen).is_some_and(|(s, n)| s.arrivals() != n) || !engine.idle_gc(page, step) {
+                    break;
+                }
+            }
             let rest = until.saturating_duration_since(Instant::now());
             match signal.zip(seen) {
                 Some((signal, seen)) => signal.wait(seen, Some(rest)),
