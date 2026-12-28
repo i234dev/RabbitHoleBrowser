@@ -227,6 +227,9 @@ pub(super) struct Boundary {
     navigation: bool,
     main: bool,
     moved: Arc<Mutex<Option<Url>>>,
+    /// The request was for an opaque client that named nobody the process
+    /// may speak for.
+    pub(super) renamed_opaque: bool,
 }
 
 impl Boundary {
@@ -234,12 +237,13 @@ impl Boundary {
         #[cfg(test)]
         if !scope.restrict {
             // The unbound broker fixtures never have a site to check.
-            return Ok(Self { scope, navigation: false, main: false, moved: Arc::default() });
+            return Ok(Self { scope, navigation: false, main: false, moved: Arc::default(), renamed_opaque: false });
         }
         clean_transport(plan)?;
         let req = &mut plan.request;
         let navigation = req.dest.is_navigation();
         let moved = Arc::new(Mutex::new(None));
+        let mut renamed_opaque = false;
         if navigation {
             if !scope.hosts(&req.url) || (main && req.dest == Destination::IFrame && req.redirect_handoff.is_none()) {
                 return Err(denied());
@@ -271,6 +275,7 @@ impl Boundary {
             let valid = |url: &Url| embedding::clean_url(url) && scope.hosts(url);
             // An opaque client stays opaque; only its attribution changes.
             if !req.client().creator().is_some_and(valid) {
+                renamed_opaque = !matches!(req.client(), Initiator::Page(_));
                 let client = match (req.client(), scope.primary_url()) {
                     (Initiator::Page(_), Some(primary)) => Initiator::of(&primary),
                     (_, primary) => Initiator::Opaque(primary),
@@ -279,7 +284,7 @@ impl Boundary {
             }
             if req.referer.as_ref().is_some_and(|url| !valid(url)) { req.referer = None; }
         }
-        Ok(Self { scope, navigation, main, moved })
+        Ok(Self { scope, navigation, main, moved, renamed_opaque })
     }
 
     pub(super) fn redirect_error(&self, error: FetchError) -> FetchError {

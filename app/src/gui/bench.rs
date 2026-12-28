@@ -120,6 +120,11 @@ impl BenchPage {
         self.app.next_epoch += 1;
         self.config.site = Some(key);
         tab.view = Some(self.config.view);
+        // As a tab's: what a page of this device asks for goes on. (Nobody is
+        // here to give a public one permission.)
+        let network = rabbithole_engine::net::local_network::LocalNetwork::default();
+        if let Some(before) = self.app.tabs[0].content.as_ref().and_then(|content| content.local_network.as_ref()) { network.inherit(before); }
+        self.config.loader.fetcher.local_network = Some(network);
         tab.content = Some(ContentHandle::spawn(1, epoch, self.config.clone(), self.app.sink.clone()));
         self.app.tabs[0] = tab;
         self.handle().send(ToContent::SetActive(true));

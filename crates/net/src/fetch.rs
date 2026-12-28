@@ -431,6 +431,9 @@ pub struct Request {
     /// Direct browser navigation only. No renderer or IPC input can
     /// install this callback, or supply an address for it.
     pub document_response: Option<fn(&crate::local_network::LocalNetwork, &Url, Option<crate::local_network::Peer>, &[(String, String)], &str)>,
+    /// This loads the document of a tab, as the browser knows: it is set where
+    /// the load is run, never read from a renderer or kept for a worker.
+    pub main_navigation: bool,
     /// Follow redirects (default true). `false` returns 3xx responses as
     /// they are (same as `redirect = Manual`).
     pub follow_redirects: bool,
@@ -504,6 +507,7 @@ impl Request {
             navigation_redirect: None,
             network_redirect: None,
             document_response: None,
+            main_navigation: false,
             follow_redirects: true,
             dest: Destination::Document,
             script_encoding: None,
@@ -2812,7 +2816,13 @@ impl Fetcher {
         }).cloned().collect();
         let mut redirect_headers = RedirectHeaders::default();
         let secure_client = client.is_secure();
-        let mut network = self.local_network.as_ref().map(|n| n.request(client, self.is_page(req), req.cancel.as_ref()));
+        let page = self.is_page(req);
+        let (main, passed_on) = (page && req.main_navigation, page && req.mode == Some(RequestMode::Navigate));
+        let mut network = self.local_network.as_ref().map(|n| match req.cancel.as_ref() {
+            cancel if main => n.main_navigation(cancel),
+            cancel if passed_on => n.passed_on(client, &url, req.network_redirect.is_some(), cancel),
+            cancel => n.request(client, page, cancel),
+        });
         let mut network_redirect = req.network_redirect.clone();
         if let (Some(check), Some(from)) = (&mut network, &network_redirect) {
             check.redirected(from, None);
@@ -3136,6 +3146,10 @@ impl Fetcher {
                 if req.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("service-worker") && value.as_bytes() == b"script") {
                     network.worker_script(client, &url, hop.peer);
                 }
+            }
+            // (A redirect followed by hand is no document.)
+            if let Some(network) = self.local_network.as_ref().filter(|_| req.dest.is_navigation() && !main && !passed_on && !is_redirect) {
+                network.frame_delivered(&url, hop.peer);
             }
             let raw_head = (tainting == ResponseType::Opaque).then(|| (hop.status, hop.headers.clone()));
             let (status, headers, body, kind) = match tainting {

@@ -38,12 +38,13 @@ pub(super) fn delivered(
     network: &LocalNetwork, url: &Url, peer: Option<Peer>, headers: &[(String, String)],
     inherited: FeatureSet, ancestors: &[String],
 ) {
-    if peer.is_none() || rabbithole_engine::response_is_opaque(headers, url) {
+    if peer.is_none() {
         network.forget_document();
         return;
     }
     let (local, loopback) = features(url, headers, inherited, ancestors);
     network.delivered(url, peer, local, loopback);
+    if rabbithole_engine::response_is_opaque(headers, url) { network.make_opaque(); }
 }
 
 /// The document at `url` came from a service worker, not from a response the

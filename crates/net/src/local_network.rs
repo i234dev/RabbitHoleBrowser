@@ -201,6 +201,9 @@ pub trait Permission: Send + Sync {
 struct Document {
     origin: String,
     space: AddressSpace,
+    /// Its origin is opaque: `origin` only says where its response came from,
+    /// and no permission is for it.
+    opaque: bool,
     local: bool,
     loopback: bool,
     /// The spaces whose question the user put off, one bit each. Shared with
@@ -233,10 +236,30 @@ pub struct LocalNetwork {
     /// the last time. A registration lives as long as the tab's renderer, and
     /// so does this record.
     workers: Arc<Mutex<BTreeMap<String, AddressSpace>>>,
+    /// The frames that share the document's loader, by the origin of their
+    /// responses: where those came from. An origin seen in two spaces has the
+    /// most public one. The next document starts with none.
+    frames: Arc<Mutex<BTreeMap<String, AddressSpace>>>,
 }
 
-/// More scripts than this from one tab, and none of them says anything.
+/// More scripts (or origins of frames) than this from one tab, and none of
+/// them says anything.
 const MOST_WORKERS: usize = 256;
+
+/// The name a document's response goes by here.
+fn source_name(url: &Url) -> Option<String> {
+    url.is_http().then(|| url.origin())
+}
+
+fn note(known: &Mutex<BTreeMap<String, AddressSpace>>, name: String, space: impl FnOnce(Option<AddressSpace>) -> AddressSpace) {
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+    if known.len() >= MOST_WORKERS && !known.contains_key(&name) {
+        known.values_mut().for_each(|space| *space = AddressSpace::Public);
+    } else {
+        let space = space(known.get(&name).copied());
+        known.insert(name, space);
+    }
+}
 
 impl std::fmt::Debug for LocalNetwork {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -257,6 +280,8 @@ impl LocalNetwork {
             permission: self.permission.clone(),
             restrictions: self.restrictions,
             workers: Arc::default(),
+            // (A frame of this document may be the one that asks for it.)
+            frames: Arc::new(Mutex::new(self.frames.lock().unwrap_or_else(|e| e.into_inner()).clone())),
         }
     }
 
@@ -270,7 +295,12 @@ impl LocalNetwork {
     /// previous document. Keep the receiver's own prompt and lifetime.
     pub fn inherit(&self, parent: &Self) {
         let source = parent.current().map(Arc::new);
-        *self.document.write().unwrap_or_else(|e| e.into_inner()) = source;
+        self.replace(source);
+    }
+
+    fn replace(&self, document: Option<Arc<Document>>) {
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.document.write().unwrap_or_else(|e| e.into_inner()) = document;
     }
 
     fn current(&self) -> Option<Document> {
@@ -278,7 +308,7 @@ impl LocalNetwork {
     }
 
     pub fn represents(&self, client: &Initiator) -> bool {
-        matches!(client, Initiator::Page(url) if self.current().is_some_and(|d| d.origin == url.origin()))
+        matches!(client, Initiator::Page(url) if self.current().is_some_and(|d| !d.opaque && d.origin == url.origin()))
     }
 
     /// Report a decision only for the current document and a feature
@@ -305,11 +335,38 @@ impl LocalNetwork {
         let doc = url.is_http().then(|| Document {
             origin: url.origin(),
             space,
+            opaque: false,
             local: local && url.scheme == "https",
             loopback: loopback && url.scheme == "https",
             put_off: Arc::default(),
         });
-        *self.document.write().unwrap_or_else(|e| e.into_inner()) = doc.map(Arc::new);
+        self.replace(doc.map(Arc::new));
+    }
+
+    /// The document's origin turned out opaque (a sandbox). It stays as local
+    /// as its response, and can be given no permission.
+    pub fn make_opaque(&self) {
+        let mut document = self.document.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(doc) = document.as_deref().filter(|doc| !doc.opaque) {
+            *document = Some(Arc::new(Document { opaque: true, local: false, loopback: false, ..doc.clone() }));
+        }
+    }
+
+    /// A frame of the document was given the response at `url`.
+    pub(crate) fn frame_delivered(&self, url: &Url, peer: Option<Peer>) {
+        let Some(name) = source_name(url) else { return };
+        let space = peer.map_or(AddressSpace::Public, Peer::space);
+        note(&self.frames, name, |before| before.map_or(space, |before| before.min(space)));
+    }
+
+    /// The space of a client that is not the document itself, from what this
+    /// tab was given: a frame's response, the document's for one without an
+    /// origin of its own, or else the script of the worker that made it.
+    fn space_of(&self, client: &Initiator) -> Option<AddressSpace> {
+        let name = source_name(client.creator()?)?;
+        let frame = self.frames.lock().unwrap_or_else(|e| e.into_inner()).get(&name).copied();
+        let document = self.current().filter(|doc| matches!(client, Initiator::Opaque(_)) && doc.origin == name).map(|doc| doc.space);
+        frame.into_iter().chain(document).min().or_else(|| self.known_worker_space(&name))
     }
 
     /// `client` was given the service worker script `url`. The script's own
@@ -318,27 +375,29 @@ impl LocalNetwork {
     /// anew. A public document that may reach a local address does not make a
     /// local worker of what it finds there: that would be more than the grant.
     pub(crate) fn worker_script(&self, client: &Initiator, url: &Url, peer: Option<Peer>) {
-        let asker = self.current().filter(|doc| matches!(client, Initiator::Page(page) if page.origin() == doc.origin));
+        let asker = match client {
+            Initiator::Page(_) if self.represents(client) => self.current().map(|doc| doc.space),
+            Initiator::Page(_) => self.space_of(client),
+            _ => None,
+        };
         let space = match (asker, peer) {
-            (Some(doc), Some(peer)) if doc.space != AddressSpace::Public => peer.space(),
+            (Some(asker), Some(peer)) if asker != AddressSpace::Public => peer.space(),
             _ => AddressSpace::Public,
         };
-        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        let name = url.without_fragment().to_string();
-        if workers.len() >= MOST_WORKERS && !workers.contains_key(&name) {
-            workers.values_mut().for_each(|space| *space = AddressSpace::Public);
-        } else {
-            workers.insert(name, space);
-        }
+        note(&self.workers, url.without_fragment().to_string(), |_| space);
     }
 
     /// The address space of the service workers of `origin`. Which of them
     /// answered only the renderer knows: the most public one counts. Public
     /// too when none is known.
     pub fn worker_space(&self, origin: &str) -> AddressSpace {
+        self.known_worker_space(origin).unwrap_or(AddressSpace::Public)
+    }
+
+    fn known_worker_space(&self, origin: &str) -> Option<AddressSpace> {
         self.workers.lock().unwrap_or_else(|e| e.into_inner()).iter()
             .filter(|(script, _)| Url::parse_absolute(script).is_some_and(|url| url.origin() == origin))
-            .map(|(_, space)| *space).min().unwrap_or(AddressSpace::Public)
+            .map(|(_, space)| *space).min()
     }
 
     /// The document at `url` came from a service worker, which may have made
@@ -350,7 +409,24 @@ impl LocalNetwork {
     }
 
     pub fn forget_document(&self) {
-        *self.document.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.replace(None);
+    }
+
+    /// The load of a tab's own document, whoever asked for it: local network
+    /// access does not cover those. Only the browser knows a request is one.
+    pub(crate) fn main_navigation(&self, cancel: Option<&CancelToken>) -> Check {
+        Check { source: Source::Main, ..self.request(&Initiator::default(), false, cancel) }
+    }
+
+    /// That load when a service worker makes the request. The worker reads
+    /// the answer, so it goes by where its script came from (`redirected`: a
+    /// public server sent the load here), or else as any other request.
+    pub(crate) fn passed_on(&self, client: &Initiator, url: &Url, redirected: bool, cancel: Option<&CancelToken>) -> Check {
+        let mut check = self.request(client, true, cancel);
+        if !redirected && !matches!(check.source, Source::User) && self.worker_space(&url.origin()) != AddressSpace::Public {
+            check.source = Source::Local;
+        }
+        check
     }
 
     /// Bind permissions to the origin that the browser actually loaded.
@@ -360,21 +436,18 @@ impl LocalNetwork {
         let source = match client {
             Initiator::Browser if navigation => Source::User,
             Initiator::Opaque(Some(u)) if navigation && Initiator::is_browser_page(u) => Source::User,
-            Initiator::Page(url) => {
-                let current = self.document.read().ok();
-                match current.as_deref().and_then(Option::as_ref).filter(|d| d.origin == url.origin()) {
-                    Some(doc) => {
-                        scope.document = Some(Arc::downgrade(doc));
-                        if doc.space == AddressSpace::Public {
-                            Source::Web(doc.restricted(self.restrictions))
-                        } else {
-                            Source::Local
-                        }
-                    }
+            _ => {
+                let current = self.document.read().ok().and_then(|doc| doc.clone());
+                scope.document = current.as_ref().map(Arc::downgrade);
+                match current.filter(|doc| !doc.opaque && matches!(client, Initiator::Page(url) if url.origin() == doc.origin)) {
+                    Some(doc) if doc.space == AddressSpace::Public => Source::Web(doc.restricted(self.restrictions)),
+                    Some(_) => Source::Local,
+                    // (What a public frame of this renderer may ask for only
+                    // the renderer knows: nothing, then.)
+                    None if self.space_of(client).is_some_and(|space| space != AddressSpace::Public) => Source::Local,
                     None => Source::Unknown,
                 }
             }
-            _ => Source::Unknown,
         };
         Check {
             source,
@@ -391,6 +464,8 @@ impl LocalNetwork {
 #[derive(Clone, Debug)]
 enum Source {
     User,
+    /// A tab's own document is loaded.
+    Main,
     Local,
     Web(Document),
     Unknown,
@@ -448,7 +523,7 @@ impl Check {
         if space == AddressSpace::Public { return true; }
         if self.scope.is_cancelled() { return false; }
         match &self.source {
-            Source::User | Source::Local => true,
+            Source::User | Source::Main | Source::Local => true,
             Source::Unknown => false,
             Source::Web(doc) => {
                 let allowed = if space == AddressSpace::Local { doc.local } else { doc.loopback };
@@ -471,6 +546,7 @@ impl Check {
             self.source = Source::Web(Document {
                 origin: from.origin(),
                 space: AddressSpace::Public,
+                opaque: false,
                 local: from.scheme == "https",
                 loopback: from.scheme == "https",
                 put_off: Arc::default(),
@@ -676,6 +752,54 @@ mod tests {
         assert_eq!(policy.worker_space("https://page.test"), Local);
         for n in 0..MOST_WORKERS { policy.worker_script(&client, &url(&format!("https://page.test/{n}.js")), at("10.0.0.5")); }
         assert_eq!(policy.worker_space("https://page.test"), Public, "too many to say");
+    }
+
+    #[test]
+    fn a_client_that_is_not_the_document_goes_by_the_response_it_came_with() {
+        let policy = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(true))));
+        let (page, frame) = (url("https://page.test/a"), url("https://frame.test/b"));
+        let opaque = |url: &Url| Initiator::Opaque(Some(url.clone()));
+        let local = |by: &LocalNetwork, client: &Initiator| by.request(client, false, None).allows(ip("10.0.0.5"));
+        policy.delivered(&page, at("10.0.0.1"), true, true);
+        assert!(local(&policy, &opaque(&page)), "a sandboxed document of the page's address");
+        assert!(!local(&policy, &Initiator::of(&frame)) && !local(&policy, &opaque(&frame)), "not seen");
+        assert!(!local(&policy, &Initiator::Opaque(None)));
+        policy.frame_delivered(&frame, at("10.0.0.2"));
+        assert!(local(&policy, &Initiator::of(&frame)) && local(&policy, &opaque(&frame)));
+        assert!(local(&policy.child(), &Initiator::of(&frame)), "a frame of the frame");
+        assert!(!policy.represents(&Initiator::of(&frame)));
+        // Its service worker is as local as it is.
+        policy.worker_script(&Initiator::of(&frame), &url("https://frame.test/sw.js"), at("10.0.0.2"));
+        assert_eq!(policy.worker_space("https://frame.test"), Local);
+        policy.frame_delivered(&frame, at("192.0.2.1"));
+        policy.frame_delivered(&frame, at("10.0.0.2"));
+        assert!(!local(&policy, &Initiator::of(&frame)) && !local(&policy, &opaque(&frame)), "the most public one");
+        // The next document knows nothing of the frames before it.
+        policy.frame_delivered(&url("https://other.test/"), at("10.0.0.2"));
+        policy.delivered(&page, at("192.0.2.1"), true, true);
+        assert!(!local(&policy, &Initiator::of(&url("https://other.test/"))));
+        // A permission is the origin's: an opaque one has none.
+        assert!(local(&policy, &Initiator::of(&page)) && !local(&policy, &opaque(&page)));
+        policy.make_opaque();
+        assert!(!local(&policy, &Initiator::of(&page)) && !local(&policy, &opaque(&page)));
+        assert!(!policy.represents(&Initiator::of(&page)));
+        policy.delivered(&page, at("10.0.0.1"), true, true);
+        policy.make_opaque();
+        assert!(local(&policy, &opaque(&page)) && !local(&policy, &Initiator::of(&page)));
+    }
+
+    #[test]
+    fn a_load_a_worker_passes_on_goes_by_its_script() {
+        let policy = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(false))));
+        let (page, own) = (url("https://page.test/"), url("https://device.test/x"));
+        let passes = |redirected| policy.passed_on(&Initiator::of(&page), &own, redirected, None).allows(ip("10.0.0.5"));
+        assert!(!passes(false), "no script is known");
+        policy.delivered(&own, at("10.0.0.5"), true, true);
+        policy.worker_script(&Initiator::of(&own), &url("https://device.test/sw.js"), at("10.0.0.5"));
+        assert!(passes(false) && !passes(true));
+        policy.worker_script(&Initiator::of(&own), &url("https://device.test/sw.js"), at("192.0.2.1"));
+        assert!(!passes(false));
+        assert!(policy.passed_on(&Initiator::Browser, &own, false, None).allows(ip("10.0.0.5")));
     }
 
     #[test]

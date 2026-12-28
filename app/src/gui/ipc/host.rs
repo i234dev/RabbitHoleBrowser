@@ -1833,13 +1833,16 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 if !keep_network || *opaque {
                     let policy = lock(&entry.policy).sender().header;
                     if let Some(network) = &lock(&entry.loader).fetcher.local_network {
-                        // No response of the browser's is this document: a
-                        // service worker of its site made or passed it on.
-                        if !*opaque && url.is_http() && (!scope.restrict || scope.hosts(url)) {
-                            crate::gui::local_network::delivered_by_worker(network, url, answer, policy);
-                        } else {
-                            network.forget_document();
+                        if !keep_network {
+                            // No response of the browser's is this document: a
+                            // service worker of its site made or passed it on.
+                            if url.is_http() && (!scope.restrict || scope.hosts(url)) {
+                                crate::gui::local_network::delivered_by_worker(network, url, answer, policy);
+                            } else {
+                                network.forget_document();
+                            }
                         }
+                        if *opaque { network.make_opaque(); }
                     }
                 }
             }
@@ -2700,6 +2703,10 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         lock(&t.entry.document).accepted(&plan.request);
     }
     let mut fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
+    // Nobody knows where a client the browser put another name to comes from.
+    if guard.renamed_opaque && fetcher.local_network.is_some() { fetcher.local_network = Some(Default::default()); }
+    // A worker reads the answer: that load goes by the worker.
+    plan.request.main_navigation = nav.is_some() && tab.as_deref().is_some_and(|t| t.entry.embedded.is_none());
     // (`<embed>` calls what it loads a document.)
     fetcher.framed = nav.is_none() && by_worker.is_none() || tab.as_deref().is_some_and(|t| t.entry.embedded.is_some());
     // Only a tab's own page may make the browser ask who the user is.

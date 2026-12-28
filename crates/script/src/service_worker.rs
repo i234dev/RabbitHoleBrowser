@@ -852,7 +852,8 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             let own = task.fetcher.take().or_else(|| if task.navigation { env.detached_fetcher() } else { None });
             if let Some(fetcher) = own {
                 let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
-                let request = task.request.clone();
+                let mut request = task.request.clone();
+                request.main_navigation = task.navigation;
                 std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
                 task.network = Some(rx);
             }
@@ -1373,6 +1374,8 @@ impl ServiceWorkerNavigationHandle {
             request.credentials = rabbithole_net::CredentialsMode::Include;
             request.redirect = rabbithole_net::RedirectMode::Manual;
             request.follow_redirects = false;
+            // (Only what nobody but the document reads: see the fallback.)
+            request.main_navigation = false;
             self.pending = if let Some(worker) = worker {
                 // Navigation preload: the same request, fetched in parallel
                 // with the fetch event (GET navigations only).
@@ -1392,6 +1395,7 @@ impl ServiceWorkerNavigationHandle {
                 s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload, fetcher: None });
                 Some(NavigationPending::Worker(rx, token))
             } else {
+                request.main_navigation = true;
                 match env.fetch_background(request) {
                     Some(rx) => Some(NavigationPending::Network(rx)),
                     None => return self.finish(Err("Navigation requires asynchronous network support".into())),

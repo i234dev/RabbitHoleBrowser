@@ -147,11 +147,8 @@ fn run(mut job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(Downlo
         Some(response) => {
             if !matches!(response.status, 204 | 205) {
                 if let Some(network) = &job.loader.fetcher.local_network {
-                    if rabbithole_engine::response_is_opaque(&response.headers, &response.url) {
-                        network.forget_document();
-                    } else {
-                        super::local_network::delivered_by_worker(network, &response.url, response.from, response.header("permissions-policy").map(str::to_string));
-                    }
+                    super::local_network::delivered_by_worker(network, &response.url, response.from, response.header("permissions-policy").map(str::to_string));
+                    if rabbithole_engine::response_is_opaque(&response.headers, &response.url) { network.make_opaque(); }
                 }
             }
             if matches!(response.status, 204 | 205) {
@@ -173,6 +170,7 @@ fn run(mut job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(Downlo
         None => {
             let _top_level = TopLevelGuard::set();
             job.request.document_response = Some(super::local_network::direct);
+            job.request.main_navigation = true;
             job.loader.load_request(&job.request, job.viewport)
         }
     };
