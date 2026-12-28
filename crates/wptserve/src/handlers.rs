@@ -14,6 +14,7 @@ pub fn handle(req: &Request, cfg: &Config) -> Option<Response> {
         "/html/syntax/speculative-parsing/resources/stash.py" => Some(speculative_stash(req, cfg)),
         "/FileAPI/file/resources/echo-content-escaped.py" => Some(echo_content(req, true)),
         "/fetch/api/resources/echo-content.py" => Some(echo_content(req, false)),
+        "/html/semantics/scripting-1/the-script-element/module/resources/delayed-modulescript.py" => Some(delayed_module(req)),
         "/dom/nodes/encoding.py" => Some(meta_charset(req)),
         _ => None,
     }
@@ -33,6 +34,13 @@ fn slow(req: &Request) -> Response {
     let ms = req.get("delay").and_then(|d| d.parse::<f64>().ok()).unwrap_or(2000.0);
     std::thread::sleep(std::time::Duration::from_millis(ms.clamp(0.0, 30_000.0) as u64));
     Response::new(200, "", Vec::new())
+}
+
+/// `delayed-modulescript.py?ms=MS`: a module after `ms` ms (default 500).
+fn delayed_module(req: &Request) -> Response {
+    let ms = req.get("ms").and_then(|d| d.parse::<f64>().ok()).unwrap_or(500.0);
+    std::thread::sleep(std::time::Duration::from_millis(ms.clamp(0.0, 30_000.0) as u64));
+    Response::new(200, "text/javascript", b"export let delayedLoaded = true;".to_vec())
 }
 
 /// The speculative parsing tests' stash: `action=put` records the request's
