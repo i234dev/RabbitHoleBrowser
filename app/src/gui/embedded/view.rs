@@ -14,7 +14,7 @@ pub(super) struct Placement {
     pub interactive: bool,
     pub(super) clip: Rect,
     pub(super) scroll: (f32, f32),
-    revision: u64,
+    pub(super) revision: u64,
     token: u8,
     /// The frame is drawn rotated, scaled or skewed: the map from device px
     /// relative to `origin` to the child's box (see `RemoteMatte::xform`).
@@ -35,6 +35,9 @@ pub(super) struct Display {
     /// Boxes that show the page for want of a picture, and who owns each: the
     /// token its pixels have, and the owner's.
     empty: Vec<(u8, u8)>,
+    /// An exposed marker of the player just leaving fullscreen, awaiting
+    /// its own smaller picture. Ordinary hit tests still pass through it.
+    gap: Option<Placement>,
     scratch: Scratch,
 }
 
@@ -177,13 +180,14 @@ impl Display {
     }
 
     pub(super) fn invalidate(&mut self) {
+        // Keep the token-to-route map with the pixels until the next reset.
+        // Only a pending fullscreen exit can use it, to pin a destination.
         self.valid = false;
-        self.layers.clear();
-        self.holes.clear();
-        self.empty.clear();
     }
 
-    pub(super) fn holes(&self) -> &[Hole] { &self.holes }
+    pub(super) fn holes(&self) -> &[Hole] {
+        if self.valid { &self.holes } else { &[] }
+    }
 
     /// The topmost placeholder under a point in page CSS px.
     pub(super) fn hole_at(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hole> {
@@ -199,6 +203,7 @@ impl Display {
     }
 
     pub(super) fn layer(&self, route: Route) -> Option<Placement> {
+        if !self.valid { return None; }
         self.layers.iter().find(|p| p.route == route).copied()
     }
 
@@ -279,6 +284,17 @@ impl Display {
         self.layers.iter().find(|p| p.token == token).copied()
     }
 
+    /// The last picture can identify a press even between two layouts.
+    /// A current hit test after composition is still required for delivery.
+    pub(super) fn exit_pixel(&self, route: Route, (x, y): (f32, f32), scroll: (f32, f32)) -> Option<Placement> {
+        if self.scroll != scroll { return None; }
+        let (px, py) = (self.area.x + x * self.scale, self.area.y + y * self.scale);
+        if !self.area.contains(px, py) || self.holes.iter().any(|h| h.rect.contains(px, py)) { return None; }
+        let token = self.surface.hit(px, py)?;
+        self.layers.iter().chain(self.gap.iter())
+            .find(|p| p.token == token && p.route == route && p.interactive).copied()
+    }
+
     fn bytes(&self) -> usize {
         self.surface.bytes() + self.scratch.canvas.as_ref().map_or(0, |c| c.data.capacity() * 4)
     }
@@ -349,6 +365,7 @@ impl Owner<'_> {
 
 impl Tree {
     pub(in crate::gui) fn present(&mut self, root: &Frame, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) {
+        let exiting = self.exiting_frame();
         let display = &mut self.display;
         display.invalidate();
         if self.nodes.is_empty() {
@@ -357,6 +374,10 @@ impl Tree {
         }
         if root.remote_revision != self.root_revision || (root.scale - scale).abs() >= 0.001
             || area.is_empty() || !display.surface.reset(dst) { return; }
+        display.layers.clear();
+        display.holes.clear();
+        display.empty.clear();
+        display.gap = None;
         display.area = area;
         display.scale = scale;
         display.scroll = placement_scroll(root, scroll);
@@ -403,20 +424,35 @@ impl Tree {
             let corner = (x.round() as i32, y.round() as i32);
             let patch = owner_frame.unders.iter().find(|u| u.id == node.spec.id).filter(|_| warp.is_none() && !node.spec.warped);
             let Some((doc, frame)) = ready else {
-                // Nothing to show yet: the page shows through, as through an
-                // empty document. The box stays the owner's.
-                let Some(patch) = patch else { continue };
+                // The owner shows through a box that has no picture. If the
+                // player is resizing, retain the identity of its marker too.
+                let gap = node.document.as_ref().filter(|d| {
+                    exiting == Some(Route::of(&d.handle)) && d.url.is_some()
+                        && node.shown() && node.spec.interactive && parent.interactive && !node.spec.warped && warp.is_none()
+                });
+                if patch.is_none() && gap.is_none() { continue; }
                 let size = ((node.spec.rect.w * scale).round().max(1.0) as u32, (node.spec.rect.h * scale).round().max(1.0) as u32);
                 if u64::from(size.0) * u64::from(size.1) > MAX_EMPTY_PIXELS { continue; }
-                let (nodes, layers) = (&self.nodes, &display.layers);
-                let scratch = display.scratch.pixels(size, None, |dst| {
-                    let visible = Rect::new((clip.x - x).floor() - 1.0, (clip.y - y).floor() - 1.0, clip.w.ceil() + 3.0, clip.h.ceil() + 3.0);
-                    let visible = visible.intersect(&Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
-                    Owner { nodes, layers, root, area, scroll, scale }.paint_under(dst, parent, owner_frame, corner, visible, patch);
-                });
                 let token = (index + 1) as u8;
-                let (_, composed) = display.surface.put_composed(dst, scratch, size, (x, y), clip, marker, parent.token, token, matte, false);
+                let (owned, composed) = if let Some(patch) = patch {
+                    let (nodes, layers) = (&self.nodes, &display.layers);
+                    let scratch = display.scratch.pixels(size, None, |dst| {
+                        let visible = Rect::new((clip.x - x).floor() - 1.0, (clip.y - y).floor() - 1.0, clip.w.ceil() + 3.0, clip.h.ceil() + 3.0);
+                        let visible = visible.intersect(&Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
+                        Owner { nodes, layers, root, area, scroll, scale }.paint_under(dst, parent, owner_frame, corner, visible, patch);
+                    });
+                    display.surface.put_composed(dst, scratch, size, (x, y), clip, marker, parent.token, token, matte, false)
+                } else {
+                    let marked = matte.is_none() && display.surface.mark_gap(dst, size, (x, y), clip, marker, parent.token, token);
+                    (marked, marked)
+                };
                 if composed { display.empty.push((token, parent.token)); }
+                if let Some(doc) = gap.filter(|_| owned) {
+                    display.gap = Some(Placement {
+                        route: Route::of(&doc.handle), origin: (x, y), interactive: true, clip,
+                        scroll: doc.scroll, revision: doc.revision, token, warp: None, clear: false,
+                    });
+                }
                 continue;
             };
             let raster = doc.view.scale;

@@ -2,6 +2,8 @@
 //! replaced target cannot redirect a pending release or text to its owner.
 //! Android adds touch drags: a drag latches to one child for its duration.
 
+mod fullscreen;
+
 use super::placeholder::{Key, PLACEHOLDERS};
 use super::view::Placement;
 use super::{App, ContentHandle, Document, Frame, PageState, Route, ToContent, Tree};
@@ -94,6 +96,7 @@ struct Wheel {
 #[derive(Default)]
 pub(super) struct Input {
     root: Cell<PageState>,
+    pub(super) exit: fullscreen::Exit,
     focus: Cell<Target>,
     point: Cell<Point>,
     control: Cell<Option<(NodeId, Rect)>>,
@@ -265,7 +268,7 @@ impl Tree {
     fn target(&self, (x, y): Point, scroll: Point) -> Target {
         if !x.is_finite() || !y.is_finite() { return Target::Blocked; }
         if self.nodes.is_empty() { return Target::Root; }
-        if !self.display.current(scroll) { return Target::Blocked; }
+        if !self.display.current(scroll) || self.exit_point((x, y), scroll).is_some() { return Target::Blocked; }
         let Some(hit) = self.display.hit(x, y, scroll) else { return Target::Root };
         if !self.ready(hit.route) { return Target::Blocked; }
         Target::Child(hit.route)
@@ -295,8 +298,14 @@ impl Tree {
 
     /// Android synthesizes the click on UP. Both ends of the gesture
     /// must refer to the same worker and visible document point.
-    #[cfg(target_os = "android")]
+    #[cfg(any(test, target_os = "android"))]
     pub(in crate::gui) fn touch_target(&self, css: Point, scroll: Point) -> Option<(u64, i32, i32)> {
+        // Keep both ends pinned while the click of a tap waits for the
+        // new picture. No raw touch goes to a stale document.
+        if let Some((route, (x, y))) = self.exit_point(css, scroll) {
+            let scale = self.document(route)?.view.scale;
+            return Some((route.epoch, (x * scale).round() as i32, (y * scale).round() as i32));
+        }
         match self.target(css, scroll) {
             Target::Root => Some((0, 0, 0)),
             Target::Blocked => None,
@@ -429,6 +438,7 @@ impl Tree {
     }
 
     pub(in crate::gui) fn root_state(&self, mut state: PageState) -> PageState {
+        if self.input.root.get().fullscreen && !state.fullscreen { self.begin_fullscreen_exit(); }
         self.input.root.set(state);
         self.update_focus(&mut state);
         state
@@ -478,6 +488,7 @@ impl Tree {
     }
 
     pub(in crate::gui) fn cancel_input(&self) {
+        self.cancel_fullscreen_exit();
         self.hover(None, None, Modifiers::default());
         if let Some((Target::Child(route), button)) = self.input.press.take() {
             if let Some(doc) = self.document(route) {
@@ -533,6 +544,7 @@ impl Tree {
     pub(in crate::gui) fn route(&self, msg: &ToContent, scroll: Point, root: Option<&ContentHandle>) -> bool {
         // Leaving another process's fullscreen never depends on it: the
         // browser takes Escape and unfullscreens the whole page.
+        if matches!(msg, ToContent::ExitFullscreen) { self.begin_fullscreen_exit(); }
         if let ToContent::Key(key) = msg {
             if key.key == "Escape" && self.covering().is_some() {
                 if key.pressed { self.exit_fullscreen(root); }
@@ -875,6 +887,8 @@ fn step(at: f32, max: f32, delta: f32, locked: bool) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
+    mod exit_press;
+
     use super::super::view::Display;
     use super::super::{FrameLoad, Node};
     use super::*;
