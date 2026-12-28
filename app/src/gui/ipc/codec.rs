@@ -591,6 +591,7 @@ impl Encode for PageState {
         self.touch_listeners.encode(w);
         self.scroll_lock_x.encode(w);
         self.scroll_lock_y.encode(w);
+        self.overscroll_kept.encode(w);
         self.has_selection.encode(w);
         self.inner_scroll_target.encode(w);
         self.blocked.encode(w);
@@ -623,6 +624,7 @@ impl Decode for PageState {
             touch_listeners: bool::decode(r)?,
             scroll_lock_x: bool::decode(r)?,
             scroll_lock_y: bool::decode(r)?,
+            overscroll_kept: bool::decode(r)?,
             has_selection: bool::decode(r)?,
             inner_scroll_target: bool::decode(r)?,
             blocked: u64::decode(r)?,
@@ -2341,7 +2343,7 @@ mod tests {
                 editing: true, key_listeners: false, focused: true,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))),
-                wheel_listeners: true, wheel_blocking: false, touch_blocking: true, touch_listeners: true, scroll_lock_x: true, scroll_lock_y: false,
+                wheel_listeners: true, wheel_blocking: false, touch_blocking: true, touch_listeners: true, scroll_lock_x: true, scroll_lock_y: false, overscroll_kept: true,
                 has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, media: true,
                 orientation: crate::gui::content::OrientationLock::Landscape,
                 keyboard_lock: true,

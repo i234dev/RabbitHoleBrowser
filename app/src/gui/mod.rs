@@ -59,6 +59,7 @@ pub(crate) mod present_damage;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
+pub mod pull;
 pub mod touch;
 pub mod visual;
 mod pinch;
@@ -452,6 +453,8 @@ pub struct App {
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
     zoom_anim: Option<double_tap::ZoomAnim>,
+    /// The page is pulled down, or on its way back (see `pull.rs`).
+    pub(crate) pull: Option<pull::Pulled>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     rest: embedded::sharp::Rest,
     /// The session changed since it was last saved.
@@ -699,6 +702,7 @@ impl App {
                 .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
             zoom_anim: None,
+            pull: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             rest: Default::default(),
             session_dirty: false,
@@ -916,6 +920,10 @@ impl App {
             return None;
         }
         let s = self.page_scale();
+        let y = y - self.pull_offset_for_press();
+        if y < area.y {
+            return None; // The gap over a page that comes back from a pull.
+        }
         Some(self.visual().to_layout(((x - area.x) / s, (y - area.y) / s)))
     }
 
@@ -925,13 +933,13 @@ impl App {
         let area = self.chrome().page_area();
         let s = self.page_scale();
         let x = (pos.x as f32).clamp(area.x, area.right() - 1.0);
-        let y = (pos.y as f32).clamp(area.y, area.bottom() - 1.0);
+        let y = (pos.y as f32 - self.pull_offset_for_press()).clamp(area.y, area.bottom() - 1.0);
         self.visual().to_layout(((x - area.x) / s, (y - area.y) / s))
     }
 
     /// Document rect → physical window rect.
     pub(crate) fn doc_to_screen(&self, r: Rect) -> Rect {
-        let area = self.chrome().page_area();
+        let area = self.picture_area();
         let s = self.page_scale();
         let scroll = self.tabs.get(self.active).map(|t| t.scroll).unwrap_or((0.0, 0.0));
         let visual = self.visual();
@@ -1560,6 +1568,7 @@ impl App {
             return;
         }
         self.in_background = true;
+        self.pull = None;
         // No sampler wake-ups while the app is not in view.
         self.apply_perf_overlay();
         crash::event(format_args!("{what}"));
@@ -4223,7 +4232,7 @@ impl App {
     pub(crate) fn only_the_line_moves(&self) -> bool {
         let chrome = self.chrome();
         chrome.mobile && chrome.tab_bar().h <= 0.0 && self.animating()
-            && !self.downloads_moved && self.toasts.is_empty() && self.scroll_anim.is_none() && self.button_press.is_none()
+            && !self.downloads_moved && self.toasts.is_empty() && self.scroll_anim.is_none() && self.button_press.is_none() && self.pull.is_none()
             && !self.show_stats && !self.settings.performance_overlay && self.popup_redraw.is_none() && !self.active_hanging()
     }
 
@@ -4470,6 +4479,7 @@ impl ApplicationHandler<UserEvent> for App {
             let line = self.only_the_line_moves();
             self.expire_toasts();
             self.tick_scroll();
+            self.tick_pull();
             // (A hidden window does not paint.)
             self.downloads_moved = false;
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsTimer, 1);
@@ -4507,7 +4517,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let notice = notice.into_iter().chain(self.frames_rest_at());
         let resting = self.pack_resting_tabs();
-        let wakeup = self.next_wakeup().into_iter().chain(notice).chain(resting).min();
+        let wakeup = self.next_wakeup().into_iter().chain(notice).chain(resting).chain(self.pull_wakeup()).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).chain(self.expire_leaving()).min();
         let wakeup = self.arm_wakeup(wakeup);
@@ -4562,6 +4572,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 self.tick_scroll();
+                self.tick_pull();
                 self.redraw();
                 if scrollstats::on() {
                     let (missing, share) = (self.missing_page_px(), self.missing_page_share());

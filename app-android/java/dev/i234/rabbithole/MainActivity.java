@@ -18,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.view.MotionEvent;
 import android.webkit.MimeTypeMap;
 import android.widget.Button;
@@ -68,6 +69,11 @@ public class MainActivity extends RendererActivity {
         } catch (RuntimeException e) {
             return false;
         }
+    }
+
+    /** The user turned the system's animations off. */
+    public final boolean reducedMotion() {
+        return Settings.Global.getFloat(getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f;
     }
 
     /** The current process never switches mode. All tabs use the new mode

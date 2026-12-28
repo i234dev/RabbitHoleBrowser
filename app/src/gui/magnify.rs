@@ -95,7 +95,7 @@ impl App {
         if !visual.zoomed() {
             return None;
         }
-        let (x0, y0, x1, y1) = clip_ints(w, h, self.chrome().page_area())?;
+        let (x0, y0, x1, y1) = clip_ints(w, h, self.picture_area())?;
         Magnify::new(visual, IRect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)), self.page_scale())
     }
 
@@ -116,7 +116,7 @@ impl App {
     /// The CPU way of showing a zoomed page: `picture` is the unmagnified one.
     pub(super) fn draw_magnified(&mut self, m: &Magnify, picture: &Canvas) {
         m.draw(&mut self.canvas, picture);
-        let (area, scale) = (self.chrome().page_area(), self.page_scale());
+        let (area, scale) = (self.picture_area(), self.page_scale());
         let holes = self.picture_holes(area, scale);
         let Some(tab) = self.tabs.get(self.active) else { return };
         if let Some(s) = tab.frame.as_ref().and_then(|f| sharp(f, m, tab.shown_scroll(), scale, &holes)) {

@@ -441,6 +441,9 @@ pub struct PageState {
     /// the user cannot scroll the page that way (scripts still can).
     pub scroll_lock_x: bool,
     pub scroll_lock_y: bool,
+    /// `overscroll-behavior-y` of the root or body keeps a pull past the top
+    /// of the page from reloading it.
+    pub overscroll_kept: bool,
     pub has_selection: bool,
     /// Keyboard scrolling would start in an inner scroll container (the
     /// last pressed element is inside one): scroll keys go to the page.

@@ -51,7 +51,7 @@ impl App {
     pub(crate) fn page_scrollbar(&self) -> Option<PageScrollbar> {
         let tab = self.tab()?;
         let visual = tab.visual;
-        PageScrollbar::new(self.chrome().page_area(), self.ui_scale(), tab.content_size().1, self.css_viewport().height / visual.scale, tab.scroll.1 + visual.y)
+        PageScrollbar::new(self.picture_area(), self.ui_scale(), tab.content_size().1, self.css_viewport().height / visual.scale, tab.scroll.1 + visual.y)
     }
 
     /// Called before forwarding a page press. The whole track owns input,

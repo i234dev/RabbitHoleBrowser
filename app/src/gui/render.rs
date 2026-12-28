@@ -281,11 +281,11 @@ impl App {
         let (patches, gpu) = (gpu.unwrap_or(&[]), gpu.is_some());
         self.sync_view(idx);
         let chrome = self.chrome();
-        let area = chrome.page_area();
+        let (whole, area) = (chrome.page_area(), self.picture_area());
         // A kept picture is shown only as it was: not in a window of another size (a turned phone) or zoom.
         let zoomed = self.page_scale();
         if let Some(tab) = self.tabs.get_mut(idx).filter(|t| t.kept) {
-            if tab.frame.as_ref().is_some_and(|f| f.canvas_size() != (area.w as u32, area.h as u32) || (f.scale - zoomed).abs() >= 1e-3) { tab.drop_kept(); }
+            if tab.frame.as_ref().is_some_and(|f| f.canvas_size() != (whole.w as u32, whole.h as u32) || (f.scale - zoomed).abs() >= 1e-3) { tab.drop_kept(); }
         }
         let st = scrollstats::start();
         let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.shown_scroll(), self.page_scale()))).unwrap_or(false);
@@ -365,6 +365,7 @@ impl App {
             let (vp, visual) = (self.css_viewport(), tab.visual);
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height / visual.scale, tab.scroll.1 + visual.y, chrome::scroll_thumb(tab.frame.as_ref().map(|f| f.background)));
         }
+        self.draw_pull(area);
         if let Some(message) = self.tab().and_then(|tab| tab.isolation_notice) {
             // This state has no content process. Use only native chrome and
             // the normal Reload button, including on the very first launch.

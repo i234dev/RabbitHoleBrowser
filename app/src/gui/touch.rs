@@ -64,6 +64,10 @@ pub const TOUCH_ACTION_DOUBLE_TAP: u8 = 8;
 /// `touch-action: auto`: any pan, and zoom.
 pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH | TOUCH_ACTION_DOUBLE_TAP;
 
+/// Not a `touch-action`: the answer to `Start` also says that a pull down
+/// from there moves the page itself (`Engine::pull_reaches_page`).
+pub const TOUCH_PULLS_PAGE: u8 = 16;
+
 /// The wire bits of an engine `touch-action`.
 pub fn action_bits(action: rabbithole_engine::TouchAction) -> u8 {
     (if action.allows_pan(false) { TOUCH_ACTION_PAN_X } else { 0 }) | (if action.allows_pan(true) { TOUCH_ACTION_PAN_Y } else { 0 }) | (if action.contains(rabbithole_engine::TouchAction::PINCH) { TOUCH_ACTION_PINCH } else { 0 })
@@ -216,6 +220,9 @@ pub struct Gesture {
     until: Option<std::time::Instant>,
     /// An answer said a listener hears this finger.
     listening: bool,
+    /// The answer to `touchstart` on [`TOUCH_PULLS_PAGE`], also when it came
+    /// after the decision.
+    pulls_page: Option<bool>,
 }
 
 #[cfg(any(test, target_os = "android"))]
@@ -257,6 +264,12 @@ impl Gesture {
     /// May a double tap with this finger zoom, as far as the page has said?
     pub fn double_taps(&self) -> bool {
         !self.prevented && self.action.is_none_or(|a| a & TOUCH_ACTION_DOUBLE_TAP != 0)
+    }
+
+    /// Whether a pull down with this finger moves the page itself; `None`:
+    /// the page has not said.
+    pub fn pulls_page(&self) -> Option<bool> {
+        self.pulls_page
     }
 
     /// Decided together with another finger.
@@ -342,6 +355,7 @@ impl Gesture {
         self.listening |= listening;
         if self.start_seq == Some(seq) {
             self.start_prevented = prevented;
+            self.pulls_page = Some(action & TOUCH_PULLS_PAGE != 0);
             if self.owner == Owner::Undecided {
                 self.action = Some(action);
             }
@@ -634,6 +648,22 @@ mod tests {
         assert_eq!(g.verdict(ms(t, 199), (true, true), false, false, None), Verdict::Wait(ms(t, 200)));
         assert_eq!(g.verdict(ms(t, 200), (true, true), false, false, None), Verdict::Decided(Owner::Browser));
         assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn the_word_on_a_pull_counts_also_after_the_decision_and_forbids_no_pan() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        let start = g.start(t);
+        assert_eq!(g.pulls_page(), None);
+        assert_eq!(g.verdict(t, (false, false), true, false, None), Verdict::Decided(Owner::Browser));
+        g.ack(start, false, AUTO | TOUCH_PULLS_PAGE, false);
+        assert_eq!(g.pulls_page(), Some(true));
+        let mut g = Gesture::default();
+        let start = g.start(t);
+        g.ack(start, false, AUTO, false);
+        assert_eq!(g.pulls_page(), Some(false));
+        assert_eq!(g.verdict(t, (true, true), true, false, None), Verdict::Decided(Owner::Browser));
     }
 
     #[test]
