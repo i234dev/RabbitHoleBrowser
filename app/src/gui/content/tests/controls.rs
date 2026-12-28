@@ -74,7 +74,7 @@ fn select_focuses_the_field_so_a_copy_button_copies() {
     click(&h, 20.0, 95.0);
     let (_, copied) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::Clipboard(_))).expect("the button copies");
     assert!(matches!(copied, FromContent::Clipboard(text) if text == "the link"));
-    wait_eval(&h, &rx, "L.join(' ')", "true focus:i i true select:i");
+    wait_eval(&h, &rx, "L.join(' ')", "false focus:i i true select:i");
     assert_eq!(eval(&h, &rx, "gone.select();document.activeElement.id"), "i");
     assert_eq!(eval(&h, &rx, "b.focus();i.setSelectionRange(0,1);document.activeElement.id"), "b");
 }
@@ -100,6 +100,21 @@ fn a_script_reaches_the_system_clipboard_only_with_the_users_press() {
         assert_eq!(copied(&rx), "typed");
     }
     assert!(wait_for(&rx, 1, Duration::from_millis(500), |m| matches!(m, FromContent::Clipboard(_))).is_none(), "one message for one copy");
+}
+
+#[test]
+fn copy_and_cut_say_whether_they_did_and_never_take_a_password() {
+    let (h, rx) = page("<input id=i value=text style='top:0'><textarea id=t style='top:30px'>area</textarea><input id=p type=password value=secret style='top:110px'>\
+        <button id=b style='top:140px;width:50px;height:30px'>b</button><script>\
+        const run=(e,cmd,a,z)=>{e.focus();e.setSelectionRange(a,z);L.push(document.execCommand(cmd))};\
+        b.onclick=()=>{for(const e of [i,t,p])for(const cmd of ['copy','cut'])run(e,cmd,1,1);\
+        addEventListener('copy',e=>{e.clipboardData.setData('text/plain','given');e.preventDefault()},{once:true});run(i,'copy',1,1);\
+        run(t,'cut',0,4);run(p,'copy',0,6);run(p,'cut',0,6);L.push('['+t.value+']'+p.value)}</script>");
+    click(&h, 20.0, 155.0);
+    // The page's last copies are those of the password: none of them comes.
+    let (_, copied) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::Clipboard(_))).expect("the text area is cut");
+    assert!(matches!(&copied, FromContent::Clipboard(text) if text == "area"), "{copied:?}");
+    wait_eval(&h, &rx, "L.join(' ')", "false false false false false false true true false false []secret");
 }
 
 fn wait_eval(h: &ContentHandle, rx: &Received, source: &str, expected: &str) {
