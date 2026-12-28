@@ -999,6 +999,11 @@ impl std::fmt::Debug for ObjectKind {
 }
 
 impl ObjectKind {
+    #[inline]
+    pub(crate) fn has_virtual_length(&self) -> bool {
+        matches!(self, Self::Array { .. } | Self::String(_))
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             ObjectKind::Ordinary => "Object",
@@ -1153,8 +1158,9 @@ impl Object {
     pub fn set_indexed(&mut self, on: bool) {
         self.props.set_indexed(on);
     }
+    #[inline]
     pub fn new(proto: Option<ObjectId>, kind: ObjectKind) -> Object {
-        Object { proto, props: PropertyMap::new(), kind }
+        Object { proto, props: PropertyMap::for_object(kind.has_virtual_length()), kind }
     }
     /// `Object.prototype.toString` tag override for host objects.
     pub fn class_name(&self) -> Option<&'static str> {

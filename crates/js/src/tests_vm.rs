@@ -631,6 +631,32 @@ fn setter_and_deep_add_caches() {
 }
 
 #[test]
+fn shared_length_accessor_cannot_hide_an_arrays_own_length() {
+    // As with empty live and array-backed lists, the receiver prototype
+    // and the keys in the map are identical. Only one inherits length.
+    let mut realm = Realm::new();
+    let live = realm.eval(r#"
+        var parent = { get length() { return 11; } };
+        var arrayList = Object.setPrototypeOf([], parent);
+        var liveList = Object.create(parent);
+        liveList
+    "#, "lists.js").unwrap();
+    let array = realm.eval("arrayList", "array.js").unwrap();
+    let key = crate::PropertyKey::str("length");
+    let word = crate::ic::mega_word(&key).unwrap();
+    for _ in 0..2 {
+        let inherited = realm.ic_fill_get(&live, &key);
+        assert_eq!(inherited.kind, crate::ic::IC_PROTO);
+        assert!(realm.ic_get(&inherited, &array).is_none());
+        realm.mega_put(&live, &key, inherited);
+        assert!(realm.mega_get(&array, word).is_none());
+        assert_eq!(realm.ic_fill_get(&array, &key).kind, crate::ic::IC_LENGTH);
+        // Keep the distinction after identical shape transitions.
+        realm.eval("liveList.tag = arrayList.tag = 1", "tags.js").unwrap();
+    }
+}
+
+#[test]
 fn megamorphic_property_caches() {
     // One read site and one write site see many shapes (own, inherited,
     // accessor), interleaved with changes that must invalidate.

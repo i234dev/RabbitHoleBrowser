@@ -162,8 +162,8 @@ impl GlobalLex {
     }
 }
 
-/// Keys that inline caches handle: plain string names that are not array
-/// indices, numeric strings (typed arrays) or `length` (handled specially).
+/// String names that are neither array indices nor numeric strings
+/// (typed arrays). A virtual `length` is handled at the receiver.
 fn cacheable_key(key: &PropertyKey) -> Option<&JsStr> {
     match key {
         PropertyKey::String(s) => {
@@ -411,7 +411,7 @@ impl Realm {
                 return ic;
             }
         }
-                let virtual_length = |k: &ObjectKind| len_key && matches!(k, ObjectKind::Array { .. } | ObjectKind::String(_));
+        let virtual_length = |k: &ObjectKind| len_key && k.has_virtual_length();
         // Symbols (element reads such as `o[Symbol.iterator]`) are cached
         // by the megamorphic cache only.
         if matches!(key, PropertyKey::String(_)) && cacheable_key(key).is_none() {
@@ -629,11 +629,13 @@ impl Realm {
     /// outcome afterwards: (shape id, slot of the key if present).
     pub(crate) fn ic_before_set(&mut self, recv: &Value, key: &PropertyKey) -> Option<(u32, Option<u32>)> {
         let id = recv.as_object()?;
-        cacheable_key(key)?;
+        let name = cacheable_key(key)?;
         // The store will settle a pending function prototype first.
         self.unlazy(id);
         let o = self.heap.try_get(id)?;
-        if !plain_kind(&o.kind) {
+        // A successful array resize leaves the map unchanged. It must not
+        // teach the cache to call a setter hidden by the own length.
+        if !plain_kind(&o.kind) || (o.kind.has_virtual_length() && name.eq_str("length")) {
             return None;
         }
         Some((o.props.shape_id(), o.props.find_slot(key)))
