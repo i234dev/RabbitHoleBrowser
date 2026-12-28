@@ -538,7 +538,7 @@ fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, pr
 fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
     let port = url.port.or(url.default_port()).unwrap_or(443);
     let access = fetcher.net.access().map(|a| &**a);
-    let Ok(c) = transport::connect_with(&url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access) else { return Err(String::new()) };
+    let Ok(c) = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access) else { return Err(String::new()) };
     if !c.h2 {
         return Err(String::new());
     }
@@ -578,7 +578,7 @@ fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     use HandshakeError::{Connection, Response};
     let port = url.port.or(url.default_port()).unwrap_or(80);
     let access = fetcher.net.access().map(|a| &**a);
-    let c = transport::connect_with(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access).map_err(|e| Connection(e.to_string()))?;
+    let c = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access).map_err(|e| Connection(e.to_string()))?;
     let mut conn = H1Conn::new(c.stream, false);
     let http_url = {
         let mut u = url.clone();

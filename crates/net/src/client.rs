@@ -357,6 +357,7 @@ pub struct Client {
     pub stats: Stats,
     /// Applied to every new connection, so pools belong to one policy.
     access: Option<Arc<AccessPolicy>>,
+    pub(crate) transport: Arc<transport::State>,
     /// One-shot scheduling control; absent from production builds.
     #[cfg(test)]
     after_h2_miss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -396,6 +397,7 @@ impl Client {
             h2c: Mutex::new(HashSet::new()),
             stats: Stats::default(),
             access: None,
+            transport: transport::shared_state().clone(),
             #[cfg(test)]
             after_h2_miss: Mutex::new(None),
             #[cfg(test)]
@@ -524,7 +526,7 @@ impl Client {
                     hook();
                 }
             }
-            let made = transport::connect_with(&scheme, &host, port, alpn, timeout, client.access.as_deref());
+            let made = transport::connect_in(&client.transport, &scheme, &host, port, alpn, timeout, client.access.as_deref());
             let idle = client.idle.lock().unwrap();
             let mut dial = ours.lock().unwrap();
             let Some(slot) = dial.left.take() else {
@@ -543,7 +545,7 @@ impl Client {
             drop(slot);
         });
         if started.is_err() {
-            return Ok(Err(transport::connect_with(&url.scheme, &url.host, port, alpn, timeout, self.access.as_deref())?));
+            return Ok(Err(transport::connect_in(&self.transport, &url.scheme, &url.host, port, alpn, timeout, self.access.as_deref())?));
         }
         let deadline = Instant::now() + timeout;
         let mut idle = self.idle.lock().unwrap();
@@ -657,7 +659,7 @@ impl Client {
         let h2c = url.scheme == "http" && self.h2c.lock().unwrap().contains(key);
         let port = url.port.or(url.default_port()).unwrap_or(80);
         let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
-        let Ok(connected) = transport::connect_with(&url.scheme, &url.host, port, alpn, timeout, self.access.as_deref()) else { return };
+        let Ok(connected) = transport::connect_in(&self.transport, &url.scheme, &url.host, port, alpn, timeout, self.access.as_deref()) else { return };
         self.stats.connections.fetch_add(1, Ordering::Relaxed);
         if (connected.h2 || (h2c && !no_h2)) && !connected.via_proxy {
             if let Ok(h2) = H2Conn::handshake(connected.stream, timeout.max(Duration::from_secs(1))) {
@@ -861,7 +863,7 @@ impl Client {
                 let port = req.url.port.or(req.url.default_port()).unwrap_or(80);
                 let connected = match connected {
                     Some(connected) => Ok(connected),
-                    None => transport::connect_with(&req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref()),
+                    None => transport::connect_in(&self.transport, &req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref()),
                 };
                 let connected = match connected {
                     Ok(c) => c,
@@ -918,7 +920,7 @@ impl Client {
                 });
             }
         }
-        let proxy_auth = if conn.via_proxy { transport::proxy_for(&req.url.scheme, &req.url.host).and_then(|p| transport::proxy_authorization(&p, req.method, &h1::absolute_target(req.url))) } else { None };
+        let proxy_auth = if conn.via_proxy { transport::proxy_for(&req.url.scheme, &req.url.host).and_then(|p| transport::proxy_authorization(&self.transport, &p, req.method, &h1::absolute_target(req.url))) } else { None };
         let read_timeout = req.read_timeout.unwrap_or(timeout);
         let head = h1::write_request(&mut conn, req.method, req.url, req.headers, req.body, proxy_auth.as_deref())
             .and_then(|_| match req.cancel {

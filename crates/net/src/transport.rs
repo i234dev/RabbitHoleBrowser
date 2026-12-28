@@ -23,7 +23,22 @@ pub enum Alpn {
 }
 
 type TlsConfigs = (Arc<Config>, Arc<Config>);
-static LOOPBACK_TLS: OnceLock<TlsConfigs> = OnceLock::new();
+static LOOPBACK_ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+
+/// These belong to the same partition as the connection pool. In particular
+/// a TLS ticket can identify a previous visit even without any cookies.
+#[derive(Default)]
+pub(crate) struct State {
+    dns: Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>,
+    tls: OnceLock<TlsConfigs>,
+    loopback_tls: OnceLock<TlsConfigs>,
+    pub(crate) proxy_logins: crate::auth::AuthStore,
+}
+
+pub(crate) fn shared_state() -> &'static Arc<State> {
+    static STATE: OnceLock<Arc<State>> = OnceLock::new();
+    STATE.get_or_init(Default::default)
+}
 
 /// Install the certificate authority for a local test server. Its chain,
 /// validity interval and server name are verified as usual.
@@ -32,7 +47,7 @@ pub fn install_loopback_ca(pem: &[u8]) -> io::Result<()> {
     let cert = CertificateDer::from_pem_slice(pem).map_err(io::Error::other)?;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).map_err(io::Error::other)?;
-    LOOPBACK_TLS.set(make_configs(roots)).map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "loopback authority already configured"))
+    LOOPBACK_ROOTS.set(roots).map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "loopback authority already configured"))
 }
 
 /// Domains (with their subdomains) that a test runner maps to the
@@ -59,14 +74,16 @@ fn local_tls_endpoint(host: &str, peer: SocketAddr) -> bool {
     peer.ip().is_loopback() && (crate::cookies::is_loopback_host(host) || is_test_host(host))
 }
 
-fn tls_config(host: &str, peer: SocketAddr, alpn: Alpn) -> Arc<Config> {
-    static PUBLIC_TLS: OnceLock<TlsConfigs> = OnceLock::new();
-    let local = LOOPBACK_TLS.get().filter(|_| local_tls_endpoint(host, peer));
-    let (both, h1) = local.unwrap_or_else(|| PUBLIC_TLS.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        make_configs(roots)
-    }));
+fn tls_config(state: &State, host: &str, peer: SocketAddr, alpn: Alpn) -> Arc<Config> {
+    let (both, h1) = if let Some(roots) = LOOPBACK_ROOTS.get().filter(|_| local_tls_endpoint(host, peer)) {
+        state.loopback_tls.get_or_init(|| make_configs(roots.clone()))
+    } else {
+        state.tls.get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            make_configs(roots)
+        })
+    };
     match alpn {
         Alpn::H2OrHttp1 => both.clone(),
         Alpn::Http1 => h1.clone(),
@@ -75,10 +92,6 @@ fn tls_config(host: &str, peer: SocketAddr, alpn: Alpn) -> Arc<Config> {
 
 // ------------------------------------------------------------------ DNS
 
-fn dns_cache() -> &'static Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>> {
-    static C: OnceLock<Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 const DNS_TTL: Duration = Duration::from_secs(60);
 
@@ -156,6 +169,10 @@ impl Drop for BrowserSideGuard {
 
 /// Resolve `host:port` (cached for a minute).
 pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    resolve_in(shared_state(), host, port)
+}
+
+fn resolve_in(state: &State, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     check_direct_network()?;
     let host_clean = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
@@ -175,7 +192,7 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let key = (lower, port);
-    if let Some((addrs, t)) = dns_cache().lock().unwrap().get(&key) {
+    if let Some((addrs, t)) = state.dns.lock().unwrap().get(&key) {
         if t.elapsed() < DNS_TTL {
             return Ok(addrs.clone());
         }
@@ -184,23 +201,23 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     if addrs.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("no addresses for {host}")));
     }
-    dns_cache().lock().unwrap().insert(key, (addrs.clone(), Instant::now()));
+    state.dns.lock().unwrap().insert(key, (addrs.clone(), Instant::now()));
     Ok(addrs)
 }
 
 /// The address that answered leads the next connections to its host, so only
 /// the first ones meet those that do not.
-fn prefer_address(host: &str, port: u16, won: SocketAddr) {
+fn prefer_address(state: &State, host: &str, port: u16, won: SocketAddr) {
     let key = (host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase(), port);
-    if let Some((addrs, _)) = dns_cache().lock().unwrap().get_mut(&key) {
+    if let Some((addrs, _)) = state.dns.lock().unwrap().get_mut(&key) {
         if let Some(at) = addrs.iter().position(|a| *a == won) {
             addrs[..=at].rotate_right(1);
         }
     }
 }
 
-fn forget_dns(host: &str, port: u16) {
-    dns_cache().lock().unwrap().remove(&(host.to_ascii_lowercase(), port));
+fn forget_dns(state: &State, host: &str, port: u16) {
+    state.dns.lock().unwrap().remove(&(host.to_ascii_lowercase(), port));
 }
 
 /// A connection an [`AccessPolicy`] refused.
@@ -227,16 +244,16 @@ pub(crate) fn refusal(e: &io::Error) -> Option<String> {
 /// Open a TCP connection, racing the addresses (IPv4 and IPv6 interleaved,
 /// started [`ATTEMPT_DELAY`] apart: a broken one costs that, not its timeout).
 pub fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    tcp_connect_with(host, port, timeout, None)
+    tcp_connect_with(shared_state(), host, port, timeout, None)
 }
 
 /// [`tcp_connect`], only to addresses `access` allows. The check is made on
 /// the very address passed to `connect`, so neither DNS rebinding nor an
 /// unusual spelling of the host can get past it.
-fn tcp_connect_with(host: &str, port: u16, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<TcpStream> {
+fn tcp_connect_with(state: &State, host: &str, port: u16, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<TcpStream> {
     // Here, on the caller's thread: the threads of the race only connect.
     check_direct_network()?;
-    let mut ordered = attempt_order(host, resolve(host, port)?, access)?;
+    let mut ordered = attempt_order(host, resolve_in(state, host, port)?, access)?;
     ordered.truncate(MAX_ADDRESSES);
     let per_try = if ordered.len() > 1 { timeout.min(Duration::from_secs(4)).max(Duration::from_millis(500)) } else { timeout };
     let connected = race(&ordered, attempts(), host, ATTEMPT_DELAY, per_try, timeout.max(per_try), |addr, limit| TcpStream::connect_timeout(&addr, limit));
@@ -244,12 +261,12 @@ fn tcp_connect_with(host: &str, port: u16, timeout: Duration, access: Option<&Ac
         Ok(s) => {
             let _ = s.set_nodelay(true);
             if let Some(won) = s.peer_addr().ok().filter(|won| ordered[0] != *won) {
-                prefer_address(host, port, won);
+                prefer_address(state, host, port, won);
             }
             Ok(s)
         }
         Err(e) => {
-            forget_dns(host, port);
+            forget_dns(state, host, port);
             Err(e)
         }
     }
@@ -477,16 +494,9 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// What the user gave for the proxies (of the environment, so of the whole
-/// process).
-pub(crate) fn proxy_logins() -> &'static crate::auth::AuthStore {
-    static LOGINS: OnceLock<crate::auth::AuthStore> = OnceLock::new();
-    LOGINS.get_or_init(Default::default)
-}
-
-/// Forget them, with the browsing data.
+/// Forget the default profile's proxy credentials.
 pub fn forget_proxy_logins() {
-    proxy_logins().clear();
+    shared_state().proxy_logins.clear();
 }
 
 impl Proxy {
@@ -497,8 +507,8 @@ impl Proxy {
 }
 
 /// The `Proxy-Authorization` value for a request to `proxy`.
-pub(crate) fn proxy_authorization(proxy: &Proxy, method: &str, target: &str) -> Option<String> {
-    proxy.url().and_then(|url| proxy_logins().ahead("", &url, method, target)).map(|sent| sent.header).or_else(|| proxy.auth.clone())
+pub(crate) fn proxy_authorization(state: &State, proxy: &Proxy, method: &str, target: &str) -> Option<String> {
+    proxy.url().and_then(|url| state.proxy_logins.ahead("", &url, method, target)).map(|sent| sent.header).or_else(|| proxy.auth.clone())
 }
 
 /// A proxy that asks for a user name and password before it opens a tunnel.
@@ -522,12 +532,12 @@ pub(crate) fn proxy_challenge(e: &io::Error) -> Option<Vec<(String, String)>> {
 }
 
 /// Open a CONNECT tunnel through `proxy` to `host:port`.
-fn connect_tunnel(proxy: &Proxy, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    let mut s = tcp_connect(&proxy.host, proxy.port, timeout)?;
+fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let mut s = tcp_connect_with(state, &proxy.host, proxy.port, timeout, None)?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
     let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
-    if let Some(a) = proxy_authorization(proxy, "CONNECT", &format!("{host}:{port}")) {
+    if let Some(a) = proxy_authorization(state, proxy, "CONNECT", &format!("{host}:{port}")) {
         req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
     }
     req.push_str("\r\n");
@@ -694,8 +704,8 @@ pub struct Connected {
 /// itself, so this is best effort for them: a name is refused when any of its
 /// addresses known here is local, and left to the proxy when it does not
 /// resolve here.
-fn check_proxy_target(access: &AccessPolicy, host: &str, port: u16) -> io::Result<()> {
-    match resolve(host, port) {
+fn check_proxy_target(state: &State, access: &AccessPolicy, host: &str, port: u16) -> io::Result<()> {
+    match resolve_in(state, host, port) {
         Ok(addrs) if !addrs.iter().all(|a| access.check_addr(*a)) => Err(refused(host)),
         _ => Ok(()),
     }
@@ -711,16 +721,20 @@ pub fn connect(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duratio
 /// chosen by the operator, so its own address is not checked; the target is
 /// (see `check_proxy_target`).
 pub fn connect_with(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<Connected> {
+    connect_in(shared_state(), scheme, host, port, alpn, timeout, access)
+}
+
+pub(crate) fn connect_in(state: &State, scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<Connected> {
     check_direct_network()?;
     let secure = scheme == "https" || scheme == "wss";
     let proxy = proxy_for(scheme, host);
     if let (Some(_), Some(access)) = (&proxy, access) {
-        check_proxy_target(access, host, port)?;
+        check_proxy_target(state, access, host, port)?;
     }
     let (tcp, via_proxy) = match (&proxy, secure) {
-        (Some(p), true) => (connect_tunnel(p, host, port, timeout)?, false),
-        (Some(p), false) => (tcp_connect(&p.host, p.port, timeout)?, true),
-        (None, _) => (tcp_connect_with(host, port, timeout, access)?, false),
+        (Some(p), true) => (connect_tunnel(state, p, host, port, timeout)?, false),
+        (Some(p), false) => (tcp_connect_with(state, &p.host, p.port, timeout, None)?, true),
+        (None, _) => (tcp_connect_with(state, host, port, timeout, access)?, false),
     };
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
@@ -728,7 +742,7 @@ pub fn connect_with(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Du
         return Ok(Connected { stream: Stream::Plain(tcp), h2: false, via_proxy });
     }
     let name = host.trim_start_matches('[').trim_end_matches(']');
-    let mut core = Core::new(&tls_config(host, tcp.peer_addr()?, alpn), name)?;
+    let mut core = Core::new(&tls_config(state, host, tcp.peer_addr()?, alpn), name)?;
     let mut tcp = tcp;
     let mut out = Vec::new();
     let hs = |e: io::Error| io::Error::new(e.kind(), format!("TLS handshake with {host}: {e}"));
@@ -1035,12 +1049,32 @@ mod tests {
     }
 
     #[test]
+    fn private_transports_keep_names_tickets_and_logins_with_the_pool() {
+        let normal = crate::NetContext::shared();
+        let private = crate::Fetcher::isolated();
+        let next = crate::Fetcher::isolated();
+        let state = &private.net.client.transport;
+        let other = &next.net.client.transport;
+        assert!(Arc::ptr_eq(&normal.client.transport, shared_state()));
+        assert!(Arc::ptr_eq(state, &private.clone().net.client.transport));
+        assert!(!Arc::ptr_eq(state, shared_state()));
+        assert!(!std::ptr::eq(&state.proxy_logins, &other.proxy_logins));
+        let peer = addr("192.0.2.1:443");
+        let key = ("one.test".to_string(), 443);
+        state.dns.lock().unwrap().insert(key.clone(), (vec![peer], Instant::now()));
+        assert!(!other.dns.lock().unwrap().contains_key(&key));
+        let config = |s: &State| tls_config(s, "one.test", peer, Alpn::H2OrHttp1);
+        assert!(Arc::ptr_eq(&config(state), &config(state)));
+        assert!(!Arc::ptr_eq(&config(state), &config(other)));
+    }
+
+    #[test]
     fn the_address_that_answered_leads_the_next_time() {
         let [a, b, c] = ["[2001:db8::1]:80", "192.0.2.1:80", "192.0.2.2:80"].map(addr);
-        dns_cache().lock().unwrap().insert(("answered.test".into(), 80), (vec![a, b, c], Instant::now()));
-        prefer_address("Answered.test.", 80, c);
+        shared_state().dns.lock().unwrap().insert(("answered.test".into(), 80), (vec![a, b, c], Instant::now()));
+        prefer_address(shared_state(), "Answered.test.", 80, c);
         assert_eq!(resolve("answered.test", 80).unwrap(), [c, a, b]);
-        prefer_address("answered.test", 80, addr("192.0.2.9:80"));
+        prefer_address(shared_state(), "answered.test", 80, addr("192.0.2.9:80"));
         assert_eq!(attempt_order("h", resolve("answered.test", 80).unwrap(), None).unwrap(), [c, a, b]);
     }
 
