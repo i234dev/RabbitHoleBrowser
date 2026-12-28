@@ -1,6 +1,9 @@
 //! The browser owns the document's network identity. Only a response that
 //! passed the navigation checks can grant a document a local address space.
 
+mod decisions;
+pub(super) use decisions::Decisions;
+
 use rabbithole_engine::net::local_network::{AddressSpace, LocalNetwork};
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{feature_bit, own_features, FeatureSet, ALL_FEATURES};

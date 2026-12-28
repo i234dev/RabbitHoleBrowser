@@ -315,6 +315,7 @@ pub struct App {
     pub(crate) profile: Profile,
     pub(crate) options: GuiOptions,
     pub(crate) cookies: Arc<Mutex<CookieJar>>,
+    network_permissions: Arc<local_network::Decisions>,
     pub(crate) history: History,
     pub(crate) bookmarks: Bookmarks,
     pub(crate) zoom_levels: ZoomLevels,
@@ -602,8 +603,10 @@ impl App {
             let _ = std::fs::write(profile.running_marker(), std::process::id().to_string());
         }
         let browsing_contexts = browsing_context::BrowsingContexts::new(sink.clone());
+        let network_permissions = Arc::new(local_network::Decisions::new(&profile, options.private));
         let mut app = App {
             engine,
+            network_permissions,
             browsing_contexts,
             profile,
             options,
@@ -740,6 +743,7 @@ impl App {
     }
 
     fn clear_profile_storage(&mut self, host: Option<&str>) -> std::io::Result<()> {
+        let permissions = self.network_permissions.clear(host);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.clear_embedded_storage(host);
         let cache = self.engine.service_workers.cache_storage();
@@ -776,7 +780,7 @@ impl App {
                 None => area.clear_all(),
             }
         }
-        db_saved.and(caches_saved).and(local_saved)
+        db_saved.and(caches_saved).and(local_saved).and(permissions)
     }
 
     /// The main window owns the session and the crash marker.
@@ -2120,11 +2124,16 @@ impl App {
         if let Ok(jar) = self.cookies.lock() {
             for (host, n) in jar.by_domain() {
                 let h = host.trim_start_matches('.').to_string();
-                map.entry(h.clone()).or_insert(pages::SiteData { host: h, cookies: 0, zoom: None }).cookies += n;
+                map.entry(h.clone()).or_insert(pages::SiteData { host: h, ..Default::default() }).cookies += n;
             }
         }
         for (host, z) in &self.zoom_levels.levels {
-            map.entry(host.clone()).or_insert(pages::SiteData { host: host.clone(), cookies: 0, zoom: None }).zoom = Some(*z);
+            map.entry(host.clone()).or_insert(pages::SiteData { host: host.clone(), ..Default::default() }).zoom = Some(*z);
+        }
+        for (origin, space, allowed) in self.network_permissions.list() {
+            let Some(url) = Url::parse_absolute(&origin) else { continue };
+            let site = map.entry(url.host.clone()).or_insert_with(|| pages::SiteData { host: url.host, ..Default::default() });
+            site.network.push((origin, space, allowed));
         }
         map.into_values().collect()
     }
@@ -2369,6 +2378,14 @@ impl App {
                             c.clear();
                         }
                         "Cache cleared".to_string()
+                    }
+                    "reset-network" => {
+                        let origin = qv("origin").unwrap_or_default();
+                        let feature = qv("feature").unwrap_or_default();
+                        match self.network_permissions.reset(&origin, &feature) {
+                            Ok(()) => format!("Network permission reset for {origin}"),
+                            Err(error) => format!("Could not reset the network permission ({error})"),
+                        }
                     }
                     "clear-site" => {
                         let host = raw_q.clone().unwrap_or_default();
