@@ -1322,7 +1322,8 @@ impl HostEnv for EngineEnv<'_> {
         let Some(url) = Url::parse_absolute(url) else { return LinkedSheet::NotLoaded };
         let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
         let source = Url::parse_absolute(source);
-        let request = crate::CssRequest::import(url.clone(), source.as_ref().unwrap_or(&page.url), Some(modifiers), false);
+        let document = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
+        let request = crate::CssRequest::import(url.clone(), source.as_ref().unwrap_or(document), Some(modifiers), false);
         // Keep opaque imports closed without probing another document's cache.
         let foreign = !matches!(url.scheme.as_str(), "data" | "file") && url.origin() != origin;
         if foreign && request.cors.is_none() {

@@ -359,6 +359,28 @@ fn imports_retain_the_declaring_sheet_and_a_separate_integrity_verdict() {
 }
 
 #[test]
+fn a_dynamic_import_resolves_against_base_but_refers_from_the_document() {
+    let (own, server) = serve();
+    let document = format!("{own}/page.html");
+    let html = format!("<!doctype html><base href='{own}/sub/'><style id=s></style><div id=a></div>");
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = engine.load_html(&html, Url::parse_absolute(&document).unwrap(), VIEW);
+    engine.eval_in_page(&mut page, r#"document.getElementById('s').textContent =
+        "@import url('a.css' referrer-policy(unsafe-url));";"#);
+    engine.restyle(&mut page);
+    engine.settle_for_snapshot(&mut page, Duration::from_secs(1));
+    let got = engine.eval_in_page(&mut page, "getComputedStyle(document.getElementById('a')).marginLeft + '/' +
+        document.getElementById('s').sheet.cssRules[0].styleSheet.cssRules.length");
+    assert!(got.contains("5px/1"), "{got}");
+    let hits = server.rows.lock().unwrap();
+    let imports: Vec<_> = hits.iter().filter(|h| h.path == "/sub/a.css").collect();
+    assert_eq!(imports.len(), 1, "{hits:?}");
+    assert_eq!(imports[0].referer.as_deref(), Some(document.as_str()));
+}
+
+#[test]
 fn nested_declarations_use_the_inner_sheet_for_resolution_and_referrer() {
     let (origin, hits) = serve();
     let (_, page) = open(&origin, "@import 'top.css';");

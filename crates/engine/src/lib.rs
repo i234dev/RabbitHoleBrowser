@@ -903,7 +903,7 @@ impl Loader {
 
     /// [`Loader::note_sheet_requests`] for the sheets a `<style>` element's
     /// text imports.
-    fn note_inline_imports(&self, text: &str, base: &Url) {
+    fn note_inline_imports(&self, text: &str, base: &Url, document: &Url) {
         let Some(timings) = &self.timings else { return };
         if !may_import(text) {
             return;
@@ -912,7 +912,7 @@ impl Loader {
         if timings.lock().unwrap().noted_inline.contains(&key) {
             return;
         }
-        if self.note_cached_imports(&sheet_requests(text, base, self.initiator.as_ref().unwrap_or(base)).imports, 0) {
+        if self.note_cached_imports(&sheet_requests(text, base, document).imports, 0) {
             timings.lock().unwrap().noted_inline.insert(key);
         }
     }
@@ -1936,6 +1936,9 @@ impl Loader {
         self.fetch_css_into_cache(&to_fetch);
 
         let mut sheets: Vec<Stylesheet> = Vec::new();
+        // A <base> can change how a URL resolves, but an inline sheet
+        // still refers from the document, including on a later restyle.
+        let document = origin.or(self.initiator.as_ref()).unwrap_or(base);
         let import_key = format!("{} ", quirks as u8);
         let inline_key = format!("{import_key}{base}");
         // A constructed sheet of a quirks document must not share the parse
@@ -1959,7 +1962,7 @@ impl Loader {
                 }
             }
             if let Src::Inline(text, ..) = &s {
-                self.note_inline_imports(text, base);
+                self.note_inline_imports(text, base, document);
             }
             // The thread's parse cache outlives the loader. Never put
             // resolved @imports there: their bytes and permissions belong
@@ -1969,17 +1972,11 @@ impl Loader {
                 let imports = may_import(text);
                 let mut sheet = parsed_sheet_cached(text, media, key, || {
                     let mut sheet = rabbithole_css::parse_stylesheet_in(text, quirk);
-                    if imports {
-                        sheet.base_url = external.map(ToString::to_string);
-                        sheet
-                    } else {
-                        sheet.base_url = Some(url.to_string());
-                        wrap_media(sheet, media)
-                    }
+                    sheet.base_url = Some(url.to_string());
+                    if imports { sheet } else { wrap_media(sheet, media) }
                 });
                 if !imports { return sheet; }
-                self.resolve_imports(&mut sheet, url, 0, env, blocking(elem), quirks);
-                sheet.base_url = Some(url.to_string());
+                self.resolve_imports(&mut sheet, url, external.unwrap_or(document), 0, env, blocking(elem), quirks);
                 wrap_media(sheet, media)
             };
             let parsed = match &s {
@@ -2164,14 +2161,11 @@ impl Loader {
 
     /// Replace `@import` rules with the imported sheet's rules (wrapped in
     /// their media query), fetching as needed, up to a fixed depth.
-    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, depth: usize, env: MediaEnv, blocking: bool, quirks: bool) {
+    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, source: &Url, depth: usize, env: MediaEnv, blocking: bool, quirks: bool) {
         if depth >= MAX_IMPORT_DEPTH || !self.load_stylesheets {
             Arc::make_mut(&mut sheet.rules).retain(|r| !matches!(r, Rule::Import { .. }));
             return;
         }
-        // Inline sheets resolve relative URLs against the document base,
-        // but a <base> element is not the source of a referrer.
-        let source = if sheet.base_url.is_none() { self.initiator.as_ref().unwrap_or(sheet_url) } else { sheet_url };
         let imports: Vec<_> = sheet.rules.iter().enumerate().filter_map(|(i, rule)| {
             let Rule::Import { href, modifiers, query, layer, supported: true } = rule else { return None };
             let url = css_import_url(sheet_url, href).filter(|u| self.may_use(u))?;
@@ -2200,7 +2194,7 @@ impl Loader {
                     let url = request.url;
                     let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
                     imported.base_url = Some(url.to_string());
-                    self.resolve_imports(&mut imported, &url, depth + 1, env, request.render_blocking, quirks);
+                    self.resolve_imports(&mut imported, &url, &url, depth + 1, env, request.render_blocking, quirks);
                     // Preserve the declaring sheet, not just resolved URL
                     // strings: the source of a referrer is this sheet.
                     let import_base = imported.base_url.map(String::into_boxed_str);
@@ -6169,10 +6163,8 @@ impl Page {
     }
 }
 
-/// A parsed style sheet (with its imports resolved and media applied) for
-/// this source text, media and base URL: re-collecting the sheets after a
-/// script inserts or removes one (style-in-JS, Polymer / Shady CSS) parses
-/// only the new ones.
+/// Cache the parse for this text, media and base across sheet changes.
+/// Resolve imports separately, with the current document's request options.
 fn parsed_sheet_cached(text: &str, media: Option<&str>, base: &str, parse: impl FnOnce() -> Stylesheet) -> Stylesheet {
     type Key = (Box<str>, Option<Box<str>>, Box<str>);
     rabbithole_tls::thread_local! {
