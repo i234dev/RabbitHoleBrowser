@@ -3953,3 +3953,12 @@ fn target_is_an_element_of_the_document() {
     let js = "const was = target; box.remove(); document.body.append(loose); const a = loose.firstChild.matches(':target'); loose.remove(); [a, loose.firstChild.matches(':target'), was.matches(':target')].join()";
     assert_eq!(eval(&e, &mut page, js), "true,false,false");
 }
+
+#[test]
+fn select_focuses_a_field_without_scrolling_to_it() {
+    let (e, mut page) = load("<!doctype html><div id=box style='height:100px;overflow:scroll'><input id=i value=text style='display:block;margin-top:120px'></div>\
+        <textarea id=t style='display:block;margin-top:2000px'>text</textarea>");
+    let js = "const seen = []; for (const f of [i, t]) { f.select(); seen.push(document.activeElement === f, f.selectionEnd, box.scrollTop, scrollY) } seen.join()";
+    assert_eq!(eval(&e, &mut page, js), "true,4,0,0,true,4,0,0");
+    assert_eq!(eval(&e, &mut page, "i.focus(); [box.scrollTop > 0, document.activeElement === i].join()"), "true,true");
+}
