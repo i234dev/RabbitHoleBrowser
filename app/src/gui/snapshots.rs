@@ -843,6 +843,28 @@ fn a_tab_out_of_view_keeps_one_picture_and_no_tiles() {
     assert!(bytes(&app, one) > 2 * picture && show(&mut app) == before, "and after");
 }
 
+/// Android can take the window before the app hears that it goes out of view. The
+/// window then gives an error code for its size, which has to stop nothing.
+#[test]
+fn hiding_the_app_after_its_window_has_gone_keeps_the_picture() {
+    let _guard = lock();
+    let mut app = headless_app("window-gone");
+    app.force_mobile = true;
+    let idx = app.new_tab(Some("data:text/html,x"), false);
+    app.active = idx;
+    let area = app.chrome().page_area();
+    let (w, h) = (area.w as u32, area.h as u32);
+    for gone in [-19i32 as u32, -22i32 as u32, 0] {
+        app.tabs[idx].frame = Some(frame_from(&mut Canvas::new(w, h * 3), h as f32 * 3.0));
+        app.tabs[idx].kept = false;
+        app.paint(1200, 800);
+        let size = std::mem::replace(&mut app.windowless_size, winit::dpi::PhysicalSize::new(gone, gone));
+        app.release_for_background();
+        assert_eq!(app.tabs[idx].frame.as_ref().unwrap().canvas_size(), (w, h), "as it was last shown");
+        app.windowless_size = size;
+    }
+}
+
 /// The page paints anew when the app comes back, but its thread can be busy
 /// then: until it has, the window shows what it showed before.
 #[test]
