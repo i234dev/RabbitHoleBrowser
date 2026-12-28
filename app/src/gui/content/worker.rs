@@ -552,6 +552,9 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
         rabbithole_engine::script::set_orientation_supported(cfg!(target_os = "android"));
         let mut w = Worker::new(tab_id, epoch, config, sink, tx, busy);
         w.main_loop(rx);
+        let loader = w.engine.loader.clone();
+        drop(w);
+        loader.forget_unused_images();
     });
     if let Some(binding) = window_context { binding.renderer_gone(); }
     if let Err((msg, loc)) = r {

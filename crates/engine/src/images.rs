@@ -2283,12 +2283,15 @@ impl Engine {
                 swaps.push((done.old, new));
             }
         }
-        if !swaps.is_empty() { Self::swap_variants_in_page(page, &swaps); }
+        let swapped = !swaps.is_empty();
+        if swapped { Self::swap_variants_in_page(page, &swaps); }
+        drop(swaps);
+        if swapped && page.image_state.resting { self.loader.forget_unused_images(); }
         // (Nothing scrolls a page out of view, which is what asks for the next batch elsewhere.)
         if page.image_state.rest_more && page.image_state.variants_pending.is_empty() {
             self.schedule_image_variants(page);
         }
-        !swaps.is_empty()
+        swapped
     }
 
     /// `new` replaces `old` (same natural size) in `page.images` and
@@ -2310,8 +2313,8 @@ impl Engine {
         }
         page.incr.background_replaced(old, new);
         if page.image_state.resting && new.width.max(new.height) <= DROPPED_SIDE {
-            // Another tab must not get the placeholder; it fetches the image again.
-            self.loader.forget_cached_image(old);
+            // Another tab must not get the placeholder: the cache keeps the picture while a tab shows it.
+            self.loader.let_image_go(old);
         } else {
             self.loader.replace_cached_image(old, new);
         }

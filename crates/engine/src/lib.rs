@@ -136,6 +136,8 @@ struct Caches {
     /// Insertion order of `images` entries (oldest evicted first).
     image_age: HashMap<String, (u64, std::time::Instant)>,
     image_seq: u64,
+    /// Images a page at rest gave up while another may still show them.
+    images_let_go: Vec<std::sync::Weak<Image>>,
     /// Byte budget of the decoded-image cache (None: unlimited).
     image_budget: Option<usize>,
     /// Stylesheet responses, by [`css_key`].
@@ -2269,15 +2271,28 @@ impl Loader {
         }
     }
 
-    /// The shared cache lets go of `image` (the pages that show it keep it).
-    pub(crate) fn forget_cached_image(&self, image: &Arc<Image>) {
+    /// A page at rest gave up the pixels of `image`: the shared cache lets go of it too, once no
+    /// other page shows it ([`Loader::forget_unused_images`]). Before, the next page that wants it
+    /// would decode it again and have it in memory twice.
+    pub(crate) fn let_image_go(&self, image: &Arc<Image>) {
+        let mut caches = self.caches.lock().unwrap();
+        let weak = Arc::downgrade(image);
+        if !caches.images_let_go.iter().any(|i| i.ptr_eq(&weak)) { caches.images_let_go.push(weak); }
+    }
+
+    /// Drop from the shared cache the images that pages at rest gave up and
+    /// nothing else holds by now: when a page rests, and when a tab ends.
+    pub fn forget_unused_images(&self) {
         let mut caches = self.caches.lock().unwrap();
         let caches = &mut *caches;
+        if caches.images_let_go.is_empty() { return; }
+        let let_go: HashSet<*const Image> = caches.images_let_go.iter().map(std::sync::Weak::as_ptr).collect();
         caches.images.retain(|key, v| {
-            let gone = v.as_ref().is_some_and(|c| Arc::ptr_eq(c, image));
+            let gone = v.as_ref().is_some_and(|c| Arc::strong_count(c) == 1 && let_go.contains(&Arc::as_ptr(c)));
             if gone { caches.image_age.remove(key); }
             !gone
         });
+        caches.images_let_go.retain(|i| i.strong_count() > 0);
     }
 
     /// Did `url` (fetched as an image) turn out to be a document?

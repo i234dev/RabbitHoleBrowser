@@ -1030,6 +1030,51 @@ fn a_page_out_of_view_keeps_only_the_images_on_its_screen() {
     assert!(far.iter().all(|id| width(&page, id) == Some(600)), "back in view all are whole again");
 }
 
+/// The same page in one tab after another: when the first goes to rest, the third
+/// takes the pictures the second shows. Once no page shows them the cache lets go of them.
+#[test]
+fn a_page_at_rest_leaves_its_images_to_the_tabs_that_show_them() {
+    const FAR: usize = 20;
+    let mut engine = engine_without_prefetch();
+    engine.loader.defer_offscreen_images = false;
+    let mut html = r#"<body style="margin:0"><div style="height:3000px"></div>"#.to_string();
+    for n in 0..FAR {
+        html += &format!(r#"<img id=f{n} src="{}" width=600 height=600 style="display:block">"#, big_png([7, n as u8, 200, 255]));
+    }
+    let open = |engine: &mut Engine| {
+        let mut page = engine.load_html(&html, base(), VP);
+        settle_variants(engine, &mut page);
+        page
+    };
+    let far = |page: &Page| -> Vec<_> { (0..FAR).map(|n| page.images[&by_id(page, &format!("f{n}"))].clone()).collect() };
+    let shared = |a: &Page, b: &Page| far(a).iter().zip(far(b)).filter(|(a, b)| std::sync::Arc::ptr_eq(a, b)).count();
+    let rest = |engine: &Engine, page: &mut Page| {
+        engine.rest_images(page, true);
+        settle_variants(engine, page);
+        assert!(far(page).iter().all(|i| i.width <= 16), "no pixels at rest");
+    };
+    let cached = |engine: &Engine| engine.loader.image_cache_stats().1;
+    let mut first = open(&mut engine);
+    let second = open(&mut engine);
+    assert_eq!(shared(&first, &second), FAR);
+    rest(&engine, &mut first);
+    let mut third = open(&mut engine);
+    assert_eq!(shared(&second, &third), FAR, "one copy of each, decoded once");
+    assert!(far(&third).iter().all(|i| i.width == 600));
+    assert!(cached(&engine) >= FAR * 600 * 600 * 4);
+    // The last two that show them: one rests, the other is closed.
+    rest(&engine, &mut third);
+    assert!(cached(&engine) >= FAR * 600 * 600 * 4, "the second still shows them");
+    drop(second);
+    engine.loader.forget_unused_images();
+    assert!(cached(&engine) < 600 * 600 * 4, "after the last is closed: {}", cached(&engine));
+    // And the other way round: the last one rests.
+    let mut fourth = open(&mut engine);
+    assert!(cached(&engine) >= FAR * 600 * 600 * 4);
+    rest(&engine, &mut fourth);
+    assert!(cached(&engine) < 600 * 600 * 4, "after the last rests: {}", cached(&engine));
+}
+
 #[test]
 fn script_read_images_keep_their_pixels() {
     let near = big_png([0, 200, 0, 255]);
