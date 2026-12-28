@@ -2317,27 +2317,25 @@ fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch:
         });
         lock(&entry.tiles).apply(Arc::new(tree), &wire, &release)
     };
-    // macOS: the changed tiles were streamed into one credit. Copy them out and give it back.
+    // macOS: the changed tiles were streamed into credits (one, more for a burst). Copy them out and give them back.
     #[cfg(target_os = "macos")]
     let applied = {
-        let (count, first) = super::tile_pool::named_slots(&wire);
-        let tree = Arc::new(tree);
-        match first {
-            None => lock(&entry.tiles).apply_image(tree, &wire, 0, &[]),
-            Some(credit) => {
-                let image = {
-                    let mut credits = lock(&entry.tile_credits);
-                    let Some((_, grant)) = credits.iter_mut().find(|(id, _)| *id == credit) else { return false };
-                    let Some(image) = grant.finish(count * crate::gui::content::tiles::TILE_BYTES) else { return false };
-                    image
-                };
-                let applied = lock(&entry.tiles).apply_image(tree, &wire, credit, image.as_slice());
-                // The credit is the renderer's again: the tiles are copies.
-                drop(image);
-                let _ = process.out.send(Some(to_bytes(&ToRenderer::Release { tab, epoch, buffer: credit })));
-                applied
-            }
+        let Some(named) = super::tile_pool::named_slots(&wire) else { return false };
+        let mut images = Vec::with_capacity(named.len());
+        for (credit, count) in named {
+            let mut credits = lock(&entry.tile_credits);
+            let Some((_, grant)) = credits.iter_mut().find(|(id, _)| *id == credit) else { return false };
+            let Some(image) = grant.finish(count * crate::gui::content::tiles::TILE_BYTES) else { return false };
+            images.push((credit, image));
         }
+        let parts: Vec<(u32, &[u32])> = images.iter().map(|(id, image)| (*id, image.as_slice())).collect();
+        let applied = lock(&entry.tiles).apply_image(Arc::new(tree), &wire, &parts);
+        // The credits are the renderer's again: the tiles are copies.
+        for (credit, image) in images {
+            drop(image);
+            let _ = process.out.send(Some(to_bytes(&ToRenderer::Release { tab, epoch, buffer: credit })));
+        }
+        applied
     };
     let Ok((tiles, resync)) = applied else { return false };
     if resync {
@@ -5885,6 +5883,50 @@ pub(crate) mod tests {
         assert!(dropped(&process), "a fourth credit drops the renderer");
     }
 
+    /// Whatever its tabs ask for, a process holds no more credits than its budget pays for, and one
+    /// that dies with a burst half sent leaves nothing charged.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tile_credits_are_bounded_for_the_process_and_all_go_back_when_it_dies() {
+        use super::super::protocol::BUFFER_TILES;
+        use super::super::tile_pool::{GRANT_BYTES, MAX_GRANTS};
+        const TABS: u64 = (MAX_FRAME_PROCESS_BYTES / GRANT_BYTES / MAX_GRANTS) as u64;
+        let (process, peer, entries) = rig_with_tabs(&(1..=TABS + 1).collect::<Vec<_>>());
+        let ask = |id: u64, tab: u64| peer.alloc(id, tab, BUFFER_TILES, 0, GRANT_BYTES as u64);
+        for tab in 1..=TABS {
+            for n in 0..MAX_GRANTS as u64 { assert!(ask(tab * 10 + n, tab).is_some(), "tab {tab}, credit {n}"); }
+        }
+        assert_eq!(process.frame_bytes.used(), TABS as usize * MAX_GRANTS * GRANT_BYTES);
+        assert!(ask(1000, TABS + 1).is_none(), "over the budget of the process");
+        assert!(!process.closing.load(Ordering::SeqCst), "a refusal, no violation");
+        // One credit goes back: room for one more.
+        let first = lock(&entries[0].tile_credits)[0].0;
+        peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_TILES, stream: 0, buffer: first });
+        assert!(ask(1001, TABS + 1).is_some());
+        assert!(ask(1002, TABS + 1).is_none());
+
+        let (process, peer, entries) = rig_with_tabs(&[1]);
+        let credits: Vec<u32> = (0..MAX_GRANTS as u64).map(|n| peer.alloc(10 + n, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).expect("granted").0).collect();
+        // Two parts are whole, of the third only the first chunk came.
+        let pixels = vec![5u32; 65536];
+        for c in &credits[..MAX_GRANTS - 1] { send_tile_chunks(&peer, *c, &pixels); }
+        {
+            use crate::gui::ipc::protocol::{PixelChunk, PixelRoute, KIND_PIXEL_CHUNK};
+            let route = PixelRoute { tab: 1, epoch: 1, kind: BUFFER_TILES, stream: 0, buffer: credits[MAX_GRANTS - 1] };
+            peer.end.send(KIND_PIXEL_CHUNK, &to_bytes(&PixelChunk { route, total: 65536 * 4, offset: 0, data: &[7; 4096] }), &[]).unwrap();
+        }
+        let budget = process.frame_bytes.clone();
+        assert_eq!(budget.used(), MAX_GRANTS * GRANT_BYTES);
+        drop(peer);
+        assert!(dropped(&process), "the process is gone");
+        drop((process, entries));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while budget.used() > 0 {
+            assert!(Instant::now() < deadline, "{} bytes still charged", budget.used());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn tile_frames_arrive_in_a_credit_and_name_nothing_else() {
@@ -5945,8 +5987,25 @@ pub(crate) mod tests {
         assert!(got_resync);
         assert!(!process.closing.load(Ordering::SeqCst));
         drop(entry);
+        // More tiles than one credit holds come in two: each slot is of the credit named.
+        {
+            let (process, end) = rig(&["https://a.test"], false, &cfg);
+            let (sink, rx) = sink();
+            let _entry = add_tab_with(&process, 1, 1, sink);
+            let peer = Peer { end };
+            let (c, _) = peer.alloc(1, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).expect("granted");
+            let (c2, _) = peer.alloc(2, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).expect("granted");
+            send_tile_chunks(&peer, c, &pixels[..65536]);
+            send_tile_chunks(&peer, c2, &more);
+            peer.send(&ToBrowser::TileFrame { tab: 1, epoch: 1, meta: tile_meta(&[tile(0, 1, WireTileData::Slot { buffer: c, slot: 0 }), tile(1, 1, WireTileData::Slot { buffer: c2, slot: 0 })]) });
+            // (The renderer gives the second back behind the frame that used it.)
+            peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_TILES, stream: 0, buffer: c2 });
+            let Some(FromContent::Frame(f)) = until(&rx, 10, |m| matches!(m, FromContent::Frame(_))) else { panic!("no frame of two credits") };
+            assert_eq!((f.pixel(7, 5), f.pixel(256, 0), f.pixel(300, 0)), (Some(0x0011_1111), Some(0x00fe_dcba), Some(0x0033_3333)));
+            assert!(!process.closing.load(Ordering::SeqCst));
+        }
         // Violations drop the renderer: each on its own process.
-        let cases = ["unknown credit", "slot beyond the chunks", "slot named twice", "chunks missing", "two credits"];
+        let cases = ["unknown credit", "slot beyond the chunks", "slot named twice", "chunks missing", "a second credit without chunks"];
         for what in cases {
             let (process, end) = rig(&["https://a.test"], false, &cfg);
             let (sink, _rx) = sink();
