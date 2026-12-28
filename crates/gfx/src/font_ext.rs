@@ -12,6 +12,18 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Starts a name in a family list that stood after a generic family: a web
+/// font of that name serves the characters the generic's font lacks.
+pub const AFTER_GENERIC: char = '\u{1}';
+
+/// In a fallback chain: the faces after it draw private-use characters only.
+pub(crate) const PRIVATE_USE_ONLY: usize = usize::MAX;
+
+/// The names of a family list for SVG text, up to its generic family.
+pub fn listed_families(list: &[String]) -> String {
+    list.iter().filter(|f| !f.starts_with(AFTER_GENERIC)).map(String::as_str).collect::<Vec<_>>().join(", ")
+}
+
 /// Well-known system families to try for a character's script before
 /// scanning everything.
 pub fn script_fallback_families(ch: char) -> &'static [&'static str] {
@@ -360,6 +372,49 @@ impl FontContext {
     /// only ranks faces within a family, so host faces (all `normal`) are
     /// unaffected.
     pub fn select_family_stretch(&self, families: &[String], generic: Family, weight: u16, italic: bool, stretch: u16) -> FontId {
+        let id = self.select_listed_family(families, generic, weight, italic, stretch);
+        if !families.last().is_some_and(|f| f.starts_with(AFTER_GENERIC)) {
+            return id;
+        }
+        // Web fonts named after the generic family: the last of the chain.
+        let web: Vec<usize> = families.iter().filter_map(|f| f.strip_prefix(AFTER_GENERIC))
+            .filter_map(|f| self.select_exact_family_stretch(&f.to_ascii_lowercase(), weight, italic, stretch))
+            .map(|f| f.0).filter(|&f| self.is_web_face(f)).collect();
+        if web.is_empty() {
+            return id;
+        }
+        let mut chain = self.shaping.chains.borrow().get(&id.0).map_or_else(|| vec![self.select_default(generic, weight, italic, stretch).0], |c| c.to_vec());
+        // (`system-ui` stands for the system's fonts of every script.)
+        if generic == Family::System {
+            chain.push(PRIVATE_USE_ONLY);
+        }
+        chain.extend(web);
+        self.with_chain(id, chain)
+    }
+
+    /// Did the page bring face `idx`? (A face of this view alone.)
+    fn is_web_face(&self, idx: usize) -> bool {
+        let base = self.variant_base(idx);
+        let faces = self.faces.borrow();
+        !Rc::ptr_eq(&self.by_family, &self.base_families)
+            && faces.get(base).is_some_and(|s| self.by_family.borrow().get(&s.family_lower).is_some_and(|ids| ids.contains(&base)))
+    }
+
+    /// The web font that draws the private-use character `ch` for a list
+    /// whose first face is the system's: what a system font has there is
+    /// not what the page means.
+    pub(crate) fn private_use_face(&self, primary: usize, ch: char) -> Option<(usize, u16)> {
+        let chain = self.shaping.chains.borrow().get(&primary).cloned()?;
+        if self.is_web_face(primary) {
+            return None;
+        }
+        chain.iter().filter(|&&f| self.is_web_face(f) && self.covers(f, ch as u32)).find_map(|&f| {
+            let glyph = self.try_face(f)?.metrics.lookup_glyph_index(ch);
+            (glyph != 0).then_some((f, glyph))
+        })
+    }
+
+    fn select_listed_family(&self, families: &[String], generic: Family, weight: u16, italic: bool, stretch: u16) -> FontId {
         for (i, fam) in families.iter().enumerate() {
             let Some(id) = self.select_one_family(fam, generic, weight, italic, stretch) else { continue };
             // A character the chosen family has no glyph for (outside its

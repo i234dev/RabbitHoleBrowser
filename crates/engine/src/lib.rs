@@ -2573,9 +2573,11 @@ impl Loader {
         // Only fetch families that some element actually asks for. (Styles
         // mostly repeat their neighbours' family lists: skip repeats.)
         let mut used: HashSet<String> = HashSet::new();
+        // Those named after a generic family (see `needs_font_after_generic`).
+        let mut used_after: HashSet<(String, rabbithole_gfx::Family)> = HashSet::new();
         // The (weight, italic) pairs each family is asked for.
         let mut used_styles: HashMap<String, HashSet<(u16, bool)>> = HashMap::new();
-        let mut last: Option<(&Vec<String>, u16, bool)> = None;
+        let mut last: Option<(&Vec<String>, rabbithole_gfx::Family, u16, bool)> = None;
         for s in styles
             .styles
             .iter()
@@ -2584,14 +2586,19 @@ impl Loader {
             .chain(styles.after.iter().flatten())
         {
             let italic = s.font_style == rabbithole_style::FontStyle::Italic;
-            if last.is_some_and(|(l, w, i)| *l == s.font_family_list && w == s.font_weight && i == italic) {
+            if last.is_some_and(|(l, g, w, i)| *l == s.font_family_list && g == s.font_family && w == s.font_weight && i == italic) {
                 continue;
             }
-            last = Some((&s.font_family_list, s.font_weight, italic));
+            last = Some((&s.font_family_list, s.font_family, s.font_weight, italic));
             for f in &s.font_family_list {
-                let name = f.trim_matches('"').to_ascii_lowercase();
+                let after = f.strip_prefix(rabbithole_gfx::AFTER_GENERIC);
+                let name = after.unwrap_or(f).trim_matches('"').to_ascii_lowercase();
                 used_styles.entry(name.clone()).or_default().insert((s.font_weight, italic));
-                used.insert(name);
+                if after.is_some() {
+                    used_after.insert((name, s.font_family));
+                } else {
+                    used.insert(name);
+                }
             }
         }
         // Characters the page shows (text and generated content), so faces
@@ -2599,7 +2606,8 @@ impl Loader {
         // services split each family into a dozen script subsets, which
         // would use up the font budget before icon fonts are reached).
         // Collected only when a face in use has a `unicode-range`.
-        let needs_chars = styles.font_faces.iter().any(|f| f.unicode_range.is_some() && used.contains(&f.family.to_ascii_lowercase()));
+        used_after.retain(|(name, _)| !used.contains(name) && styles.font_faces.iter().any(|f| f.family.eq_ignore_ascii_case(name)));
+        let needs_chars = !used_after.is_empty() || styles.font_faces.iter().any(|f| f.unicode_range.is_some() && used.contains(&f.family.to_ascii_lowercase()));
         let mut used_chars = vec![0u64; if needs_chars { 65536 / 64 } else { 0 }];
         let mut astral: HashSet<u32> = HashSet::new();
         if needs_chars {
@@ -2635,6 +2643,13 @@ impl Loader {
                         }
                     }
                 }
+            }
+        }
+        for (name, generic) in used_after {
+            if astral.iter().any(|&c| needs_font_after_generic(c, generic))
+                || (0..65536).any(|c| used_chars[(c / 64) as usize] & (1 << (c % 64)) != 0 && needs_font_after_generic(c, generic))
+            {
+                used.insert(name);
             }
         }
         let covers = |ranges: &Option<Vec<(u32, u32)>>| -> bool {
@@ -3693,7 +3708,7 @@ impl Engine {
         if added {
             // Only text whose `font-family` names an added family can
             // change (glyphs, metrics, font-relative units).
-            let names = |list: &Vec<String>| list.iter().any(|f| added_families.contains(&f.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase()));
+            let names = |list: &Vec<String>| list.iter().any(|f| added_families.contains(&f.trim().trim_matches(|c| c == '"' || c == '\'' || c == rabbithole_gfx::AFTER_GENERIC).to_ascii_lowercase()));
             let mut affected: Vec<NodeId> = Vec::new();
             let mut last: Option<(&Vec<String>, bool)> = None;
             let st = &page.styles;
@@ -4720,7 +4735,7 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             // Likewise the page's font family list.
             "font-family" => {
                 let inherited = if node == n { None } else { doc.parent(node).and_then(|p| styles.get(p)).map(|p| &p.font_family_list) };
-                (!s.font_family_list.is_empty() && inherited != Some(&s.font_family_list)).then(|| s.font_family_list.join(", "))
+                (!s.font_family_list.is_empty() && inherited != Some(&s.font_family_list)).then(|| rabbithole_gfx::listed_families(&s.font_family_list)).filter(|l| !l.is_empty())
             }
             "transform" => svg_transform_text(s, doc.attr(node, "transform")),
             "transform-origin" => s.transform3d.as_ref().filter(|t| t.origin_specified).map(|_| format!("{} {}", svg_length_text(&s.transform_origin.0), svg_length_text(&s.transform_origin.1))),
@@ -4930,6 +4945,18 @@ fn discovery_group(name: &str) -> Option<DiscoveryGroup> {
         _ if name.starts_with("border-image") || name == "border" => DiscoveryGroup::BorderImage,
         _ => return None,
     })
+}
+
+/// Can the font of a generic family lack the character `c`? Then the web
+/// fonts named after that family are asked for. (Letters of European
+/// scripts and usual punctuation do not ask for one.) After `system-ui`,
+/// which stands for the system's fonts of every script, only private-use
+/// characters do.
+pub(crate) fn needs_font_after_generic(c: u32, generic: rabbithole_gfx::Family) -> bool {
+    if generic == rabbithole_gfx::Family::System {
+        return matches!(c, 0xE000..=0xF8FF | 0xF0000..);
+    }
+    !(c < 0x590 || matches!(c, 0x1E00..=0x218F | 0xFE00..=0xFE0F | 0xFEFF | 0xFFFC | 0xFFFD))
 }
 
 /// Could a declaration value reference a resource: a URL, or a function

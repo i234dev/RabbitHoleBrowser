@@ -287,6 +287,10 @@ fn font_family_list_order() {
     assert_eq!(s.font_family, Family::Serif);
     assert!(s.font_variant_small_caps);
     assert_eq!(s.font_size, 14.0);
+    // Names after the generic family are marked; system symbol fonts are not kept.
+    let s = one("font-family: Arial, sans-serif, 'Apple Color Emoji', \"Segoe UI Symbol\", 'My Icons', serif");
+    assert_eq!(s.font_family_list, vec!["Arial".to_string(), format!("{}My Icons", rabbithole_gfx::AFTER_GENERIC)]);
+    assert_eq!(s.font_family, Family::Sans);
     // inherited into children
     let (doc, t) = styled("<div><span>x</span></div>", "div { font-family: Roboto, sans-serif }");
     assert_eq!(style_of(&doc, &t, "span").font_family_list, vec!["Roboto".to_string()]);
@@ -2909,7 +2913,8 @@ fn the_generic_family_of_a_list_is_the_first_generic_keyword() {
     assert_eq!(of("system-ui"), (Family::System, names(&[])));
     assert_eq!(of("Georgia, sans-serif"), (Family::Sans, names(&["Georgia"])));
     assert_eq!(of("Unknown, serif"), (Family::Serif, names(&["Unknown"])));
-    assert_eq!(of("monospace, Unknown"), (Family::Mono, names(&[])));
+    // (Marked as standing after the generic: never the font of ordinary text.)
+    assert_eq!(of("monospace, Unknown"), (Family::Mono, names(&["\u{1}Unknown"])));
     // Without a generic keyword: what the names are like, else the default.
     assert_eq!(of("Georgia"), (Family::Serif, names(&["Georgia"])));
     assert_eq!(of("Unknown"), (Family::Default, names(&["Unknown"])));
