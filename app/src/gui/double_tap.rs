@@ -83,9 +83,10 @@ fn target(now: Shown, tap: Point, block: Option<Rect>, last: Option<f32>, (min, 
     match fit {
         Some((b, scale)) if !again && (scale - now.scale).abs() >= 0.01 => {
             let (w, h) = (vp.0 / scale, vp.1 / scale);
-            // In the middle: the block when it fits, else the tap.
-            let x = if b.w <= w { b.x + b.w / 2.0 } else { tap.0 };
-            let y = if b.h <= h { b.y + b.h / 2.0 } else { tap.1 };
+            // In the middle: the block when it fits, else the tap. (One whose
+            // width gave the scale fits, whatever the rounding.)
+            let x = if b.w <= w + 0.01 { b.x + b.w / 2.0 } else { tap.0 };
+            let y = if b.h <= h + 0.01 { b.y + b.h / 2.0 } else { tap.1 };
             clamp(scale, (x - w / 2.0, y - h / 2.0))
         }
         // Out, about the tap.
