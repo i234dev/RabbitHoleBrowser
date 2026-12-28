@@ -889,6 +889,8 @@ impl PageLayer {
     /// gives (premultiplied ARGB). Rows with ink become full-width bands, as
     /// `from_rows` makes them.
     pub fn from_tile_rows<'a>(w: u32, h: u32, origin: (i32, i32), tile: u32, motion: LayerMotion, tile_at: impl Fn(i32, i32) -> TileRef<'a>) -> Self {
+        /// Pixels from which a band is tall (1 MiB).
+        const TALL_BAND: usize = 256 << 10;
         let mut bands: Vec<(Rect, RasterForeground)> = Vec::new();
         if w == 0 || h == 0 || tile == 0 {
             return Self { bands, solids: Vec::new(), motion };
@@ -921,14 +923,23 @@ impl PageLayer {
             }
             if ink {
                 match &mut band {
-                    Some((_, px)) => px.extend_from_slice(&row),
+                    Some((_, px)) => {
+                        // A tall band: room for the rows left at once. Doubled row by row, each paint
+                        // of a large layer left a chain of blocks behind, and up to half of the last unused.
+                        if px.len() + width > px.capacity() && px.len() >= TALL_BAND {
+                            px.reserve_exact((h - y) as usize * width);
+                        }
+                        px.extend_from_slice(&row)
+                    }
                     None => band = Some((y, row.clone())),
                 }
-            } else if let Some((top, pixels)) = band.take() {
+            } else if let Some((top, mut pixels)) = band.take() {
+                if pixels.len() >= TALL_BAND { pixels.shrink_to_fit(); }
                 bands.push((Rect::new(0.0, top as f32, width as f32, (pixels.len() / width) as f32), RasterForeground { width, pixels }));
             }
         }
-        if let Some((top, pixels)) = band {
+        if let Some((top, mut pixels)) = band {
+            if pixels.len() >= TALL_BAND { pixels.shrink_to_fit(); }
             bands.push((Rect::new(0.0, top as f32, width as f32, (pixels.len() / width) as f32), RasterForeground { width, pixels }));
         }
         Self { bands, solids: Vec::new(), motion }
@@ -3958,6 +3969,21 @@ mod video_plane_tests {
 #[cfg(test)]
 mod band_parts_tests {
     use super::*;
+
+    #[test]
+    fn a_tall_band_is_gathered_into_a_block_of_its_size() {
+        let (w, h) = (1024u32, 2000u32);
+        let ink = vec![0xff00_0001u32; 256 * 256];
+        // Rows of tiles 0 to 5 and 7 have ink: a tall band that ends early, and a small one.
+        let layer = PageLayer::from_tile_rows(w, h, (0, 0), 256, LayerMotion::Scroll, |_, r| if r == 6 { TileRef::Empty } else { TileRef::Pixels(&ink) });
+        let at: Vec<(f32, f32)> = layer.bands.iter().map(|(r, _)| (r.y, r.h)).collect();
+        assert_eq!(at, [(0.0, 1536.0), (1792.0, 208.0)]);
+        for (r, b) in &layer.bands {
+            assert_eq!(b.pixels.len(), w as usize * r.h as usize);
+            assert!(b.pixels.iter().all(|&p| p == 0xff00_0001));
+        }
+        assert_eq!(layer.bands[0].1.pixels.capacity(), layer.bands[0].1.pixels.len());
+    }
 
     #[test]
     fn sparse_fixed_layers_match_full_rasters_across_strip_edges() {

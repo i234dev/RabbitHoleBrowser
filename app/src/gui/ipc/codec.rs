@@ -1054,11 +1054,19 @@ pub(super) fn decode_under_pixels(r: &mut Reader) -> Result<rabbithole_engine::M
     Ok(pixels)
 }
 
+/// What a frame holds besides its pixels fits here, nearly always.
+const FRAME_SLACK: usize = 64 << 10;
+
 /// Encode a frame. With `pixels == false` the canvas pixels are left out
 /// (only its size is written): the transport delivers them through shared
 /// memory and hands them to [`decode_frame`]. `video` and `raster_timing`
 /// are never encoded.
 pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
+    // The bands of its layers travel in the message (megabytes, on each paint): grown band by band,
+    // the buffer left a chain of ever larger blocks behind.
+    let bands: usize = frame.layers.iter().flat_map(|l| l.band_list()).map(|(_, b)| std::mem::size_of_val(b.parts().1)).sum();
+    let bytes = bands + if pixels { std::mem::size_of_val(&frame.canvas.data[..]) } else { 0 };
+    if bytes > 0 { w.buf.reserve(bytes + FRAME_SLACK); }
     frame.seq.encode(w);
     frame.origin.encode(w);
     frame.scale.encode(w);
@@ -2427,6 +2435,17 @@ mod tests {
             (FromContent::Frame(x), FromContent::Frame(y)) => frames_equal(x, y),
             _ => assert_eq!(format!("{a:?}"), format!("{b:?}")),
         }
+    }
+
+    #[test]
+    fn a_frame_with_large_layers_is_written_into_a_buffer_of_its_size() {
+        let band = |y: f32| (Rect::new(0.0, y, 512.0, 512.0), RasterForeground::from_parts(512, vec![0xff00_0001; 512 * 512]).unwrap());
+        let mut f = frame();
+        f.layers = vec![Arc::new(PageLayer::from_bands(LayerMotion::Scroll, (0..9).map(|i| band(i as f32 * 512.0)).collect()).unwrap())];
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, false);
+        assert!(w.buf.len() > 9 << 20);
+        assert!(w.buf.capacity() <= w.buf.len() + FRAME_SLACK, "{} bytes in a buffer of {}", w.buf.len(), w.buf.capacity());
     }
 
     #[test]
