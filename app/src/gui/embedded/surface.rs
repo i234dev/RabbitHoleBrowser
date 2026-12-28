@@ -184,6 +184,30 @@ impl Surface {
         Some((x, y, x0, y0, x1, y1))
     }
 
+    /// A resizing player has no pixels yet. Keep only the exact, exposed
+    /// markers identifiable during the gap. This neither writes the canvas
+    /// nor authorizes dispatch to the child.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mark_gap(
+        &mut self, dst: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect,
+        marker: u32, owner: u8, token: u8,
+    ) -> bool {
+        if self.is_planar(owner) { return false; }
+        let Some((_, _, x0, y0, x1, y1)) = self.bounds(dst, dst, size, origin, clip, owner, token) else { return false };
+        let mut any = false;
+        for dy in y0..y1 {
+            let at = dy as usize * self.width + x0 as usize;
+            let row = at..at + (x1 - x0) as usize;
+            for (&pixel, tag) in dst.data[row.clone()].iter().zip(&mut self.ownership[row]) {
+                if *tag == owner && pixel & 0x00ff_ffff == marker {
+                    *tag = token;
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
     /// The clip, ownership tags and origin are always in device pixels.
     /// Sample only the child image. Even for a smaller raster every
     /// destination pixel must still be a marker owned by the parent.

@@ -340,6 +340,7 @@ impl App {
                 let t = scrollstats::start();
                 tab.embeds.present(frame, &mut self.canvas, area, scroll, scale);
                 scrollstats::end(Stat::UiEmbedUs, t);
+                tab.finish_fullscreen_press();
                 tab.embeds.update_focus(&mut tab.state);
             }
         }

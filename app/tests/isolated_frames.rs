@@ -1108,6 +1108,21 @@ fn fullscreen_route(path: &str) -> Option<String> {
     Some(match page {
         "owner" => format!(r#"{PLAYER_OWNER}<iframe id="granted" allow="autoplay; fullscreen" allowfullscreen src="$B/fs-granted"></iframe>
             <iframe id="denied" src="$B/fs-denied"></iframe>{STALL_PROBE}"#),
+        "busy-owner" => format!(r#"{PLAYER_OWNER}<iframe id="player" allowfullscreen src="$B/fs-busy"></iframe>
+            <script>
+            window.misses = 0;
+            document.addEventListener('pointerdown', () => ++window.misses);
+            document.addEventListener('fullscreenchange', () => {{
+                if (document.fullscreenElement) return;
+                const end = Date.now() + 150;
+                while (Date.now() < end) {{}}
+                window.finishedExit = true;
+            }});
+            </script>"#),
+        "busy" => format!(r#"{PLAYER}<script>
+            let presses = 0;
+            document.addEventListener('pointerdown', () => tell('press', ++presses + '/' + innerWidth));
+            </script>"#),
         "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>{STALL_PROBE}"#),
         "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
         _ => format!("{PLAYER}{STALL_PROBE}"),
@@ -2736,13 +2751,35 @@ expect-eval window.reports.join() header:autoplay"#;
     loopback_session(script, 12, |_| {});
 }
 
+/// The second press and Escape arrive in one UI turn. The owner has work
+/// to do as it leaves. Its player must hear that press exactly once, in
+/// the 300 px box it has back on the page, with a fresh activation.
+#[test]
+fn desktop_isolated_frames_fullscreen_press_waits_for_a_busy_owner() {
+    let script = r#"open $A/fs-busy-owner
+wait-load 20
+wait-eval window.seen['busy.ready'] true
+expect-frames 1
+shot before
+click 60 75
+wait-eval window.full()+window.seen['busy.full'] playertrue
+wait-eval window.seen['busy.press'] 1/300
+wait-eval Number(window.seen['busy.width'])===innerWidth true
+shot covering
+key-now Escape
+click 60 75
+wait-eval window.finishedExit true
+wait-eval window.seen['busy.press'] 2/300
+wait-eval window.full()+window.seen['busy.full'] playertrue
+expect-eval window.misses 0
+expect-eval window.seen['busy.press'] 2/300"#;
+    loopback_session(script, 12, |_| {});
+}
+
 /// A player in another process goes fullscreen through the browser: only a
 /// granted one, at every level, and the frame element does not outlive it.
 #[test]
 fn desktop_isolated_frames_fullscreen_only_when_delegated() {
-    // Known fault: a press in the first milliseconds after leaving fullscreen
-    // is dropped by the browser, and it should not be. Until that is repaired,
-    // the presses that follow an exit come at a person's pace (`wait 0.1`).
     let script = r#"open $A/fs-owner
 wait-load 20
 wait-eval window.seen['granted.ready']+window.seen['denied.ready'] truetrue
@@ -2759,14 +2796,12 @@ key Escape
 wait-eval window.seen['granted.full'] false
 wait-eval window.full() none
 shot again
-wait 0.1
 click 60 75
 wait-eval window.full()+window.seen['granted.full'] grantedtrue
 eval document.exitFullscreen();true
 wait-eval window.full() none
 wait-eval window.seen['granted.full'] false
 shot third
-wait 0.1
 click 60 75
 wait-eval window.full()+window.seen['granted.full'] grantedtrue
 eval document.getElementById('granted').contentWindow.postMessage('move','$B');true

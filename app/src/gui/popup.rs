@@ -33,13 +33,13 @@ pub struct Press {
 }
 
 impl Press {
-    fn of(msg: &ToContent) -> Option<Press> {
+    fn of(msg: &ToContent, at: Option<Instant>) -> Option<Press> {
         let (mods, middle) = match msg {
             ToContent::PointerDown { button: button @ (0 | 1), mods, .. } => (mods, *button == 1),
             ToContent::Key(KeyInput { pressed: true, key, mods, .. }) if !is_passive_key(key) => (mods, false),
             _ => return None,
         };
-        Some(Press { at: Instant::now(), background: (middle || mods.ctrl || mods.meta) && !mods.shift })
+        Some(Press { at: at.unwrap_or_else(Instant::now), background: (middle || mods.ctrl || mods.meta) && !mods.shift })
     }
 }
 
@@ -54,14 +54,20 @@ impl Presses {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Note what is about to be sent to the page, if it is a press.
+    #[cfg(test)]
     pub fn note(&self, msg: &ToContent) -> Option<Press> {
-        let press = Press::of(msg);
+        self.note_at(msg, None)
+    }
+
+    /// Record a press just before dispatch. Time held by the browser while
+    /// waiting for the right frame still counts against its lifetime.
+    pub(super) fn note_at(&self, msg: &ToContent, at: Option<Instant>) -> Option<Press> {
+        let press = Press::of(msg, at);
         if press.is_some() {
             *self.lock() = press;
         } else if matches!(msg, ToContent::PointerUp { .. }) {
             // A click comes with the release, however long the button was held.
-            if let Some(press) = self.lock().as_mut() { press.at = Instant::now(); }
+            if let Some(press) = self.lock().as_mut() { press.at = at.unwrap_or_else(Instant::now); }
         }
         press
     }

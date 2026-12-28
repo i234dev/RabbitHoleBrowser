@@ -390,6 +390,9 @@ impl Tree {
                 false
             });
         }
+        if self.exiting_frame().is_some_and(|r| self.position(r).is_none() || r == route) {
+            self.cancel_fullscreen_exit();
+        }
         if !self.peers.is_empty() { self.sibling_views(None); }
     }
 
@@ -422,6 +425,11 @@ impl Tree {
             return self.revoke_fullscreen(app, idx, pos);
         }
         let (next, step) = node.fullscreen.next(wants, node.spec.fullscreen);
+        if node.fullscreen == Fullscreen::Shown && next != Fullscreen::Shown {
+            self.begin_fullscreen_exit();
+        } else if next == Fullscreen::Asked && node.fullscreen != next {
+            self.cancel_fullscreen_exit();
+        }
         if next != node.fullscreen {
             self.nodes[pos].fullscreen_deadline = (next == Fullscreen::Asked).then(|| Instant::now() + FULLSCREEN_TIMEOUT);
         }
@@ -472,6 +480,7 @@ impl Tree {
 
     /// Tell the page and every frame that covers the window to leave it.
     fn exit_fullscreen(&self, root: Option<&ContentHandle>) {
+        self.begin_fullscreen_exit();
         let frames = self.nodes.iter().filter(|n| matches!(n.fullscreen, Fullscreen::Asked | Fullscreen::Shown))
             .filter_map(|n| n.document.as_ref().map(|d| &d.handle));
         for handle in root.into_iter().chain(frames) { handle.send(ToContent::ExitFullscreen); }
@@ -607,7 +616,10 @@ impl Tree {
             doc.frame = None;
             doc.handle.send(ToContent::Resize(view));
         }
-        if hidden || !node.spec.interactive { self.input.revoke(Route::of(&doc.handle)); }
+        if hidden || !node.spec.interactive {
+            self.input.revoke(Route::of(&doc.handle));
+            self.input.exit.revoke(Route::of(&doc.handle));
+        }
         if prev_hidden != hidden {
             let active = !hidden && idx == app.active && !app.in_background;
             doc.handle.send(ToContent::SetActive(active));
@@ -914,6 +926,7 @@ impl Tree {
                     if far {
                         doc.frame = None;
                         self.input.revoke(Route::of(&doc.handle));
+                        self.input.exit.revoke(Route::of(&doc.handle));
                     }
                 }
             }
@@ -1130,6 +1143,7 @@ impl Tree {
     }
 
     pub(super) fn drop_rasters(&mut self) {
+        self.cancel_fullscreen_exit();
         self.display = view::Display::default();
         for doc in self.nodes.iter_mut().filter_map(|n| n.document.as_mut()) {
             doc.frame = None;
@@ -1140,6 +1154,7 @@ impl Tree {
     /// still loading. Complete its outstanding loads once and revoke input
     /// without redirecting queued keys or pointer releases to the root.
     fn retire(&mut self, app: &App, idx: usize) {
+        self.cancel_fullscreen_exit();
         for pos in 0..self.nodes.len() {
             self.leave_fullscreen(app, idx, pos);
             if self.nodes[pos].owner.tab & CHILD == 0 { self.complete(app, idx, pos); }
@@ -1181,7 +1196,8 @@ impl App {
             self.with_embeds(idx, |tree, app| tree.expire_fullscreen(app, idx, now));
         }
         self.tabs.iter().flat_map(|tab| &tab.embeds.nodes)
-            .flat_map(|n| [n.load.deadline, n.fullscreen_deadline]).flatten().min()
+            .flat_map(|n| [n.load.deadline, n.fullscreen_deadline]).flatten()
+            .chain(self.tabs.iter().filter_map(|tab| tab.embeds.exit_deadline(now))).min()
     }
 
     /// Take the tree out while handling the event so starting or closing

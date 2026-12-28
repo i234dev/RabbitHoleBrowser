@@ -365,7 +365,20 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
-        if let Some(press) = self.presses.note(&msg) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.embeds.hold_fullscreen_press(&msg, self.scroll, self.content.as_ref(), self.document) { return; }
+        self.dispatch(msg, None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(super) fn finish_fullscreen_press(&self) {
+        if let Some(press) = self.embeds.take_fullscreen_press(self.scroll, self.content.as_ref(), self.document) {
+            press.deliver(|msg, at| self.dispatch(msg, Some(at)));
+        }
+    }
+
+    fn dispatch(&self, msg: ToContent, at: Option<Instant>) {
+        if let Some(press) = self.presses.note_at(&msg, at) {
             self.pressed.set(Some(press.at));
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
