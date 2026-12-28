@@ -2090,7 +2090,9 @@ impl Mover<'_> {
 
     /// Whether one of them went elsewhere than `b`.
     fn reposition_abs(&mut self, b: &mut LayoutBox, dx: f32, dy: f32) -> bool {
-        if b.no_abs_below && !b.children.iter().any(|c| c.flow == Flow::Absolute) {
+        // Translation stops at a writing-mode wrapper. Its transform
+        // moved, but its children's logical coordinates never did.
+        if b.wm_wrapper || (b.no_abs_below && !b.children.iter().any(|c| c.flow == Flow::Absolute)) {
             return false;
         }
         let mut apart = false;
@@ -2670,6 +2672,9 @@ fn move_row_box(c: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
 /// The positioned boxes in a box that moved with one row can lie in
 /// other rows: move each by the row it is in.
 fn move_positioned(b: &mut LayoutBox, by: (f32, f32), shift_at: &dyn Fn(f32) -> (f32, f32)) {
+    if b.wm_wrapper {
+        return;
+    }
     for c in &mut b.children {
         if c.flow != Flow::Absolute {
             move_positioned(c, by, shift_at);
@@ -2683,6 +2688,11 @@ fn move_positioned(b: &mut LayoutBox, by: (f32, f32), shift_at: &dyn Fn(f32) -> 
 /// The block-axis extents of the positioned boxes of the flow under `b`
 /// whose containing block is inside the flow (`inside`: one is around `b`).
 fn positioned_extents(b: &LayoutBox, inside: bool, out: &mut Vec<(f32, f32)>) {
+    // Like flow_extent, count the monolithic wrapper in this flow.
+    // The logical block axis inside it need not even point down.
+    if b.wm_wrapper {
+        return;
+    }
     for c in b.children.iter().filter(|c| !c.clamped) {
         if c.flow != Flow::Absolute {
             positioned_extents(c, inside || crate::block::contains_positioned(&c.style), out);
@@ -2695,6 +2705,9 @@ fn positioned_extents(b: &LayoutBox, inside: bool, out: &mut Vec<(f32, f32)>) {
 /// A positioned box whose containing block belongs to these columns
 /// can overflow into later rows even when all in-flow content fits.
 fn has_positioned_fragments(b: &LayoutBox, positioned: bool) -> bool {
+    if b.wm_wrapper {
+        return false;
+    }
     let positioned = positioned || crate::block::contains_positioned(&b.style);
     b.children.iter().any(|c| {
         (positioned && c.flow == Flow::Absolute && !c.fixed && c.style.position != rabbithole_style::Position::Fixed)

@@ -110,6 +110,9 @@ pub(crate) struct LayoutCache {
     /// Made in a flow broken into columns: only there do rows and lines
     /// record where they can be broken.
     pub in_columns: bool,
+    /// Relative positioning moved descendants after the columns were
+    /// balanced. Undo just those moves before using the flow again.
+    pub column_offsets: bool,
 }
 
 /// A number for each layout of a document.
