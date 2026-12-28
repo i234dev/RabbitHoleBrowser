@@ -3,7 +3,7 @@
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
 use crate::access::AccessPolicy;
-use crate::local_network::{AddressSpace, Check, DENIED};
+use crate::local_network::{AddressSpace, Check, Peer, DENIED};
 use crate::auth::{AuthQuestion, Challenge, Credentials, Sent, Space};
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
@@ -425,7 +425,7 @@ pub struct Request {
     network_redirect: Option<Url>,
     /// Direct browser navigation only. No renderer or IPC input can
     /// install this callback, or supply an address for it.
-    pub document_response: Option<fn(&crate::local_network::LocalNetwork, &Url, Option<std::net::IpAddr>, &[(String, String)], &str)>,
+    pub document_response: Option<fn(&crate::local_network::LocalNetwork, &Url, Option<crate::local_network::Peer>, &[(String, String)], &str)>,
     /// Follow redirects (default true). `false` returns 3xx responses as
     /// they are (same as `redirect = Manual`).
     pub follow_redirects: bool,
@@ -1733,7 +1733,7 @@ pub use crate::coding::decode_content;
 
 /// Copies the body into the HTTP cache once it was read completely.
 struct CacheTee {
-    peer: Option<std::net::IpAddr>,
+    peer: Option<crate::local_network::Peer>,
     inner: Box<dyn Read + Send>,
     buf: Option<Vec<u8>>,
     cache: Arc<HttpCache>,
@@ -1773,7 +1773,7 @@ impl Read for CacheTee {
 
 /// One HTTP exchange (after cache handling).
 struct Hop {
-    peer: Option<std::net::IpAddr>,
+    peer: Option<crate::local_network::Peer>,
     status: u16,
     /// Reason phrase (`None` for cached responses).
     reason: Option<String>,
@@ -1789,7 +1789,7 @@ struct Hop {
 
 /// Outcome of the redirect loop.
 struct Outcome {
-    peer: Option<std::net::IpAddr>,
+    peer: Option<crate::local_network::Peer>,
     url: Url,
     status: u16,
     reason: Option<String>,
@@ -2414,7 +2414,7 @@ impl Fetcher {
             // stale entries too, before sending any stored validator.
             let mut found = c.lookup_request(&key, headers, mode);
             if let (Some(check), Lookup::Fresh(e) | Lookup::StaleWhileRevalidate(e) | Lookup::Revalidate(e, _)) = (check, &found) {
-                if e.peer.is_none() {
+                if !e.peer.is_some_and(|peer| peer.still_describes(url)) {
                     found = Lookup::Miss;
                 } else if !check.permits_peer(e.peer) {
                     return Err(FetchError::Other(DENIED.into()));
@@ -2477,7 +2477,7 @@ impl Fetcher {
             // A 304 must never relabel a stored local body as public, or
             // supply public headers for a local document after rebinding.
             if let Some(check) = check {
-                if !check.clone().quiet().permits_peer(entry.peer) || entry.peer.map(AddressSpace::of) != resp.peer.map(AddressSpace::of) {
+                if !check.clone().quiet().permits_peer(entry.peer) || entry.peer.map(Peer::space) != resp.peer.map(Peer::space) {
                     c.invalidate(&key);
                     return Err(FetchError::Other(DENIED.into()));
                 }

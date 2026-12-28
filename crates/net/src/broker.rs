@@ -34,7 +34,7 @@ pub type AbortHandle = Box<dyn FnOnce() + Send>;
 pub struct BrokeredResponse {
     /// Only the browser retains the target IP, including on an early load.
     /// Renderer-side responses always carry None here.
-    pub peer: Option<std::net::IpAddr>,
+    pub peer: Option<crate::local_network::Peer>,
     /// Final URL after redirects.
     pub url: Url,
     pub status: u16,

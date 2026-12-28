@@ -2,8 +2,10 @@
 //! environment of the process.
 
 use rabbithole_net::{transport::base64_encode, AuthPrompt, AuthQuestion, Credentials, Destination, Fetcher, Initiator, Request, Url};
+use rabbithole_net::local_network::{AddressSpace, LocalNetwork, Permission, PermissionScope};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +16,15 @@ impl AuthPrompt for User {
     fn ask(&self, question: &AuthQuestion) -> Option<Credentials> {
         self.1.lock().unwrap().push(question.clone());
         self.0.lock().unwrap().pop().flatten()
+    }
+}
+
+#[derive(Default)]
+struct Grants(AtomicBool);
+
+impl Permission for Grants {
+    fn allows(&self, origin: &str, space: AddressSpace, _: bool, _: &PermissionScope) -> bool {
+        origin == "https://page.example" && space == AddressSpace::Local && self.0.load(SeqCst)
     }
 }
 
@@ -100,6 +111,34 @@ fn a_proxy_is_answered_and_its_password_goes_to_it_alone() {
     let last = seen.iter().rfind(|(line, _, _)| line.starts_with("CONNECT")).unwrap();
     assert_eq!((last.0.as_str(), last.1.as_deref()), ("CONNECT site.example:443 HTTP/1.1", Some(right.as_str())));
     drop(seen);
+
+    // The rule for local addresses changes nothing of that: the proxy gets
+    // the names, which mean nothing here, and plain requests as they are.
+    let grants = Arc::new(Grants::default());
+    let network = LocalNetwork::new(grants.clone());
+    let mut page = f.clone();
+    page.local_network = Some(network.clone());
+    let lines = || std::mem::take(&mut *log_in.lock().unwrap()).into_iter().map(|(line, ..)| line).collect::<Vec<_>>();
+    let shown = |url: &str| network.delivered(&Url::parse_absolute(url).unwrap(), Some("proxy:public".parse().unwrap()), true, true);
+    let part = |of: &str, url: &str| page.request(&Request::get(Url::parse_absolute(url).unwrap()).from_client(Initiator::of(&Url::parse_absolute(of).unwrap())).with_dest(Destination::Image));
+    lines();
+    shown("http://page.example/");
+    assert_eq!(part("http://page.example/", "http://site.example/i.png").unwrap().status, 200);
+    let _ = part("http://page.example/", "https://site.example/i.png");
+    assert!(part("http://page.example/", "http://10.0.0.9/i.png").is_err());
+    let sent = lines();
+    assert_eq!(sent[0], "GET http://site.example/i.png HTTP/1.1");
+    assert!(sent.len() > 1 && sent[1..].iter().all(|line| line == "CONNECT site.example:443 HTTP/1.1"), "{sent:?}");
+    // What the host itself says is still asked about.
+    shown("https://page.example/");
+    for url in ["http://10.0.0.9/i.png", "http://printer.local/i.png"] {
+        grants.0.store(false, SeqCst);
+        assert!(part("https://page.example/", url).is_err());
+        assert!(lines().is_empty());
+        grants.0.store(true, SeqCst);
+        assert_eq!(part("https://page.example/", url).unwrap().status, 200);
+        assert_eq!(lines(), [format!("GET {url} HTTP/1.1")]);
+    }
 
     // Given for Digest, the password is not sent readable to whoever asks for
     // Basic: a picture gets the refusal, for a page the user is asked.

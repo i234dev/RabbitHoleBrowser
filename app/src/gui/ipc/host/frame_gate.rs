@@ -293,7 +293,7 @@ impl Boundary {
 
     /// For the main response of an embedded document, its features.
     pub(super) fn approve_delivery(
-        &self, url: &Url, peer: Option<std::net::IpAddr>, status: u16,
+        &self, url: &Url, peer: Option<rabbithole_engine::net::local_network::Peer>, status: u16,
         headers: &[(String, String)], tab: Option<&super::TabEntryRef>,
     ) -> Result<Option<FeatureSet>, FetchError> {
         let Some(entry) = tab.filter(|_| self.main).map(|t| &t.entry) else { return Ok(None) };

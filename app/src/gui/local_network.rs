@@ -7,10 +7,9 @@ pub(super) use decisions::Decisions;
 pub use prompt::Message;
 pub(super) use prompt::Prompt;
 
-use rabbithole_engine::net::local_network::{AddressSpace, LocalNetwork};
+use rabbithole_engine::net::local_network::{AddressSpace, LocalNetwork, Peer};
 use rabbithole_engine::net::{Initiator, Url};
 use rabbithole_engine::{feature_bit, own_features, FeatureSet, ALL_FEATURES};
-use std::net::IpAddr;
 
 impl super::App {
     /// A browser operation on behalf of a page must use the live owner of
@@ -36,7 +35,7 @@ fn features(url: &Url, headers: &[(String, String)], inherited: FeatureSet, ance
 }
 
 pub(super) fn delivered(
-    network: &LocalNetwork, url: &Url, peer: Option<IpAddr>, headers: &[(String, String)],
+    network: &LocalNetwork, url: &Url, peer: Option<Peer>, headers: &[(String, String)],
     inherited: FeatureSet, ancestors: &[String],
 ) {
     if peer.is_none() || rabbithole_engine::response_is_opaque(headers, url) {
@@ -49,7 +48,7 @@ pub(super) fn delivered(
 
 /// In the in-process loader, only the navigation job installs this hook.
 /// It runs before preload discovery and parsing, never for a download.
-pub(super) fn direct(network: &LocalNetwork, url: &Url, peer: Option<IpAddr>, headers: &[(String, String)], mime: &str) {
+pub(super) fn direct(network: &LocalNetwork, url: &Url, peer: Option<Peer>, headers: &[(String, String)], mime: &str) {
     let disposition = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-disposition")).map(|(_, v)| v.as_str());
     if !rabbithole_engine::is_download(disposition, mime) {
         delivered(network, url, peer, headers, ALL_FEATURES, &[]);

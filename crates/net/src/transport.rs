@@ -5,13 +5,13 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::access::AccessPolicy;
-use crate::local_network::Check;
+use crate::local_network::{Check, Peer};
 use crate::tls::{make_configs, Config, Core};
 
 /// Application protocols we offer.
@@ -560,7 +560,7 @@ pub(crate) fn proxy_challenge(e: &io::Error) -> Option<Vec<(String, String)>> {
 }
 
 /// Open a CONNECT tunnel through `proxy` to `host:port`.
-fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: Duration, target: Option<(&Check, IpAddr)>) -> io::Result<TcpStream> {
+fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: Duration, target: Option<(&Check, Peer)>) -> io::Result<TcpStream> {
     let mut s = tcp_connect_with(state, &proxy.host, proxy.port, timeout, None, None)?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
@@ -569,7 +569,7 @@ fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: 
         req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
     }
     req.push_str("\r\n");
-    if target.is_some_and(|(c, ip)| !c.clone().quiet().allows(ip)) {
+    if target.is_some_and(|(c, peer)| !c.clone().quiet().allows(peer)) {
         return Err(local_refusal());
     }
     s.write_all(req.as_bytes())?;
@@ -724,8 +724,8 @@ impl Write for Stream {
 
 /// Result of `connect`.
 pub struct Connected {
-    /// The actual target address, never the forwarding proxy's address.
-    pub(crate) peer: Option<IpAddr>,
+    /// The target, never the forwarding proxy's address.
+    pub(crate) peer: Option<Peer>,
     pub stream: Stream,
     /// The server selected `h2` via ALPN.
     pub h2: bool,
@@ -764,32 +764,29 @@ pub(crate) fn connect_in(state: &State, scheme: &str, host: &str, port: u16, alp
     if let (Some(_), Some(access)) = (&proxy, access) {
         check_proxy_target(state, access, host, port)?;
     }
-    let (tcp, via_proxy, peer) = match (&proxy, check) {
-        (Some(p), Some(check)) => {
-            // A second DNS lookup at a proxy could select a different space.
-            // Pin CONNECT to a permitted numeric endpoint, including for
-            // plain HTTP. Host and TLS still use the original authority.
-            // Never fall back to an unverified hostname after a refusal.
-            let answers = attempt_order(host, resolve_in(state, host, port)?, access)?;
-            let chosen = permitted_targets(answers, Some(check))?[0];
-            let literal = match chosen.ip() {
-                IpAddr::V4(ip) => ip.to_string(),
-                IpAddr::V6(ip) => format!("[{ip}]"),
-            };
-            let tcp = connect_tunnel(state, p, &literal, port, timeout, Some((check, chosen.ip())))?;
-            (tcp, false, Some(chosen.ip()))
+    let (tcp, via_proxy, peer) = match &proxy {
+        Some(p) => {
+            // The name goes to the proxy unresolved (see `Peer`).
+            let peer = Peer::behind_proxy(host);
+            if check.is_some_and(|c| !c.allows(peer)) {
+                return Err(local_refusal());
+            }
+            if secure {
+                (connect_tunnel(state, p, host, port, timeout, check.map(|c| (c, peer)))?, false, peer)
+            } else {
+                (tcp_connect_with(state, &p.host, p.port, timeout, None, None)?, true, peer)
+            }
         }
-        (Some(p), None) if secure => (connect_tunnel(state, p, host, port, timeout, None)?, false, None),
-        (Some(p), None) => (tcp_connect_with(state, &p.host, p.port, timeout, None, None)?, true, None),
-        (None, _) => {
+        None => {
             let tcp = tcp_connect_with(state, host, port, timeout, access, check)?;
-            let peer = tcp.peer_addr()?.ip();
+            let peer = Peer::from(tcp.peer_addr()?.ip());
             if check.is_some_and(|c| !c.clone().quiet().allows(peer)) {
                 return Err(local_refusal());
             }
-            (tcp, false, Some(peer))
+            (tcp, false, peer)
         }
     };
+    let peer = Some(peer);
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
     if !secure {

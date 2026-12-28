@@ -56,7 +56,7 @@ pub struct WireRequest<'a> {
 }
 
 pub struct WireResponse {
-    pub(crate) peer: Option<std::net::IpAddr>,
+    pub(crate) peer: Option<crate::local_network::Peer>,
     pub status: u16,
     /// HTTP/1 reason phrase ("" over HTTP/2).
     pub reason: String,
@@ -219,7 +219,7 @@ pub enum ClientError {
 
 /// No pool locks may be held here. Access can change while a connection
 /// is idle, or between two streams on one HTTP/2 session.
-fn verify_peer(check: Option<&Check>, peer: Option<std::net::IpAddr>) -> Result<(), ClientError> {
+fn verify_peer(check: Option<&Check>, peer: Option<crate::local_network::Peer>) -> Result<(), ClientError> {
     if check.is_some_and(|c| !c.permits_peer(peer)) {
         return Err(ClientError::Blocked(DENIED.into()));
     }

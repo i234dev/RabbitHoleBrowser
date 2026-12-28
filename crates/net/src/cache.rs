@@ -105,7 +105,7 @@ fn request_header<'a, T: AsRef<[u8]>>(headers: &'a [(String, T)], name: &str) ->
 pub struct CacheEntry {
     /// The peer which supplied this body. Old records have no evidence
     /// and will be refetched by a browser enforcing Local Network Access.
-    pub peer: Option<std::net::IpAddr>,
+    pub peer: Option<crate::local_network::Peer>,
     pub url: String,
     pub status: u16,
     /// Stored response headers (lower-case names; no hop-by-hop,
@@ -660,7 +660,7 @@ impl HttpCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn store_request<T: AsRef<[u8]>>(&self, key: &str, method: &str, status: u16, req_headers: &[(String, T)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64, peer: Option<std::net::IpAddr>) -> bool {
+    pub(crate) fn store_request<T: AsRef<[u8]>>(&self, key: &str, method: &str, status: u16, req_headers: &[(String, T)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64, peer: Option<crate::local_network::Peer>) -> bool {
         if body.len() > self.max_entry || !storable_request(method, status, req_headers, resp_headers) {
             return false;
         }

@@ -57,6 +57,75 @@ impl AddressSpace {
     }
 }
 
+/// Where an answer comes from, as far as this browser can tell.
+///
+/// Behind a proxy the name is not resolved here: that would tell the local
+/// DNS what the user visits, and some networks let only the proxy resolve.
+/// Only what the host itself says is then known: an address, or a `.local`
+/// name (`localhost` never goes to a proxy). LIMIT: a public name that points
+/// at a local address is not seen there; the proxy decides whom it reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer {
+    Address(IpAddr),
+    Proxied(AddressSpace),
+}
+
+impl Peer {
+    pub fn behind_proxy(host: &str) -> Self {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        match host.trim_start_matches('[').trim_end_matches(']').parse() {
+            Ok(ip) => Self::Address(ip),
+            Err(_) if crate::cookies::is_loopback_host(&host) => Self::Proxied(AddressSpace::Loopback),
+            Err(_) if host.ends_with(".local") => Self::Proxied(AddressSpace::Local),
+            Err(_) => Self::Proxied(AddressSpace::Public),
+        }
+    }
+
+    pub fn space(self) -> AddressSpace {
+        match self {
+            Self::Address(ip) => AddressSpace::of(ip),
+            Self::Proxied(space) => space,
+        }
+    }
+
+    /// May a stored answer from here serve a request to `url` now? One that
+    /// came another way (through a proxy or not) says nothing about this one.
+    pub(crate) fn still_describes(self, url: &Url) -> bool {
+        if crate::transport::proxy_for(&url.scheme, &url.host).is_some() {
+            self == Self::behind_proxy(&url.host)
+        } else {
+            matches!(self, Self::Address(_))
+        }
+    }
+}
+
+impl From<IpAddr> for Peer {
+    fn from(ip: IpAddr) -> Self { Self::Address(ip) }
+}
+
+const PROXIED: [(&str, AddressSpace); 3] =
+    [("proxy:public", AddressSpace::Public), ("proxy:local", AddressSpace::Local), ("proxy:loopback", AddressSpace::Loopback)];
+
+/// As the disk cache keeps it.
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address(ip) => ip.fmt(f),
+            Self::Proxied(space) => f.write_str(PROXIED.iter().find(|(_, s)| s == space).map_or("", |(name, _)| name)),
+        }
+    }
+}
+
+impl std::str::FromStr for Peer {
+    type Err = std::net::AddrParseError;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match PROXIED.iter().find(|(name, _)| *name == text) {
+            Some((_, space)) => Ok(Self::Proxied(*space)),
+            None => text.parse().map(Self::Address),
+        }
+    }
+}
+
 /// Only a declaration of intent for mixed content. The resolved endpoint
 /// must still match, even for cached responses and pooled connections.
 pub fn declared_local(url: &Url) -> bool {
@@ -199,10 +268,10 @@ impl LocalNetwork {
     /// Called only on a trusted response, after the browser has checked
     /// framing, the ancestor chain and Permissions Policy. Missing evidence
     /// (e.g. a synthetic response) never establishes a local exemption.
-    pub fn delivered(&self, url: &Url, peer: Option<IpAddr>, local: bool, loopback: bool) {
+    pub fn delivered(&self, url: &Url, peer: Option<Peer>, local: bool, loopback: bool) {
         let doc = url.is_http().then(|| Document {
             origin: url.origin(),
-            space: peer.map(AddressSpace::of).unwrap_or(AddressSpace::Public),
+            space: peer.map(Peer::space).unwrap_or(AddressSpace::Public),
             local: local && url.scheme == "https",
             loopback: loopback && url.scheme == "https",
         });
@@ -290,20 +359,21 @@ impl Check {
         self
     }
 
-    pub(crate) fn matches(&self, ip: IpAddr) -> bool {
-        self.expected.is_none_or(|space| AddressSpace::of(ip) == space)
+    pub(crate) fn matches(&self, peer: impl Into<Peer>) -> bool {
+        self.expected.is_none_or(|space| peer.into().space() == space)
     }
 
     /// Unattributed pooled sockets cannot be used in a protected request.
-    pub(crate) fn permits_peer(&self, peer: Option<IpAddr>) -> bool {
-        peer.is_some_and(|ip| self.allows(ip))
+    pub(crate) fn permits_peer(&self, peer: Option<Peer>) -> bool {
+        peer.is_some_and(|peer| self.allows(peer))
     }
 
-    pub(crate) fn allows(&self, ip: IpAddr) -> bool {
-        if !self.matches(ip) || self.scope.request.as_ref().is_some_and(CancelToken::is_cancelled) {
+    pub(crate) fn allows(&self, peer: impl Into<Peer>) -> bool {
+        let peer = peer.into();
+        if !self.matches(peer) || self.scope.request.as_ref().is_some_and(CancelToken::is_cancelled) {
             return false;
         }
-        let space = AddressSpace::of(ip);
+        let space = peer.space();
         if space == AddressSpace::Public { return true; }
         if self.scope.is_cancelled() { return false; }
         match &self.source {
@@ -313,7 +383,8 @@ impl Check {
                 let allowed = if space == AddressSpace::Local { doc.local } else { doc.loopback };
                 // A filtering resolver answers with "no address" for the hosts
                 // it blocks. Nobody serves there: that is no question.
-                let may_prompt = self.may_prompt && !ip.to_canonical().is_unspecified();
+                let nowhere = matches!(peer, Peer::Address(ip) if ip.to_canonical().is_unspecified());
+                let may_prompt = self.may_prompt && !nowhere;
                 allowed && self.permission.as_ref().is_some_and(|p| {
                     p.allows(&doc.origin, space, may_prompt, &self.scope)
                 }) && !self.scope.is_cancelled()
@@ -324,8 +395,8 @@ impl Check {
     /// An address typed into the browser authorizes the initial load.
     /// Once a public response sends it elsewhere, that server must have
     /// permission to reach a local target, even on a renderer handoff.
-    pub(crate) fn redirected(&mut self, from: &Url, peer: Option<IpAddr>) -> bool {
-        if matches!(self.source, Source::User) && peer.is_none_or(|ip| AddressSpace::of(ip) == AddressSpace::Public) {
+    pub(crate) fn redirected(&mut self, from: &Url, peer: Option<Peer>) -> bool {
+        if matches!(self.source, Source::User) && peer.is_none_or(|peer| peer.space() == AddressSpace::Public) {
             self.source = Source::Web(Document {
                 origin: from.origin(),
                 space: AddressSpace::Public,
@@ -345,6 +416,7 @@ mod tests {
     use AddressSpace::*;
 
     fn ip(value: &str) -> IpAddr { value.parse().unwrap() }
+    fn at(value: &str) -> Option<Peer> { Some(value.parse().unwrap()) }
     fn url(value: &str) -> Url { Url::parse_absolute(value).unwrap() }
 
     #[test]
@@ -378,18 +450,18 @@ mod tests {
         let target = ip("10.0.0.5");
         let check = || policy.request(&Initiator::of(&page), false, None);
         assert!(!check().allows(target));
-        policy.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        policy.delivered(&page, at("192.0.2.1"), true, true);
         let earlier = check();
         assert!(earlier.allows(target));
         assert!(!earlier.allows(ip("::1")));
         grants.0.store(false, SeqCst);
         assert!(!earlier.allows(target));
-        policy.delivered(&page, Some(target), false, false);
+        policy.delivered(&page, Some(target.into()), false, false);
         assert!(check().allows(ip("::1")));
         assert!(!policy.request(&Initiator::Browser, false, None).allows(target));
         assert!(!policy.request(&Initiator::of(&url("https://other.test")), false, None).allows(target));
         let frame = policy.child();
-        frame.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        frame.delivered(&page, at("192.0.2.1"), true, true);
         assert!(!frame.request(&Initiator::of(&page), false, None).allows(target));
         assert!(check().allows(target));
         let local = check();
@@ -404,7 +476,7 @@ mod tests {
         let authority = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(true))));
         let page = url("https://page.test/");
         let client = Initiator::of(&page);
-        authority.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        authority.delivered(&page, at("192.0.2.1"), true, true);
         owner.local_network = Some(authority);
         let mut child = owner.clone();
         child.restrict_local_network(Restrictions { deny_local: true, deny_loopback: false });
@@ -430,7 +502,7 @@ mod tests {
             fn allows(&self, _: &str, _: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool {
                 assert!(may_prompt && !scope.is_cancelled());
                 let tab = self.0.write().unwrap().take().unwrap();
-                tab.delivered(&url("https://page.test/reload"), Some(ip("192.0.2.3")), true, true);
+                tab.delivered(&url("https://page.test/reload"), at("192.0.2.3"), true, true);
                 assert!(scope.is_cancelled());
                 true
             }
@@ -439,7 +511,7 @@ mod tests {
         let tab = LocalNetwork::new(asker.clone());
         *asker.0.write().unwrap() = Some(tab.clone());
         let page = url("https://page.test/");
-        tab.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        tab.delivered(&page, at("192.0.2.1"), true, true);
         let frame = tab.child();
         let other = LocalNetwork::default();
         other.inherit(&tab);
@@ -463,7 +535,7 @@ mod tests {
         let asks = Arc::new(Asks(AtomicBool::new(false)));
         let policy = LocalNetwork::new(asks.clone());
         let page = url("https://page.test/");
-        policy.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        policy.delivered(&page, at("192.0.2.1"), true, true);
         let check = policy.request(&Initiator::of(&page), false, None);
         for nowhere in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
             assert!(!check.allows(ip(nowhere)));
@@ -474,10 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn behind_a_proxy_only_what_the_host_says_is_known() {
+        let policy = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(false))));
+        let page = url("https://page.test/");
+        policy.delivered(&page, Some(Peer::behind_proxy("page.test")), true, true);
+        let check = policy.request(&Initiator::of(&page), false, None);
+        for (host, space) in [("site.test", Public), ("192.0.2.8", Public), ("10.0.0.5", Local), ("[fd00::2]", Local),
+            ("printer.local", Local), ("Printer.LOCAL.", Local), ("localhost", Loopback), ("a.localhost", Loopback), ("[::1]", Loopback)] {
+            let peer = Peer::behind_proxy(host);
+            assert_eq!(peer.space(), space, "{host}");
+            assert_eq!(check.allows(peer), space == Public, "{host}");
+            assert_eq!(peer.to_string().parse(), Ok(peer));
+        }
+        assert!("proxy:other".parse::<Peer>().is_err());
+        // Without a proxy such an answer describes nothing.
+        assert!(!Peer::behind_proxy("localhost").still_describes(&url("https://localhost/")));
+        assert!(at("127.0.0.1").unwrap().still_describes(&url("https://localhost/")));
+    }
+
+    #[test]
     fn ws_local_names_only_defer_mixed_content_until_the_peer_is_known() {
         let policy = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(true))));
         let page = url("https://page.test/");
-        policy.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        policy.delivered(&page, at("192.0.2.1"), true, true);
         let check = policy.request(&Initiator::of(&page), false, None);
         for name in ["ws://device.local./", "ws://10.2.3.4/", "ws://[fd00::2]/"] {
             let expected = check.mixed_target(&url(name), None);
@@ -488,7 +579,7 @@ mod tests {
             assert!(!socket.allows(ip("::1")));
         }
         assert_eq!(check.mixed_target(&url("ws://local.test/"), None), None);
-        policy.delivered(&page, Some(ip("192.0.2.1")), false, true);
+        policy.delivered(&page, at("192.0.2.1"), false, true);
         let restricted = policy.request(&Initiator::of(&page), false, None);
         assert_eq!(restricted.mixed_target(&url("ws://device.local/"), None), None);
     }
@@ -504,7 +595,7 @@ mod tests {
         let policy = LocalNetwork::new(Arc::new(NoPrompt));
         for (name, enabled) in [("http://insecure.test/", true), ("https://disabled.test/", false)] {
             let page = url(name);
-            policy.delivered(&page, Some(ip("192.0.2.1")), enabled, enabled);
+            policy.delivered(&page, at("192.0.2.1"), enabled, enabled);
             let request = policy.request(&Initiator::of(&page), false, None);
             assert!(request.allows(ip("192.0.2.1")));
             assert!(!request.allows(ip("169.254.2.3")));
@@ -512,7 +603,7 @@ mod tests {
         }
         let mut typed = policy.request(&Initiator::Browser, true, None);
         assert!(typed.allows(ip("::1")));
-        typed.redirected(&url("http://page.test/"), Some(ip("192.0.2.1")));
+        typed.redirected(&url("http://page.test/"), at("192.0.2.1"));
         assert!(!typed.allows(ip("::1")));
         assert!(!typed.expecting(Some(Local)).allows(ip("192.0.2.1")));
     }

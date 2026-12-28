@@ -212,7 +212,7 @@ impl Inner {
 /// A shared HTTP/2 connection.
 #[derive(Clone)]
 pub struct H2Conn {
-    pub(crate) peer: Option<std::net::IpAddr>,
+    pub(crate) peer: Option<crate::local_network::Peer>,
     inner: Arc<Inner>,
 }
 

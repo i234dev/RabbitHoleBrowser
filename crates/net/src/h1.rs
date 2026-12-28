@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::Instant;
 
 pub struct H1Conn {
-    pub(crate) peer: Option<std::net::IpAddr>,
+    pub(crate) peer: Option<crate::local_network::Peer>,
     pub io: BufReader<Stream>,
     /// Plain-HTTP request through a proxy: absolute-form request target.
     pub via_proxy: bool,
