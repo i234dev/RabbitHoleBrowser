@@ -171,11 +171,57 @@ pub(crate) struct PrivateProfile {
 
 impl PrivateProfile {
     pub(crate) fn new() -> std::io::Result<Self> {
-        // The Android crate reaches the same OS source through the engine.
         #[cfg(target_os = "android")]
-        return Self::create_in(&std::env::temp_dir(), rabbithole_engine::scripting::fill_random);
+        {
+            // Use the activity's internal files only. Neither TMPDIR nor a
+            // fallback shared with another app is a safe place to sweep.
+            let data = crate::gui::android::app().and_then(|app| app.internal_data_path())
+                .ok_or_else(|| std::io::Error::other("no internal data directory"))?;
+            return Self::create_in(&Self::android_root(&data, true)?, rabbithole_engine::scripting::fill_random);
+        }
         #[cfg(not(target_os = "android"))]
         Self::create_in(&std::env::temp_dir(), rabbithole_sandbox::random_bytes)
+    }
+
+    /// One browser activity owns this namespace. Renderers and the GPU
+    /// service never open it. Never follow a link at the cleanup boundary.
+    #[cfg(any(target_os = "android", test))]
+    fn android_root(data: &Path, create: bool) -> std::io::Result<PathBuf> {
+        use std::{fs, io};
+        if !data.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected internal app storage"));
+        }
+        let root = data.join("private-windows");
+        match fs::symlink_metadata(&root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("expected a private window directory")),
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => fs::create_dir(&root)?,
+            Err(e) => return Err(e),
+        }
+        Ok(root)
+    }
+
+    /// Android can terminate the process without running Drop. Called
+    /// before session restore, never when resuming an existing surface.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn clean_android_windows(data: &Path) -> std::io::Result<()> {
+        let root = match Self::android_root(data, false) {
+            Ok(root) => root,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with("rabbithole-private-") {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     fn create_in(root: &Path, mut random: impl FnMut(&mut [u8]) -> std::io::Result<()>) -> std::io::Result<Self> {
@@ -535,6 +581,45 @@ mod tests {
         drop(fresh);
         assert!(!path.exists());
         assert_eq!(std::fs::read(marker).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn android_restart_reaps_only_the_private_namespace() {
+        let data = PrivateProfile::new().unwrap();
+        let normal = Profile::at(&data.dir.join("profile"));
+        std::fs::write(normal.session_path(), "normal").unwrap();
+        let unrelated = PrivateProfile::create_in(&data.dir, |_| Ok(())).unwrap();
+        PrivateProfile::clean_android_windows(&data.dir).unwrap();
+        assert!(!data.dir.join("private-windows").exists());
+        let root = PrivateProfile::android_root(&data.dir, true).unwrap();
+        let lost = PrivateProfile::create_in(&root, |_| Ok(())).unwrap();
+        std::fs::write(lost.profile().bookmarks_path(), "temporary").unwrap();
+        let stray = root.join("other");
+        std::fs::write(&stray, "other").unwrap();
+        // Simulate process death: cleanup must work before Drop has run.
+        PrivateProfile::clean_android_windows(&data.dir).unwrap();
+        PrivateProfile::clean_android_windows(&data.dir).unwrap();
+        assert!(!lost.dir.exists());
+        assert_eq!(std::fs::read_to_string(normal.session_path()).unwrap(), "normal");
+        assert!(unrelated.dir.is_dir() && stray.is_file());
+        assert!(PrivateProfile::clean_android_windows(Path::new("relative")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_cleanup_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let data = PrivateProfile::new().unwrap();
+        let outside = PrivateProfile::new().unwrap();
+        let keep = PrivateProfile::create_in(&outside.dir, |_| Ok(())).unwrap();
+        let root = data.dir.join("private-windows");
+        symlink(&outside.dir, &root).unwrap();
+        assert!(PrivateProfile::clean_android_windows(&data.dir).is_err());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        symlink(&outside.dir, root.join("rabbithole-private-link")).unwrap();
+        PrivateProfile::clean_android_windows(&data.dir).unwrap();
+        assert!(keep.dir.exists());
     }
 
     #[test]

@@ -80,6 +80,10 @@ fn android_main(app: AndroidApp) {
     gui::android::set_app(app.clone());
     lab::configure_browser();
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(internal) = gui::android::app().and_then(|app| app.internal_data_path()) {
+            profile::PrivateProfile::clean_android_windows(&internal)
+                .map_err(|e| format!("Could not clear previous private windows ({:?})", e.kind()))?;
+        }
         let urls = lab::initial_urls().map_err(|e| format!("Android lab controls failed: {e}"))?;
         gui::run(urls, gui::GuiOptions::default())
     }));
