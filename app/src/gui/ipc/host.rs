@@ -1838,6 +1838,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                             // service worker of its site made or passed it on.
                             if url.is_http() && (!scope.restrict || scope.hosts(url)) {
                                 crate::gui::local_network::delivered_by_worker(network, url, answer, policy);
+                            } else if url.scheme == "file" && scope.restrict && policy::allow_file(&scope) {
+                                network.delivered_file();
                             } else {
                                 network.forget_document();
                             }

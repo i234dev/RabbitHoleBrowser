@@ -171,6 +171,9 @@ fn run(mut job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(Downlo
             let _top_level = TopLevelGuard::set();
             job.request.document_response = Some(super::local_network::direct);
             job.request.main_navigation = true;
+            if let Some(network) = job.loader.fetcher.local_network.as_ref().filter(|_| job.request.url.scheme == "file") {
+                network.delivered_file();
+            }
             job.loader.load_request(&job.request, job.viewport)
         }
     };

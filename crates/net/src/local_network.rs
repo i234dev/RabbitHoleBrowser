@@ -246,8 +246,12 @@ pub struct LocalNetwork {
 /// them says anything.
 const MOST_WORKERS: usize = 256;
 
+/// What stands for the user's own files, whose origin says nothing.
+const FILES: &str = "file://";
+
 /// The name a document's response goes by here.
 fn source_name(url: &Url) -> Option<String> {
+    if url.scheme == "file" { return Some(FILES.into()); }
     url.is_http().then(|| url.origin())
 }
 
@@ -341,6 +345,19 @@ impl LocalNetwork {
             put_off: Arc::default(),
         });
         self.replace(doc.map(Arc::new));
+    }
+
+    /// The document is one of the user's own files: it is of this device.
+    /// Only for a file the browser itself let the tab show.
+    pub fn delivered_file(&self) {
+        self.replace(Some(Arc::new(Document {
+            origin: FILES.into(),
+            space: AddressSpace::Loopback,
+            opaque: true,
+            local: false,
+            loopback: false,
+            put_off: Arc::default(),
+        })));
     }
 
     /// The document's origin turned out opaque (a sandbox). It stays as local
@@ -786,6 +803,10 @@ mod tests {
         policy.delivered(&page, at("10.0.0.1"), true, true);
         policy.make_opaque();
         assert!(local(&policy, &opaque(&page)) && !local(&policy, &Initiator::of(&page)));
+        let file = url("file:///home/a.html");
+        assert!(!local(&policy, &opaque(&file)));
+        policy.delivered_file();
+        assert!(local(&policy, &opaque(&file)) && !local(&policy, &opaque(&page)) && !local(&policy, &Initiator::Opaque(None)));
     }
 
     #[test]

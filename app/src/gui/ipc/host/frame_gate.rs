@@ -274,7 +274,9 @@ impl Boundary {
             // into a same-origin one for either CORS or ORB.
             let valid = |url: &Url| embedding::clean_url(url) && scope.hosts(url);
             // An opaque client stays opaque; only its attribution changes.
-            if !req.client().creator().is_some_and(valid) {
+            // (The process of the user's files has no other name than theirs.)
+            let file = matches!(req.client(), Initiator::Opaque(Some(url)) if url.scheme == "file") && super::policy::allow_file(&scope);
+            if !file && !req.client().creator().is_some_and(valid) {
                 renamed_opaque = !matches!(req.client(), Initiator::Page(_));
                 let client = match (req.client(), scope.primary_url()) {
                     (Initiator::Page(_), Some(primary)) => Initiator::of(&primary),
