@@ -377,7 +377,7 @@ pub struct FontContext {
     pub(crate) faces: Rc<RefCell<Vec<FaceSlot>>>,
     /// Lower-cased family name → face indices.
     pub(crate) by_family: Rc<RefCell<HashMap<String, Vec<usize>>>>,
-    base_families: Rc<RefCell<HashMap<String, Vec<usize>>>>,
+    pub(crate) base_families: Rc<RefCell<HashMap<String, Vec<usize>>>>,
     pub(crate) base_generation: Rc<Cell<u64>>,
     pub(crate) byte_faces: Rc<RefCell<HashMap<u64, Vec<usize>>>>,
     pub(crate) limits: FontLimits,
@@ -1122,6 +1122,11 @@ impl FontContext {
 
     /// Find a face that has `ch`: the primary face first, then fallbacks.
     fn lookup(&self, primary: usize, ch: char) -> (usize, u16) {
+        if ch >= '\u{E000}' && matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..) {
+            if let Some(found) = self.private_use_face(primary, ch) {
+                return found;
+            }
+        }
         if self.covers(primary, ch as u32) {
             let g = self.face(primary).metrics.lookup_glyph_index(ch);
             if g != 0 {
@@ -1222,7 +1227,7 @@ impl FontContext {
         //    family's unicode-ranges leave the character out.
         let chain = self.shaping.chains.borrow().get(&primary).cloned();
         if let Some(chain) = chain {
-            for &c in chain.iter() {
+            for &c in chain.iter().take_while(|&&c| c != crate::font_ext::PRIVATE_USE_ONLY) {
                 if has(c) {
                     return Some(c);
                 }

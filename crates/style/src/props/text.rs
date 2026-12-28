@@ -178,8 +178,13 @@ pub fn set_family_list(style: &mut ComputedStyle, comps: &[&[Token]]) {
     }
 }
 
+/// System fonts that lists often name after their generic family: the
+/// fallback for single characters finds them without being told.
+const SYSTEM_SYMBOLS: [&str; 7] = ["apple color emoji", "segoe ui emoji", "segoe ui symbol", "noto color emoji", "twemoji mozilla", "android emoji", "emojisymbols"];
+
 fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
     let mut out = Vec::new();
+    let mut after_generic = false;
     for fam in values::split_commas(comps) {
         let mut name = String::new();
         let quoted = matches!(fam.as_slice(), [[Token::String(_)]]);
@@ -199,15 +204,23 @@ fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
             continue;
         }
         let lower = n.to_ascii_lowercase();
+        // (A generic family always has a font: a name after it only serves
+        // the characters that font lacks, and only a web font does.)
+        if after_generic {
+            if (quoted || !generic_keyword(&lower)) && !SYSTEM_SYMBOLS.contains(&lower.as_str()) {
+                out.push(format!("{}{n}", rabbithole_gfx::AFTER_GENERIC));
+            }
+            continue;
+        }
         // A quoted generic keyword is a family name, not the generic
         // family: it keeps its quotes so selection does not interpret it.
         if quoted && generic_keyword(&lower) {
             out.push(format!("\"{n}\""));
             continue;
         }
-        // (A generic family always has a font: no name after it is reached.)
         if !keep_generics && !quoted && selected_generic(&lower).is_some() {
-            break;
+            after_generic = true;
+            continue;
         }
         if keep_generics && !quoted && generic_keyword(&lower) {
             out.push(lower);

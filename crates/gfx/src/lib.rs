@@ -9,6 +9,7 @@ pub mod diff;
 pub mod font;
 pub mod fxhash;
 pub mod font_ext;
+pub use font_ext::{listed_families, AFTER_GENERIC};
 mod glyph_raster;
 mod glyph_store;
 pub mod raster_fonts;

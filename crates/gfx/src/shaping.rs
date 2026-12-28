@@ -577,7 +577,7 @@ impl FontContext {
         settings.extend([(*b"halt", 1), (*b"vhal", 1)]);
         let primary = self.with_features(font, &settings);
         let Some(chain) = chain else { return primary };
-        let fallbacks = chain.iter().map(|&face| self.with_features(FontId(face), &settings).0).collect();
+        let fallbacks = chain.iter().map(|&face| if face == crate::font_ext::PRIVATE_USE_ONLY { face } else { self.with_features(FontId(face), &settings).0 }).collect();
         self.with_chain(primary, fallbacks)
     }
 

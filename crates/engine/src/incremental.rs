@@ -818,14 +818,14 @@ impl Engine {
                 }
                 if !incr.unloaded_families.is_empty() {
                     let unloaded = &incr.unloaded_families;
-                    let asks = |s: &rabbithole_style::ComputedStyle| s.font_family_list.iter().any(|f| unloaded.contains(&f.trim_matches('"').to_ascii_lowercase()));
+                    let asks = |s: &rabbithole_style::ComputedStyle, node: NodeId| asks_for_family(&page.doc, s, node, unloaded);
                     // Generated content (icon fonts reached through `::before` or
                     // `::after`) asks for its family like an element does.
                     let pseudo_asks = |c: &rabbithole_style::StyleChange| {
                         c.pseudo_changed
-                            && [&page.styles.before, &page.styles.after].iter().any(|list| list.get(c.node).and_then(|s| s.as_ref()).is_some_and(|s| asks(s)))
+                            && [&page.styles.before, &page.styles.after].iter().any(|list| list.get(c.node).and_then(|s| s.as_ref()).is_some_and(|s| asks(s, c.node)))
                     };
-                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| asks(s)) || pseudo_asks(c));
+                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| asks(s, c.node)) || pseudo_asks(c));
                 }
                 for c in &out.changes {
                     if c.old.as_ref().is_none_or(|s| s.display.is_none()) {
@@ -859,6 +859,13 @@ impl Engine {
                 }
             }
             damage_from_log(&page.doc, &page.styles, &log, &mut incr.box_dirty, &mut incr.layout_full);
+            // New text may have characters that only a font named after the
+            // generic family has.
+            if !incr.unloaded_families.is_empty() && !incr.uses_unloaded_family {
+                incr.uses_unloaded_family = incr.box_dirty.iter().any(|&n| page.styles.get(n).is_some_and(|s| {
+                    s.font_family_list.last().is_some_and(|f| f.starts_with(rabbithole_gfx::AFTER_GENERIC)) && asks_for_family(&page.doc, s, n, &incr.unloaded_families)
+                }));
+            }
             if verify_enabled() {
                 let mut check = StyleEngine::new(&page.sheets, &env);
                 let full = check.full(&page.doc, &page.sheets, &opts);
@@ -2072,6 +2079,21 @@ fn shows_attr(styles: &rabbithole_style::StyledTree, node: NodeId, name: &str) -
     };
     styles.get(node).is_some_and(|s| shows(s))
         || [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().any(|p| styles.pseudo(node, p).is_some_and(|s| shows(s)))
+}
+
+/// Does `node` (or its generated content), of style `s`, ask for one of the
+/// web fonts `unloaded`? A font named after the generic family is asked for
+/// by the characters that family can lack.
+fn asks_for_family(doc: &Document, s: &rabbithole_style::ComputedStyle, node: NodeId, unloaded: &HashSet<String>) -> bool {
+    let needs = |text: &str| text.chars().any(|c| crate::needs_font_after_generic(c as u32, s.font_family));
+    s.font_family_list.iter().any(|f| {
+        let after = f.strip_prefix(rabbithole_gfx::AFTER_GENERIC);
+        unloaded.contains(&after.unwrap_or(f).trim_matches('"').to_ascii_lowercase())
+            && (after.is_none() || match &s.content {
+                rabbithole_style::Content::Items(items) => items.iter().any(|i| matches!(i, rabbithole_style::ContentItem::String(t) if needs(t))),
+                _ => doc.children(node).any(|n| matches!(&doc.node(n).data, rabbithole_dom::NodeData::Text(t) if needs(t))),
+            })
+    })
 }
 
 fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &MutationLog, dirty: &mut HashSet<NodeId>, full: &mut bool) {

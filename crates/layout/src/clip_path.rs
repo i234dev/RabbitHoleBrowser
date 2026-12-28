@@ -230,7 +230,7 @@ pub(crate) fn url_geometry(b: &LayoutBox, id: &str, ctx: &crate::LayoutContext) 
             "display" if s.display.is_none() => Some("none".into()),
             "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
             "font-size" if s.computed_font_size() != 16.0 => Some(format!("{}px", s.computed_font_size())),
-            "font-family" if !s.font_family_list.is_empty() => Some(s.font_family_list.join(", ")),
+            "font-family" if !s.font_family_list.is_empty() => Some(rabbithole_gfx::listed_families(&s.font_family_list)).filter(|l| !l.is_empty()),
             _ => s.svg_props.iter().find(|(p, _)| p == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
         }
     };
