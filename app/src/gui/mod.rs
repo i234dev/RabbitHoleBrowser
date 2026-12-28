@@ -452,6 +452,8 @@ pub struct App {
     crash_words: Vec<String>,
     /// Name of the report selected for the "closed unexpectedly" bar at startup.
     crash_banner: Option<String>,
+    /// Where the page was when the window was last painted.
+    painted_area: Option<Rect>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
     zoom_anim: Option<double_tap::ZoomAnim>,
     /// The page is pulled down, or on its way back (see `pull.rs`).
@@ -703,6 +705,7 @@ impl App {
             crash_words: crash::global_dir()
                 .and_then(|d| d.banner_report(crash::unix_now()).map(|n| crash::report_words(crash::name_kind(&n), &d.read(&n).unwrap_or_default())))
                 .unwrap_or_else(|| crash::report_words("unexpected", "")),
+            painted_area: None,
             scroll_anim: None,
             zoom_anim: None,
             pull: None,
@@ -797,7 +800,7 @@ impl App {
             let (l, t, r, b) = self.android_window().rect;
             return PhysicalSize::new((r - l) as u32, (b - t) as u32);
         }
-        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(self.windowless_size)
+        touch::native_size(self.window.as_ref().map(|w| w.inner_size()).unwrap_or(self.windowless_size).into()).into()
     }
 
     /// UI scale (device pixels per logical pixel).
@@ -1478,7 +1481,9 @@ impl App {
     /// thread may be busy until then. `scale`: a frame painted for another
     /// one is not kept.
     fn keep_picture_of(&mut self, idx: usize, scale: Option<f32>) {
-        let area = self.chrome().page_area();
+        // (Android may have taken the window already when it says that the app goes.)
+        let gone = self.window_size().width == 0;
+        let area = self.painted_area.filter(|_| gone).unwrap_or_else(|| self.chrome().page_area());
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived) else { return };
         let scale = scale.unwrap_or(frame.scale);

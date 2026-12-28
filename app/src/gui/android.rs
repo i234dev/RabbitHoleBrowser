@@ -165,7 +165,7 @@ impl App {
         if let Some(window) = self.touch.window.get() {
             return window;
         }
-        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let full: PhysicalSize<u32> = self.window.as_ref().map(|w| touch::native_size(w.inner_size().into()).into()).unwrap_or_default();
         let insets = app().map(|a| {
             let r = a.content_rect();
             (r.left, r.top, r.right, r.bottom)
