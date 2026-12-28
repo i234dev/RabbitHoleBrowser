@@ -169,3 +169,22 @@ fn the_initial_color_follows_the_meta_of_the_page() {
         document.title = out.join('|')</script>");
     assert_eq!(title(&page), "0, |255|255|0,");
 }
+
+/// (As in Chrome.) A document of another scheme than its frame is opaque, but
+/// not the blank one a frame starts with, whatever scripts put in it.
+#[test]
+fn a_blank_frame_shows_the_page_whatever_its_scheme() {
+    for (frame, script, expected) in [
+        ("<iframe>", "", "#0000ff"),
+        ("<iframe src=about:blank>", "", "#0000ff"),
+        ("<iframe style='color-scheme:light'>", "", "#0000ff"),
+        ("<iframe>", "d.body.textContent = 'x'", "#0000ff"),
+        ("<iframe>", "d.write('x'); d.close()", "#ffffff"),
+        ("<iframe>", "d.open(); d.close()", "#ffffff"),
+        ("<iframe srcdoc=x>", "", "#ffffff"),
+    ] {
+        let (engine, mut page) = load(false, &format!("<!doctype html><style>:root{{color-scheme:dark}}body{{margin:0;background:#00f}}iframe{{display:block;border:0;width:200px;height:100px}}</style>\
+            {frame}</iframe><script>const d = document.querySelector('iframe').contentDocument; {script}</script>"));
+        assert_eq!(color(&engine, &mut page, 150, 80), expected, "{frame} {script}");
+    }
+}
