@@ -17,6 +17,7 @@ impl NetworkBroker for Broker {
     fn run(&self, req: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
         let body = b"{}".to_vec();
         Ok(BrokeredResponse {
+            peer: None,
             url: req.url.clone(), status: 200, reason: None,
             headers: vec![("content-type".into(), "application/json".into())],
             content_length: Some(body.len() as u64), kind: ResponseType::Basic,

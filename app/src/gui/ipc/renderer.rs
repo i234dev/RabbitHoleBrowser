@@ -835,6 +835,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             }) as rabbithole_engine::net::AbortHandle
         });
         Ok(BrokeredResponse {
+            peer: None,
             url: head.url,
             status: head.status,
             reason: head.reason,

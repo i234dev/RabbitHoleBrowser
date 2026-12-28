@@ -422,6 +422,7 @@ mod image_preload {
                 Err(orb::GateError::Read(e)) => return Err(FetchError::Io(e.to_string())),
             };
             Ok(BrokeredResponse {
+                peer: None,
                 url: req.url.clone(), status: 200, reason: None, headers,
                 content_length: None, kind: ResponseType::Basic, url_list,
                 opaque: false, raw_head: None, abort: None, body,

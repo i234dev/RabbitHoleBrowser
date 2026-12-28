@@ -31,6 +31,9 @@ pub type AbortHandle = Box<dyn FnOnce() + Send>;
 
 /// A response head with a streaming body, as produced by the browser side.
 pub struct BrokeredResponse {
+    /// Only the browser retains the target IP, including on an early load.
+    /// Renderer-side responses always carry None here.
+    pub peer: Option<std::net::IpAddr>,
     /// Final URL after redirects.
     pub url: Url,
     pub status: u16,

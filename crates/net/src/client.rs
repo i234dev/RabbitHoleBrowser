@@ -727,10 +727,6 @@ impl Client {
         self.send_inner(req, timeout, false, None)
     }
 
-    pub(crate) fn send_cancellable(self: &Arc<Self>, req: &WireRequest, timeout: Duration) -> Result<WireResponse, ClientError> {
-        self.send_inner(req, timeout, true, None)
-    }
-
     pub(crate) fn send_inner(self: &Arc<Self>, req: &WireRequest, timeout: Duration, cancellable: bool, check: Option<&Check>) -> Result<WireResponse, ClientError> {
         let key = origin_key(req.url);
         let h2c = req.url.scheme == "http" && self.h2c.lock().unwrap().contains(&key);

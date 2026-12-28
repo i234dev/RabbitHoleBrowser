@@ -172,6 +172,19 @@ impl Check {
         self
     }
 
+    /// A local literal or mDNS name can identify an intended cleartext
+    /// target. A matching address and a grant are still both required.
+    pub(crate) fn mixed_target(&self, url: &Url) -> Option<AddressSpace> {
+        let Source::Web(doc) = &self.source else { return None };
+        if !doc.local || url.scheme != "http" {
+            return None;
+        }
+        let host = url.host.trim_end_matches('.');
+        let literal = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>();
+        (host.ends_with(".local") || literal.is_ok_and(|ip| AddressSpace::of(ip) == AddressSpace::Local))
+            .then_some(AddressSpace::Local)
+    }
+
     /// A mixed-content exception is conditional on the actual peer.
     pub(crate) fn expecting(mut self, expected: Option<AddressSpace>) -> Self {
         self.expected = expected;
@@ -208,7 +221,7 @@ impl Check {
     /// An address typed into the browser authorizes the initial load.
     /// Once a public response sends it elsewhere, that server must have
     /// permission to reach a local target, even on a renderer handoff.
-    pub(crate) fn redirected(&mut self, from: &Url, peer: Option<IpAddr>) {
+    pub(crate) fn redirected(&mut self, from: &Url, peer: Option<IpAddr>) -> bool {
         if matches!(self.source, Source::User) && peer.is_none_or(|ip| AddressSpace::of(ip) == AddressSpace::Public) {
             self.source = Source::Web(Document {
                 origin: from.origin(),
@@ -216,7 +229,9 @@ impl Check {
                 local: from.scheme == "https",
                 loopback: from.scheme == "https",
             });
+            return true;
         }
+        false
     }
 }
 
