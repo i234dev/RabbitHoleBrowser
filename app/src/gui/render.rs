@@ -618,10 +618,11 @@ impl App {
     /// Background and separator lines of the toolbar (and the bottom bar).
     fn draw_toolbar_background(&mut self, t: Rect, bottom_bar: Option<Rect>) {
         let p = *pal();
-        self.canvas.fill_rect(t, p.chrome_bg);
+        let bg = if self.options.private && bottom_bar.is_some() { p.private_bg } else { p.chrome_bg };
+        self.canvas.fill_rect(t, bg);
         self.canvas.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
         if let Some(bb) = bottom_bar {
-            self.canvas.fill_rect(bb, p.chrome_bg);
+            self.canvas.fill_rect(bb, bg);
             self.canvas.fill_rect(Rect::new(0.0, bb.y, bb.w, 1.0), p.separator);
         }
     }
@@ -660,6 +661,7 @@ impl App {
         let (back, fwd, loading) = self.tab().map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading())).unwrap_or((false, false, false));
         let bookmarked = self.is_bookmarked();
         let fonts = self.engine.fonts.clone();
+        let private = self.options.private && chrome.mobile;
         for b in ToolButton::ALL {
             let enabled = match b {
                 ToolButton::Back => back,
@@ -670,15 +672,27 @@ impl App {
             if rect.w <= 0.0 || rect.h <= 0.0 {
                 continue;
             }
+            let hovered = self.hover_button == Some(b);
             if b == ToolButton::Tabs {
                 let side = 22.0 * s;
-                let sq = Rect::new(rect.x + (rect.w - side) / 2.0, rect.y + (rect.h - side) / 2.0, side, side);
-                if self.hover_button == Some(b) {
+                let fg = if private && !hovered { p.private_fg } else { p.text };
+                let top = rect.y + (rect.h - side) / 2.0 - if private { 7.0 * s } else { 0.0 };
+                let sq = Rect::new(rect.x + (rect.w - side) / 2.0, top, side, side);
+                if hovered {
                     self.canvas.fill_rounded_rect(rect, chrome::RADIUS * s, p.hover_bg);
                 }
-                self.canvas.stroke_rect(sq, [1.8 * s; 4], [p.text; 4], [0; 4], 4.0 * s);
+                self.canvas.stroke_rect(sq, [1.8 * s; 4], [fg; 4], [0; 4], 4.0 * s);
                 let n = self.tabs.len().to_string();
-                draw_centered(&mut self.canvas, &fonts, self.ui_font, 12.0 * s, &n, sq, p.text);
+                draw_centered(&mut self.canvas, &fonts, self.ui_font, 12.0 * s, &n, sq, fg);
+                if private {
+                    // Android has no tab strip. Keep the label visible even
+                    // while editing the URL or showing the keyboard.
+                    let label = "Private";
+                    let area = Rect::new(rect.x, sq.bottom(), rect.w, rect.bottom() - sq.bottom());
+                    let width = fonts.measure(self.ui_font_bold, 11.0 * s, label).max(1.0);
+                    let size = 11.0 * s * ((area.w - 2.0 * s) / width).clamp(0.1, 1.0);
+                    draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, size, label, area, fg);
+                }
                 continue;
             }
             if b == ToolButton::Downloads {
@@ -696,10 +710,12 @@ impl App {
                 Some(chrome::STAR)
             } else if b == ToolButton::Downloads && self.downloads.active().next().is_some() {
                 Some(p.accent)
+            } else if private && !(enabled && hovered) {
+                Some(if enabled { p.private_fg } else { p.private_fg.with_alpha(105) })
             } else {
                 None
             };
-            draw_button(&mut self.canvas, &fonts, self.ui_font, s, rect, b.glyph(loading, bookmarked), enabled, self.hover_button == Some(b), color);
+            draw_button(&mut self.canvas, &fonts, self.ui_font, s, rect, b.glyph(loading, bookmarked), enabled, hovered, color);
         }
         let focused = self.ui_focus == UiFocus::Url;
         let host = if focused { None } else { chrome::host_range(&self.url_field.text) };
@@ -792,6 +808,7 @@ impl App {
         }
         chrome.s.to_bits().hash(&mut h);
         chrome.consent_icon.hash(&mut h);
+        self.options.private.hash(&mut h);
         let p = pal();
         [p.chrome_bg, p.text, p.text_muted, p.field_bg].map(|c| c.to_u32()).hash(&mut h);
         (self.canvas.width, self.canvas.height).hash(&mut h);
@@ -1363,6 +1380,34 @@ mod tests {
         assert!(app.drop_expired_toasts(t0 + super::super::TOAST_LIFE + std::time::Duration::from_secs(1)));
         assert!(app.toasts.is_empty());
         assert!(!app.drop_expired_toasts(t0), "nothing left to drop");
+    }
+
+    #[test]
+    fn private_mobile_bars_survive_toolbar_reuse() {
+        let _guard = crate::gui::snapshots::lock();
+        let mut app = crate::gui::snapshots::headless_app("private-mobile-bars");
+        app.force_mobile = true;
+        app.windowless_size = winit::dpi::PhysicalSize::new(320, 480);
+        app.canvas.resize(320, 480);
+        app.ui_focus = UiFocus::Page;
+        app.draw_toolbar();
+        let normal = app.toolbar_key().unwrap();
+        app.options.private = true;
+        assert_ne!(app.toolbar_key(), Some(normal));
+        for _ in 0..2 {
+            app.canvas.data.fill(0);
+            app.draw_toolbar();
+            for y in [2, 478] {
+                assert_eq!(app.canvas.data[320 * y], pal().private_bg.to_u32());
+            }
+            // The label beneath the tab counter is part of the cached bar.
+            let r = app.chrome().button_rect(ToolButton::Tabs);
+            let area = (r.bottom() as usize - 18)..(r.bottom() as usize - 2);
+            assert!(area.into_iter().any(|y| {
+                let row = &app.canvas.data[y * 320..][r.x.ceil() as usize..r.right().floor() as usize];
+                row.iter().any(|&pixel| pixel != pal().private_bg.to_u32())
+            }));
+        }
     }
 
     #[test]

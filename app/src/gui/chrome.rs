@@ -243,6 +243,7 @@ pub enum Action {
     NewTab,
     NewWindow,
     NewPrivateWindow,
+    ClosePrivateWindow,
     ReopenClosedTab,
     DuplicateTab,
     PinTab(usize),

@@ -1073,7 +1073,11 @@ impl App {
         chrome::set_dark(dark);
         pages::set_dark(dark);
         #[cfg(target_os = "android")]
-        android::set_light_system_bars(!dark, chrome::pal().chrome_bg);
+        {
+            let p = chrome::pal();
+            let private = self.options.private;
+            android::set_light_system_bars(!private && !dark, if private { p.private_bg } else { p.chrome_bg });
+        }
         if let Some(w) = &self.window {
             w.set_theme(Some(if dark { winit::window::Theme::Dark } else { winit::window::Theme::Light }));
         }
@@ -1974,7 +1978,7 @@ impl App {
     pub(crate) fn update_title(&self) {
         if let (Some(w), Some(t)) = (&self.window, self.tab()) {
             let suffix = if self.options.private { "RabbitHole (Private)" } else { "RabbitHole" };
-            let title = if t.title.trim().is_empty() { suffix.to_string() } else { format!("{} — {suffix}", t.title.trim()) };
+            let title = if t.title.trim().is_empty() || (cfg!(target_os = "android") && self.options.private) { suffix.to_string() } else { format!("{} — {suffix}", t.title.trim()) };
             w.set_title(&title);
         }
     }
