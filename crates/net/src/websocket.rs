@@ -455,7 +455,13 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initia
         access.check_url(url)?;
     }
     let key = handshake_key(rabbithole_sandbox::random_bytes)?;
-    let network = fetcher.local_network.as_ref().map(|n| n.request(client, false, None));
+    let mut network = fetcher.local_network.as_ref().map(|n| n.request(client, false, None));
+    if client.is_secure() && !crate::cookies::is_secure_url(url) {
+        let Some(expected) = network.as_ref().and_then(|check| check.mixed_target(url, None)) else {
+            return Err("Mixed Content: insecure WebSocket blocked".into());
+        };
+        network = network.map(|check| check.expecting(Some(expected)));
+    }
     match handshake_h1(fetcher, url, protocols, client, &key, network.as_ref()) {
         Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, client, network.as_ref()).map_err(|h2| if h2.is_empty() { e } else { h2 }),
         Err(HandshakeError::Connection(e) | HandshakeError::Response(e)) => Err(e),

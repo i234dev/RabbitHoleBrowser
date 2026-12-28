@@ -587,8 +587,10 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     if crate::csp::blocks(realm, "connect-src", &u, None, None) {
         return Ok(Value::Bool(false));
     }
-    // Mixed Content: a secure document cannot beacon to an insecure URL.
-    if with_env(|env| env.security_origin()).starts_with("https:") && !rabbithole_net::cookies::is_secure_url(&u) {
+    // As with WebSockets, a declared local target still needs a grant.
+    if with_env(|env| env.security_origin()).starts_with("https:") && !rabbithole_net::cookies::is_secure_url(&u)
+        && !crate::fetch::can_defer_local_check(&u)
+    {
         return Ok(Value::Bool(false));
     }
     let data = arg(args, 1);

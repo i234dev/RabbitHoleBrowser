@@ -114,3 +114,21 @@ fn cleartext_exception_requires_a_local_address_and_an_actual_grant() {
     let req = ask("http://device.local.test/").with_dest(Destination::Empty);
     assert!(matches!(fetcher.run_hops(&req, false), Err(FetchError::Other(s)) if s.contains("Mixed Content")));
 }
+
+#[test]
+fn explicit_local_target_is_a_constraint_and_never_a_grant() {
+    let (fetcher, grants) = fixture();
+    for target in ["http://device.test/", "https://device.test/"] {
+        let mut req = ask(target).with_dest(Destination::Empty);
+        req.target_address_space = Some(AddressSpace::Local);
+        store(&fetcher, target, Some("10.1.2.3"), None);
+        denied(&fetcher, &req);
+        grants.0.store(true, SeqCst);
+        assert!(fetcher.run_hops(&req, false).is_ok());
+        for peer in ["192.0.2.1", "::1"] {
+            store(&fetcher, target, Some(peer), None);
+            denied(&fetcher, &req);
+        }
+        grants.0.store(false, SeqCst);
+    }
+}

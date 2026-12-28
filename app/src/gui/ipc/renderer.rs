@@ -763,6 +763,8 @@ struct RemoteNetworkBroker {
 }
 
 impl NetworkBroker for RemoteNetworkBroker {
+    fn checks_local_network(&self) -> bool { true }
+
     fn run(&self, req: &Request, cancellable: bool, redirect_check: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
         if req.body.as_ref().is_some_and(|b| b.data.len() > policy::MAX_BODY) {
             return Err(FetchError::TooLarge);

@@ -57,6 +57,14 @@ impl AddressSpace {
     }
 }
 
+/// Only a declaration of intent for mixed content. The resolved endpoint
+/// must still match, even for cached responses and pooled connections.
+pub fn declared_local(url: &Url) -> bool {
+    let host = url.host.trim_end_matches('.');
+    let literal = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>();
+    host.ends_with(".local") || literal.is_ok_and(|ip| AddressSpace::of(ip) == AddressSpace::Local)
+}
+
 /// A request for permission, produced in the browser after resolution.
 /// The renderer never supplies the stored decision or the address space.
 pub trait Permission: Send + Sync {
@@ -183,16 +191,14 @@ impl Check {
         self
     }
 
-    /// A local literal or mDNS name can identify an intended cleartext
-    /// target. A matching address and a grant are still both required.
-    pub(crate) fn mixed_target(&self, url: &Url) -> Option<AddressSpace> {
+    /// Only a site eligible for the permission can defer mixed-content
+    /// blocking until the network layer has an actual address.
+    pub(crate) fn mixed_target(&self, url: &Url, hint: Option<AddressSpace>) -> Option<AddressSpace> {
         let Source::Web(doc) = &self.source else { return None };
-        if !doc.local || url.scheme != "http" {
+        if !doc.local || !matches!(url.scheme.as_str(), "http" | "ws") {
             return None;
         }
-        let host = url.host.trim_end_matches('.');
-        let literal = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>();
-        (host.ends_with(".local") || literal.is_ok_and(|ip| AddressSpace::of(ip) == AddressSpace::Local))
+        (hint == Some(AddressSpace::Local) || (hint.is_none() && declared_local(url)))
             .then_some(AddressSpace::Local)
     }
 
@@ -302,6 +308,26 @@ mod tests {
         assert!(check().allows(target));
         policy.forget_document();
         assert!(!check().allows(target));
+    }
+
+    #[test]
+    fn ws_local_names_only_defer_mixed_content_until_the_peer_is_known() {
+        let policy = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(true))));
+        let page = url("https://page.test/");
+        policy.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        let check = policy.request(&Initiator::of(&page), false, None);
+        for name in ["ws://device.local./", "ws://10.2.3.4/", "ws://[fd00::2]/"] {
+            let expected = check.mixed_target(&url(name), None);
+            assert_eq!(expected, Some(Local));
+            let socket = check.clone().expecting(expected);
+            assert!(socket.allows(ip("10.2.3.4")));
+            assert!(!socket.allows(ip("192.0.2.1")));
+            assert!(!socket.allows(ip("::1")));
+        }
+        assert_eq!(check.mixed_target(&url("ws://local.test/"), None), None);
+        policy.delivered(&page, Some(ip("192.0.2.1")), false, true);
+        let restricted = policy.request(&Initiator::of(&page), false, None);
+        assert_eq!(restricted.mixed_target(&url("ws://device.local/"), None), None);
     }
 
     #[test]

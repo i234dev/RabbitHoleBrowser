@@ -443,6 +443,8 @@ pub struct Request {
     pub cache: CacheMode,
     /// Override the destination's default priority.
     pub priority: Option<Priority>,
+    /// RequestInit targetAddressSpace. A constraint, never permission.
+    pub target_address_space: Option<AddressSpace>,
     /// Checked for every redirect target (`None`: nothing to check).
     pub redirect_check: Option<RedirectCheck>,
     /// The rules for the redirects of a submitted form.
@@ -506,6 +508,7 @@ impl Request {
             referrer_policy: ReferrerPolicy::default(),
             cache: CacheMode::Default,
             priority: None,
+            target_address_space: None,
             redirect_check: None,
             form_action: None,
             redirect_handoff: None,
@@ -1488,6 +1491,12 @@ impl Default for Fetcher {
 }
 
 impl Fetcher {
+    /// A renderer can defer a mixed-content decision to its browser only
+    /// when the latter checks the resolved address and permission.
+    pub fn checks_local_network(&self) -> bool {
+        self.network_broker.as_ref().map_or_else(|| self.local_network.is_some(), |b| b.checks_local_network())
+    }
+
     /// A fetcher with its own connection pool and a memory-only cache
     /// (tests, private windows).
     pub fn isolated() -> Fetcher {
@@ -2765,9 +2774,14 @@ impl Fetcher {
                 return Err(FetchError::Other("Restricted network port".into()));
             }
             let mixed = secure_client && req.dest != Destination::Document && !crate::cookies::is_secure_url(&url);
-            let expected = if mixed { network.as_ref().and_then(|c| c.mixed_target(&url)) } else { None };
-            let check = network.clone().map(|c| c.expecting(expected));
-            if mixed && expected.is_none() {
+            let target = req.target_address_space.filter(|s| *s != AddressSpace::Public);
+            let exception = if mixed {
+                network.as_ref().and_then(|c| c.mixed_target(&url, target))
+            } else {
+                None
+            };
+            let check = network.clone().map(|c| c.expecting(target.or(exception)));
+            if mixed && exception.is_none() {
                 mixed_content(&mut url, req.dest)?;
                 if let Some(last) = url_list.last_mut() {
                     *last = url.clone();

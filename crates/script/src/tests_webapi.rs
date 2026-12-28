@@ -6794,6 +6794,21 @@ fn media_session_api() {
 }
 
 #[test]
+fn request_target_space_is_checked_once_and_survives_cloning() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        let reads = 0;
+        const r = new Request('/x', { get targetAddressSpace() { ++reads; return 'local'; } });
+        console.log(r.targetAddressSpace, r.clone().targetAddressSpace, new Request(r).targetAddressSpace, reads);
+        console.log(new Request('/x').targetAddressSpace, new Request(r, {targetAddressSpace: 'loopback'}).targetAddressSpace);
+        try { new Request('/x', {targetAddressSpace: 'other'}); } catch (e) { console.log(e.constructor.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["local local local 1", "unknown loopback", "TypeError"]);
+}
+
+#[test]
 fn request_init_priority_is_accepted_but_not_exposed() {
     let out = logs_of(
         "<html><body></body></html>",

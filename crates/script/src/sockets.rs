@@ -43,9 +43,11 @@ fn ws_open(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let obj = arg(args, 0);
     let url = arg_str(realm, args, 1)?;
     let Some(u) = rabbithole_net::Url::parse_absolute(&url) else { return Ok(Value::str("invalid URL")) };
-    // Mixed Content: a secure document cannot open an insecure WebSocket.
+    // Only defer the decision if the browser can enforce it at the socket.
     let document = with_env(|env| env.document_url());
-    if document.scheme == "https" && !rabbithole_net::cookies::is_secure_url(&u) {
+    if document.scheme == "https" && !rabbithole_net::cookies::is_secure_url(&u)
+        && !crate::fetch::can_defer_local_check(&u)
+    {
         return Ok(Value::str("Mixed Content: insecure WebSocket blocked"));
     }
     // CSP connect-src (reports a violation; the connection fails).

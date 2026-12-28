@@ -35,6 +35,7 @@ use rabbithole_engine::net::{Initiator,
 };
 use rabbithole_engine::net::{FetchError, Response, ResponseType};
 use rabbithole_engine::net::csp::{FormAction, RefusedForm};
+use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::CookieContext;
 use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::style::{Edges, FilterOp, Length};
@@ -114,6 +115,9 @@ tagged!(CacheMode, "CacheMode", {
 });
 tagged!(Priority, "Priority", {
     Priority::Lowest = 0, Priority::Low = 1, Priority::Medium = 2, Priority::High = 3, Priority::Highest = 4,
+});
+tagged!(AddressSpace, "AddressSpace", {
+    AddressSpace::Public = 0, AddressSpace::Local = 1, AddressSpace::Loopback = 2,
 });
 tagged!(ResponseType, "ResponseType", {
     ResponseType::Basic = 0, ResponseType::Cors = 1, ResponseType::Default = 2, ResponseType::Opaque = 3, ResponseType::OpaqueRedirect = 4,
@@ -268,6 +272,7 @@ impl Encode for Request {
         self.referrer_policy.encode(w);
         self.cache.encode(w);
         self.priority.encode(w);
+        self.target_address_space.encode(w);
         self.user_activation.encode(w);
         self.form_action.as_ref().map(FormAction::parts).encode(w);
         self.script_encoding.is_some().encode(w);
@@ -293,6 +298,7 @@ impl Decode for Request {
         req.referrer_policy = ReferrerPolicy::decode(r)?;
         req.cache = CacheMode::decode(r)?;
         req.priority = Option::<Priority>::decode(r)?;
+        req.target_address_space = Option::<AddressSpace>::decode(r)?;
         req.user_activation = bool::decode(r)?;
         req.form_action = Option::<(Vec<(String, Url, bool)>, u64, Url)>::decode(r)?.and_then(FormAction::from_parts);
         // `beacon` and `render_blocking` label Resource Timing only; neither
@@ -2663,6 +2669,18 @@ mod tests {
         assert_eq!(from_bytes::<Request>(&to_bytes(&unset)).unwrap().client(), unset.client());
         assert_eq!(from_bytes::<Initiator>(&[3]).unwrap_err(), WireError::Invalid("initiator tag"));
         assert_eq!(from_bytes::<Initiator>(&to_bytes(&Initiator::Page(url("data:text/html,x")))).unwrap_err(), WireError::Invalid("initiator origin"));
+    }
+
+    #[test]
+    fn target_address_space_crosses_as_a_constraint_only() {
+        let mut req = Request::get(url("https://a.test/"));
+        for value in [None, Some(AddressSpace::Public), Some(AddressSpace::Local), Some(AddressSpace::Loopback)] {
+            req.target_address_space = value;
+            let back: Request = from_bytes(&to_bytes(&req)).unwrap();
+            assert_eq!(back.target_address_space, value);
+            assert!(back.document_response.is_none());
+        }
+        assert!(from_bytes::<AddressSpace>(&[99]).is_err());
     }
 
     #[test]

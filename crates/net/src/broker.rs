@@ -79,6 +79,9 @@ pub struct BrokeredSocket {
 
 /// What a renderer-side [`Fetcher`] asks the browser process to do.
 pub trait NetworkBroker: Send + Sync {
+    /// Can an HTTP or WS local target be checked after resolution?
+    fn checks_local_network(&self) -> bool { false }
+
     /// The whole redirect loop (cookies, CORS, cache, blocker, Sec-Fetch
     /// headers: everything `Fetcher::run` does). `redirect_check` is the
     /// request's local redirect check; an implementation may call it for
@@ -124,6 +127,8 @@ impl LocalNetworkBroker {
 }
 
 impl NetworkBroker for LocalNetworkBroker {
+    fn checks_local_network(&self) -> bool { self.fetcher.local_network.is_some() }
+
     fn run(&self, req: &Request, cancellable: bool, redirect_check: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
         let _browser = transport::browser_side();
         let mut req = req.clone();
