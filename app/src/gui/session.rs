@@ -3754,9 +3754,12 @@ mod web_compat_tests {
             ("/auto", "<!doctype html><script>setTimeout(()=>window.result=!!window.open('/p/popup'),500)</script>"),
         ]);
         let mut s = Session::new(None, false).unwrap();
-        // The page is busy for longer than an activation lasts when the user presses.
-        let busy = "eval setTimeout(()=>{const t=performance.now();while(performance.now()-t<6500);},50),1";
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/opener\nwait-load 20\n{busy}\nwait 0.3\nclick 50 50\nwait-tabs 2\nexpect-eval location.pathname+result /openertrue")), 0);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/opener\nwait-load 20")), 0);
+        // The page is busy for longer than an activation lasts when the user
+        // presses. (Sent one behind the other: a press that left later would be
+        // heard in time, and its window would come to the front.)
+        s.app.send_active(crate::gui::content::ToContent::Eval("{ const t = performance.now(); while (performance.now() - t < 6500); }".into()));
+        assert_eq!(s.run_script("click 50 50\nwait-tabs 2\nexpect-eval location.pathname+result /openertrue"), 0);
         assert!(s.app.popup_notice().is_none());
         // One that waits that long after it heard of the press gets none.
         assert_eq!(s.run_script("click 50 150\nwait-eval result false\nwait 0.3\nexpect-tabs 2"), 0);
