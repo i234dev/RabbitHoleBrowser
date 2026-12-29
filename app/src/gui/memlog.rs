@@ -221,6 +221,8 @@ pub fn choose_allocator() {
     }
     // Collect script garbage sooner than on desktop.
     rabbithole_js::realm::set_gc_growth_divisor(4);
+    // Nor let a busy page keep more garbage between two collections.
+    rabbithole_js::realm::set_gc_headroom_max(0);
     // Bound the garbage a busy page can pile up between cycles: the object
     // table (96 bytes a slot) keeps its size after a collection.
     rabbithole_js::realm::set_gc_max_objects(GC_MAX_OBJECTS);

@@ -183,6 +183,28 @@ const GC_HEAD_BYTES: isize = 3 << 20;
 /// divisor to collect sooner).
 static GC_GROWTH_DIVISOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
 
+/// Most bytes [`Realm::gc_headroom`] may reach (0: never any).
+static GC_HEADROOM_MAX: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(64 << 20);
+/// Its first step.
+const GC_HEADROOM_STEP: isize = 8 << 20;
+
+pub fn set_gc_headroom_max(bytes: isize) {
+    GC_HEADROOM_MAX.store(bytes.max(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The headroom after a cycle that took `work` from scripts, `since` the end
+/// of the one before: twice as much while collections take more than a
+/// twentieth of the time, half when they take less than a hundredth.
+fn next_headroom(headroom: isize, work: std::time::Duration, since: std::time::Duration, max: isize) -> isize {
+    if work * 20 > since {
+        (headroom * 2).max(GC_HEADROOM_STEP).min(max)
+    } else if work * 100 < since {
+        if headroom <= GC_HEADROOM_STEP { 0 } else { headroom / 2 }
+    } else {
+        headroom
+    }
+}
+
 pub fn set_gc_growth_divisor(divisor: usize) {
     GC_GROWTH_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed);
 }
@@ -277,6 +299,10 @@ pub(crate) struct GcPacing {
     pub stress_n: u32,
     /// When the running cycle started, and the allocation counters then.
     pub cycle_start: std::time::Instant,
+    /// Time its slices took from scripts (idle ones aside), and when the
+    /// cycle before it ended.
+    pub busy_work: std::time::Duration,
+    pub last_done: std::time::Instant,
     pub cycle_alloc: usize,
     pub cycle_bytes: isize,
     /// Allocation counters at the end of the last slice.
@@ -303,6 +329,8 @@ impl GcPacing {
             growth: var("RH_GC_GROWTH").and_then(|v| v.parse().ok()).filter(|&g| g > 0).unwrap_or(GC_GROWTH),
             stress_n: 0,
             cycle_start: std::time::Instant::now(),
+            busy_work: std::time::Duration::ZERO,
+            last_done: std::time::Instant::now(),
             cycle_alloc: 0,
             cycle_bytes: 0,
             last_alloc: 0,
@@ -444,6 +472,10 @@ pub struct Realm {
     gc_bytes_base: isize,
     /// Collections started, by what made them due (diagnostics).
     gc_started: GcStarted,
+    /// Growth allowed on top of the usual before a script is interrupted by
+    /// a new cycle, while cycles would come too close to each other. Idle
+    /// collections do not wait for it, so a page at rest keeps no more.
+    gc_headroom: isize,
     /// Memory outside this thread's accounted allocations that the next
     /// collection may release (see [`Realm::note_external_bytes`]).
     gc_external_bytes: isize,
@@ -974,6 +1006,7 @@ impl Realm {
             gc_bytes_base: 0,
             gc_trim_pending: false,
             gc_started: GcStarted::default(),
+            gc_headroom: 0,
             gc_external_bytes: 0,
             gc_external_due: false,
             gc_idle_requested: false,
@@ -1597,6 +1630,7 @@ impl Realm {
 
     /// Collect, then shrink the object table (memory trim).
     pub fn gc_and_shrink(&mut self) -> usize {
+        self.gc_headroom = 0;
         let freed = self.gc();
         self.flush_cold_code();
         self.heap.shrink_slots();
@@ -1714,6 +1748,15 @@ impl Realm {
         true
     }
 
+    /// How much more scripts may allocate until the next cycle, by what the
+    /// one that ends now took from them.
+    fn set_headroom(&mut self) {
+        let now = std::time::Instant::now();
+        let since = now - std::mem::replace(&mut self.gcx.last_done, now);
+        let max = GC_HEADROOM_MAX.load(std::sync::atomic::Ordering::Relaxed);
+        self.gc_headroom = next_headroom(self.gc_headroom, self.gcx.busy_work, since, max);
+    }
+
     /// Thresholds for the next cycle, from the heap left by this one.
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
         self.flush_stress();
@@ -1794,9 +1837,10 @@ impl Realm {
     /// Count a collection that starts now by the trigger that is met
     /// (object count first; the others may be met as well).
     fn note_gc_start(&mut self) {
-        let by_objects = self.heap.allocated_since_gc > self.gc_threshold;
+        let (objects, bytes) = self.gc_trigger();
+        let by_objects = self.heap.allocated_since_gc > objects;
         let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
-        let by_bytes = grown > self.gc_bytes_budget;
+        let by_bytes = grown > bytes;
         let g = &mut self.gc_started;
         g.total += 1;
         if by_objects {
@@ -1826,14 +1870,30 @@ impl Realm {
 
     /// Whether the heap grew enough since the last cycle for a new one
     /// (`num`/`den` of the trigger: an idle-time cycle starts earlier).
+    /// Without the headroom, that is for scripts only (see `gc_trigger`).
     fn gc_due(&self, num: usize, den: usize) -> bool {
-        if self.heap.allocated_since_gc * den > self.gc_threshold * num {
+        self.gc_grew(num, den, self.gc_threshold, self.gc_bytes_budget)
+    }
+
+    /// Objects and bytes a running script may allocate between two cycles.
+    fn gc_trigger(&self) -> (usize, isize) {
+        (self.gc_threshold + self.gc_headroom as usize / crate::heap::SLOT_BYTES, self.gc_bytes_budget + self.gc_headroom)
+    }
+
+    /// Whether a new cycle interrupts the running script.
+    fn gc_due_now(&self) -> bool {
+        let (objects, bytes) = self.gc_trigger();
+        self.gc_grew(1, 1, objects, bytes)
+    }
+
+    fn gc_grew(&self, num: usize, den: usize, objects: usize, bytes: isize) -> bool {
+        if self.heap.allocated_since_gc * den > objects * num {
             return true;
         }
         // A new object reuses a free heap slot without allocating, so the
         // slots are counted separately.
         let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
-        grown * den as isize > self.gc_bytes_budget * num as isize || self.gc_external_due
+        grown * den as isize > bytes * num as isize || self.gc_external_due
     }
 
     /// One step of the incremental collector (starting a cycle when none
@@ -1854,6 +1914,7 @@ impl Realm {
             self.gcx.slices = 0;
             self.gcx.max_slice = std::time::Duration::ZERO;
             self.gcx.work = std::time::Duration::ZERO;
+            self.gcx.busy_work = std::time::Duration::ZERO;
             if stats {
                 crate::gcstats::record_phase(0, t0.elapsed());
             }
@@ -1882,10 +1943,14 @@ impl Realm {
         p.slices += 1;
         p.max_slice = p.max_slice.max(spent);
         p.work += spent;
+        if !idle {
+            p.busy_work += spent;
+        }
         p.last_alloc = self.heap.allocated_total;
         p.last_bytes = crate::alloc::thread_bytes_in_use();
         if done {
             let start = self.gcx.cycle_start;
+            self.set_headroom();
             self.gc_cycle_done(start);
         }
         done
@@ -1924,10 +1989,10 @@ impl Realm {
             self.gc_pace();
             return;
         }
-        if self.compactor.is_some() && self.frames.is_empty() && self.native_depth == 0 && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !self.gc_due(1, 1) {
+        if self.compactor.is_some() && self.frames.is_empty() && self.native_depth == 0 && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !self.gc_due_now() {
             self.paced_compaction_slice();
         }
-        if !self.gc_due(1, 1) || self.gcx.no_gc {
+        if !self.gc_due_now() || self.gcx.no_gc {
             return;
         }
         if !self.gcx.incremental {
@@ -1974,8 +2039,8 @@ impl Realm {
         }
         let during = (self.heap.allocated_total - p.cycle_alloc) as isize;
         let grown = crate::alloc::thread_bytes_in_use() - p.cycle_bytes;
-        let objects = self.gc_threshold.max(1) as isize;
-        let budget_bytes = self.gc_bytes_budget.max(1);
+        let (objects, budget_bytes) = self.gc_trigger();
+        let (objects, budget_bytes) = (objects.max(1) as isize, budget_bytes.max(1));
         // How far into the next cycle's allowance this one has run.
         let pressure = (during * 4 / objects).max(grown * 4 / budget_bytes);
         let mut slice = p.slice;
@@ -1987,6 +2052,8 @@ impl Realm {
                 crate::gcstats::record_pause(t0.elapsed(), false);
             }
             self.gcx.slices += 1;
+            self.gcx.busy_work += t0.elapsed();
+            self.set_headroom();
             self.gc_cycle_done(self.gcx.cycle_start);
             return;
         }
@@ -2060,6 +2127,7 @@ impl Realm {
     /// shrink the object table (what `gc_and_shrink` does, without the
     /// pause). The request is dropped when that cycle finishes.
     pub fn request_idle_gc(&mut self) {
+        self.gc_headroom = 0;
         self.gc_idle_requested = true;
     }
 
@@ -2741,5 +2809,40 @@ mod gc_cap_tests {
     #[test]
     fn cap_never_goes_below_half_the_live_heap() {
         assert_eq!(cap_threshold(4_000_000, 2_000_000, 150_000), 1_000_000);
+    }
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn headroom_grows_while_collections_crowd_and_goes_back() {
+        let ms = Duration::from_millis;
+        let max = 64 << 20;
+        let mut h = 0;
+        for want in [8, 16, 32, 64, 64] {
+            h = next_headroom(h, ms(6), ms(100), max);
+            assert_eq!(h, want << 20);
+        }
+        // Between the two rates it stays.
+        assert_eq!(next_headroom(h, ms(3), ms(100), max), h);
+        for want in [32, 16, 8, 0, 0] {
+            h = next_headroom(h, ms(1), ms(1000), max);
+            assert_eq!(h, want << 20);
+        }
+        assert_eq!(next_headroom(0, ms(6), ms(10), 0), 0, "none where it is not allowed");
+    }
+
+    #[test]
+    fn settling_gives_the_headroom_back_and_idle_collections_ignore_it() {
+        let mut realm = Realm::new();
+        realm.gc();
+        realm.gc_headroom = 64 << 20;
+        realm.heap.allocated_since_gc = realm.gc_threshold + 1;
+        assert!(realm.gc_due(1, 1) && !realm.gc_due_now());
+        realm.request_idle_gc();
+        assert!(realm.gc_due_now());
     }
 }
