@@ -70,6 +70,17 @@ impl Tab {
         out
     }
 
+    /// The same, and longer while fewer than `props` property messages came: a
+    /// slow machine has few ticks in `dur`.
+    fn collect_props(&self, dur: Duration, props: usize) -> Vec<FromContent> {
+        let limit = Instant::now() + Duration::from_secs(60);
+        let mut out = self.collect(dur);
+        while out.iter().filter(|m| matches!(m, FromContent::LayerProps { .. })).count() < props && Instant::now() < limit {
+            out.extend(self.collect(Duration::from_millis(100)));
+        }
+        out
+    }
+
     /// The last frame after nothing arrives for a while, with every property message that followed it applied.
     fn settled(&self) -> Frame {
         let mut last: Option<Frame> = None;
@@ -212,7 +223,7 @@ fn ticks_with_the_compositor_send_properties_and_no_tiles() {
         }
     }
     let seq = first.seq;
-    let got = t.collect(Duration::from_millis(1800));
+    let got = t.collect_props(Duration::from_millis(1800), 15);
     let frames: Vec<&Frame> = got.iter().filter_map(|m| if let FromContent::Frame(f) = m { Some(f) } else { None }).collect();
     let props: Vec<(u64, &Vec<(u16, LayerProps)>)> = got.iter().filter_map(|m| if let FromContent::LayerProps { seq, props } = m { Some((*seq, props)) } else { None }).collect();
     let s = stats(t.tab);
@@ -254,8 +265,8 @@ fn the_properties_the_ui_applies_follow_the_animation() {
     let t = Tab::start(&html, DEV1, true);
     let Some((_, FromContent::Frame(mut frame))) = wait_for(&t.rx, t.tab, Duration::from_secs(60), |m| matches!(m, FromContent::Frame(f) if !animated_layers(f).is_empty())) else { panic!("frame") };
     let mut xs = Vec::new();
-    let end = Instant::now() + Duration::from_millis(1500);
-    while let Some((_, m)) = wait_for(&t.rx, t.tab, end.saturating_duration_since(Instant::now()), |m| matches!(m, FromContent::Frame(_) | FromContent::LayerProps { .. })) {
+    // (Ten steps, however long a slow machine takes; the slide turns back after a minute.)
+    for m in t.collect_props(Duration::from_millis(1500), 10) {
         match m {
             FromContent::Frame(f) => frame = f,
             FromContent::LayerProps { seq, props } => {
