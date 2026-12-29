@@ -1147,7 +1147,7 @@ pub(crate) fn declared_frame_origin(parent: &Page, node: NodeId) -> String {
     if parent.frame_origin_sandboxed || lacks_frame_sandbox_permission(&parent.doc, node, "allow-same-origin") {
         return "null".to_string();
     }
-    match frame_source(&parent.doc, node, &parent.base_url) {
+    match frame_source(&parent.doc, node, &parent.base_url, false) {
         FrameSource::Url(url) if url.scheme != "about" => url.origin(),
         _ => policy_origin(parent),
     }
@@ -1904,7 +1904,7 @@ impl Engine {
             };
             let sources = nodes.iter().map(|&node| {
                 let source_base = if frame_has_lazy_loading(&page.doc, node) { lazy_base } else { &base };
-                frame_source(&page.doc, node, source_base)
+                frame_source(&page.doc, node, source_base, self.app_links)
             }).collect();
             page.frames.scan = Some(FrameScan { doc: page.doc.weak_identity(), epoch, base, uses_fallback_base, fallback_base: fallback.clone(), scripting: self.scripting, nodes, sources });
         }
@@ -2414,7 +2414,7 @@ impl Engine {
         // Keep the initial document available synchronously and queue its
         // load. The no-src insertion steps can deliver it synchronously;
         // document.open() replaces it with the new parser's load instead.
-        let deferred_initial_load = frame_source(&page.doc, node, &fallback_base) != FrameSource::Blank;
+        let deferred_initial_load = frame_source(&page.doc, node, &fallback_base, false) != FrameSource::Blank;
         if !deferred_initial_load {
             // This document is what its `src` asks for (`about:blank`): only
             // a later change of the attribute loads another one.
@@ -4038,7 +4038,9 @@ fn frame_has_lazy_loading(doc: &Document, node: NodeId) -> bool {
     doc.is_element(node, "iframe") && doc.attr(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
 }
 
-fn frame_source(doc: &Document, node: NodeId, base: &Url) -> FrameSource {
+/// `app_links`: an address for another program is told apart (see
+/// [`Engine::ask_for_app`]) instead of counting as none.
+fn frame_source(doc: &Document, node: NodeId, base: &Url, app_links: bool) -> FrameSource {
     if doc.is_element(node, "iframe") {
         if let Some(s) = doc.attr(node, "srcdoc") { return FrameSource::Srcdoc(s.to_string()); }
     }
@@ -4052,6 +4054,7 @@ fn frame_source(doc: &Document, node: NodeId, base: &Url) -> FrameSource {
     }
     match crate::encoding_join(doc, base, src) {
         Some(u) if matches!(u.scheme.as_str(), "http" | "https" | "data" | "file" | "about" | "blob") => FrameSource::Url(u),
+        Some(u) if app_links && u.leaves_browser() && matches!(doc.tag(node), Some("iframe" | "frame")) => FrameSource::Url(u),
         _ => FrameSource::Blank,
     }
 }
