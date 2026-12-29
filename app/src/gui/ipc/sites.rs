@@ -46,6 +46,14 @@ pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool 
     { let _ = (tab, epoch, key, partition); true }
 }
 
+/// The document of a frame was dropped (see `host::frame_left`).
+pub fn frame_left(tab: u64, epoch: u64) {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    super::host::frame_left(tab, epoch);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+    let _ = (tab, epoch);
+}
+
 /// Whether a sandboxed frame only has to wait for processes that are leaving.
 pub fn opaque_place_is_coming(tab: u64, epoch: u64, partition: u64) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -87,8 +95,16 @@ pub fn wait_until(timeout: std::time::Duration, mut admitted: impl FnMut() -> bo
         if std::time::Instant::now() >= end {
             return false;
         }
+        #[cfg(test)]
+        SLEEPS.with(|n| n.set(n.get() + 1));
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread slept in `wait_until`.
+    pub static SLEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Each cross-process handoff starts a new fetch. Bound the total number

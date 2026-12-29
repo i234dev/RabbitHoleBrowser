@@ -9,7 +9,7 @@ use crate::gui::ipc::sites;
 use rabbithole_engine::net::Request;
 
 /// How long a released frame process may take to leave the pool.
-pub(super) const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Painting and tap-to-retry are Android only; the records are kept everywhere.
 pub(super) const PLACEHOLDERS: bool = cfg!(target_os = "android");
@@ -96,16 +96,21 @@ impl Tree {
     /// a refusal cannot loop; the freed process leaves the pool shortly.
     pub(super) fn retry_one_blocked(&mut self, app: &mut App, idx: usize) {
         if !PLACEHOLDERS { return; }
-        // A sandboxed frame over its share must not keep the place from the others.
-        let blocked: Vec<(usize, String)> = self.nodes.iter().enumerate().filter(|(_, n)| n.document.is_none()).filter_map(|(pos, n)| {
-            let request = n.stopped.as_ref().filter(|s| s.kind == Kind::ProcessLimit)?.retry.as_ref()?;
-            Some((pos, if n.spec.origin_sandboxed { sites::OPAQUE.to_owned() } else { sites::key_for_url(&request.url) }))
-        }).collect();
-        let Some(&(mut pos, _)) = blocked.first() else { return };
-        let partition = self.partition;
-        sites::wait_until(RELEASE_WAIT, || blocked.iter().find(|(_, key)| sites::can_start_frame(0, app.next_epoch, key, partition))
-            .inspect(|(free, _)| pos = *free).is_some());
+        let first = |tree: &Tree, sandboxed| tree.nodes.iter().position(|n| n.document.is_none() && n.spec.origin_sandboxed == sandboxed
+            && n.stopped.as_ref().is_some_and(|s| s.kind == Kind::ProcessLimit && s.retry.is_some()));
+        // A sandboxed frame goes when it has a place of its own share, and
+        // does not keep one from the others.
+        if let Some(pos) = first(self, true) {
+            if let Some(request) = self.nodes[pos].stopped.take().and_then(|s| s.retry) {
+                self.display.invalidate();
+                self.launch(app, idx, pos, request, 0);
+            }
+        }
+        let Some(pos) = first(self, false) else { return };
         let Some(request) = self.nodes[pos].stopped.take().and_then(|s| s.retry) else { return };
+        let site = sites::key_for_url(&request.url);
+        let partition = self.partition;
+        sites::wait_until(RELEASE_WAIT, || sites::can_start_frame(0, app.next_epoch, &site, partition));
         self.display.invalidate();
         self.launch(app, idx, pos, request, 0);
     }
@@ -169,7 +174,7 @@ mod tests {
             interactive: true, warped: false, ancestors: vec!["https://a.test".into()], frame_policy: Vec::new(),
             scripts_disabled: false, forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
-        Node { owner: Route { tab: 1, epoch: 2 }, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
+        Node { owner: Route { tab: 1, epoch: 2 }, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false, waiting: None }
     }
 
     #[test]

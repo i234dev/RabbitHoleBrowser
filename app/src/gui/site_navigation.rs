@@ -187,6 +187,22 @@ impl App {
         released > 0
     }
 
+    /// Sandboxed frames have a share of their own. No page is discarded for
+    /// one: the least recently used tab behind that holds such frames
+    /// releases those that can load again as they were. True if one did.
+    pub(super) fn release_opaque_behind(&mut self) -> bool {
+        if !self.evict_on_full { return false; }
+        let mut order: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| i != self.active && !self.tabs[i].discarded && self.tabs[i].embeds.has_opaque_frames()).collect();
+        order.sort_by_key(|&i| self.tabs[i].last_used);
+        order.into_iter().any(|i| {
+            let mut tree = std::mem::take(&mut self.tabs[i].embeds);
+            let released = tree.release_opaque(self, i);
+            self.tabs[i].embeds = tree;
+            released > 0
+        })
+    }
+
     /// An embedded document of the active page found its pool full: discard
     /// the least recently used background tabs that keep cross-site frames
     /// (each page's frames have processes of their own) until it can start.
@@ -195,15 +211,6 @@ impl App {
     pub(super) fn make_room_for_frame(&mut self, tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
         if !self.evict_on_full {
             return false;
-        }
-        if sites::is_opaque(key) {
-            // Sandboxed frames have a share of their own. No page is discarded
-            // for one: only tabs behind that hold such frames release them.
-            let mut order: Vec<usize> = (0..self.tabs.len())
-                .filter(|&i| i != self.active && !self.tabs[i].discarded && self.tabs[i].embeds.has_opaque_frames()).collect();
-            order.sort_by_key(|&i| self.tabs[i].last_used);
-            return order.into_iter().any(|i| self.release_frames_behind(i)
-                && sites::wait_until(EVICTION_WAIT, || sites::can_start_frame(tab, epoch, key, partition)));
         }
         loop {
             let victim = self.tabs.iter().enumerate()

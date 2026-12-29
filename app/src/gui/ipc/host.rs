@@ -544,6 +544,8 @@ struct Process {
     key: Option<String>,
     /// Never reuse a process whose sole tab is moving into its replacement.
     retiring: AtomicBool,
+    /// See `Slot::left`.
+    left: AtomicBool,
     /// No tab may join: the last tab left, or the renderer died. Set under
     /// the `tabs` lock.
     closing: AtomicBool,
@@ -811,6 +813,7 @@ impl Process {
             return false;
         }
         tabs.insert((tab, epoch), entry);
+        self.left.store(false, Ordering::SeqCst);
         true
     }
 
@@ -821,6 +824,7 @@ impl Process {
             partition: self.partition,
             sole: { let mut own = tabs.keys().filter(|(tab, _)| *tab != ahead::NO_TAB); own.next().copied().filter(|_| own.next().is_none()) },
             retiring: self.retiring.load(Ordering::SeqCst),
+            left: self.left.load(Ordering::SeqCst),
         }
     }
 
@@ -1003,6 +1007,17 @@ pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool 
     let mut procs = lock(&host.procs);
     procs.retain(|p| !p.closing.load(Ordering::SeqCst));
     host.admit(&procs, Some(key), Some(partition), tab, epoch) != Choice::Full
+}
+
+/// The browser is done with the document of a frame. A process without
+/// another one leaves the pool as soon as the host's thread hears of it.
+pub fn frame_left(tab: u64, epoch: u64) {
+    let host = host();
+    let procs = lock(&host.procs);
+    for p in procs.iter().filter(|p| p.partition.is_some()) {
+        let tabs = lock(&p.tabs);
+        if tabs.len() == 1 && tabs.contains_key(&(tab, epoch)) { p.left.store(true, Ordering::SeqCst); }
+    }
 }
 
 /// A sandboxed frame has no place now, but will when the processes that
@@ -1305,6 +1320,7 @@ fn spawn_process(config: &ContentConfig, private: bool, key: Option<String>, res
         pid,
         key,
         retiring: AtomicBool::new(false),
+        left: AtomicBool::new(false),
         closing: AtomicBool::new(false),
         restrict,
         net: Mutex::new(net_settings(config)),
@@ -4426,6 +4442,7 @@ pub(crate) mod tests {
             pid: 4242,
             key: keys.first().map(|k| k.to_string()),
             retiring: AtomicBool::new(false),
+            left: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             restrict,
             net: Mutex::new(net_settings(cfg)),

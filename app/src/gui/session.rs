@@ -1045,6 +1045,33 @@ mod process_tests {
                 </script><body><iframe sandbox="allow-scripts" src="/opaque-nest"></iframe>"#),
             "/opaque-nest" => page("", r#"<!doctype html><body><iframe src="/opaque-child"></iframe>
                 <script>onload = () => parent.postMessage('nested', '*');</script>"#),
+            // Two sandboxed frames change twenty times without waiting for
+            // each other: a new address, then a new element.
+            "/opaque-swap" => page("", r#"<!doctype html><title>waiting</title><body><script>
+                var boxes = [0, 1].map(() => document.body.appendChild(document.createElement('div'))), round = 0, loads = 0;
+                function put(box, n) {
+                    const f = document.createElement('iframe');
+                    f.sandbox = 'allow-scripts';
+                    f.src = '/opaque-still?' + n;
+                    if (n >= 20) f.onload = () => { if (++loads === 2) document.title = 'changed'; };
+                    box.replaceChildren(f);
+                }
+                boxes.forEach(box => put(box, 0));
+                function change() {
+                    round++;
+                    for (const box of boxes) {
+                        if (round % 2) box.firstChild.src = '/opaque-still?' + round;
+                        else put(box, round);
+                    }
+                    if (round < 20) setTimeout(change, 60);
+                }
+                onload = () => setTimeout(change, 200);
+                </script>"#),
+            "/opaque-quiet" => page("", r#"<!doctype html><title>quiet</title><body><iframe sandbox="allow-scripts" src="/opaque-still?a"></iframe>
+                <iframe sandbox="allow-scripts" src="/opaque-still?b"></iframe>"#),
+            "/opaque-one" => page("", r#"<!doctype html><title>one</title><body><iframe sandbox="allow-scripts" src="/opaque-still?c"></iframe>"#),
+            "/opaque-plain" => page("", &r#"<!doctype html><title>plain</title><body><iframe src="http://localhost:PORT/opaque-still?d"></iframe>"#.replace("PORT", &port.to_string())),
+            path if path.starts_with("/opaque-still?") => page("", "<!doctype html><body>still"),
             // Three sandboxed frames for two places, then one with a site.
             "/opaque-ads" => page("", &r#"<!doctype html><title>waiting</title><script>
                 var heard = [];
@@ -1107,9 +1134,92 @@ mod process_tests {
         s.finish();
     }
 
+    /// Frames that change with every place taken wait for the processes that
+    /// leave, and the thread that draws the window never sleeps for them.
+    #[test]
+    fn sandboxed_frames_that_keep_changing_do_not_hold_the_window() {
+        let _host = TestHost::new(ProcessModel::Site, 4);
+        let server = Server::start();
+        let mut s = Session::new(None, false).unwrap();
+        let sleeps = || sites::SLEEPS.with(std::cell::Cell::get);
+        let before = sleeps();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{}/opaque-swap", server.port)), 0);
+        let (mut waited, mut longest) = (0, Duration::ZERO);
+        assert!(s.pump_until(Duration::from_secs(60), |s| {
+            waited += s.app.tab().unwrap().embeds.waiting_frames();
+            // What the timer does at each turn of the loop, starts included.
+            let at = Instant::now();
+            s.app.check_embedded_loads();
+            longest = longest.max(at.elapsed());
+            s.app.tab().unwrap().title == "changed"
+        }));
+        println!("longest turn {longest:?}, frames seen waiting {waited}");
+        assert_eq!(sleeps(), before);
+        assert!(waited > 0, "the places were never full");
+        s.expect_frames(2, Duration::from_secs(20)).unwrap();
+        assert_eq!(s.app.tab().unwrap().embeds.waiting_frames(), 0);
+        assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+
+    /// The processes of the page before are still leaving when the frames of
+    /// the next load ask for a place: with every place taken, also by other
+    /// tabs, the same two open each time.
+    #[test]
+    fn a_reload_opens_as_many_sandboxed_frames_as_the_first_load() {
+        let _host = TestHost::new(ProcessModel::Site, 4);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/opaque-ads\nwait-load 20\nwait-eval document.title loaded")), 0);
+        let ads = "wait-eval heard.filter(x=>x==='ad').length 2";
+        for round in 0..10 {
+            assert_eq!(s.run_script(&format!("{ads}\nreload\nwait-load 20\nwait-eval document.readyState complete\n{ads}")), 0, "round {round}");
+        }
+        // Two other tabs with a frame each, and a page with two sandboxed ones.
+        let plain = format!("http://127.0.0.1:{p}/opaque-plain");
+        assert_eq!(s.run_script(&format!("open {plain}\nwait-load 20\nexpect-frames 1 20\nnewtab {plain}\nwait-load 20\nexpect-frames 1 20\n\
+newtab http://127.0.0.1:{p}/opaque-quiet\nwait-load 20\nexpect-frames 2 20")), 0);
+        for round in 0..10 {
+            assert_eq!(s.run_script("reload\nwait-load 20\nexpect-frames 2 20"), 0, "round {round}, other tabs open");
+        }
+        assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+
+    /// Only a tab behind with sandboxed frames gives places to one in front,
+    /// it gives those alone, and nobody loses the page.
+    #[test]
+    fn sandboxed_frames_behind_give_their_places_and_no_page_is_discarded() {
+        let _host = TestHost::new(ProcessModel::Site, 4);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.evict_on_full = true;
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/opaque-plain\nwait-load 20\nexpect-frames 1 20\n\
+newtab http://127.0.0.1:{p}/opaque-quiet\nwait-load 20\nexpect-frames 2 20")), 0);
+        let live = |s: &Session| s.app.tabs.iter().map(|t| t.embeds.live_frames().count()).collect::<Vec<_>>();
+        assert_eq!(live(&s), [1, 2]);
+        // (A young frame is never released.)
+        s.pump(Duration::from_millis(5500));
+        let sleeps = sites::SLEEPS.with(std::cell::Cell::get);
+        assert_eq!(s.run_script(&format!("newtab http://127.0.0.1:{p}/opaque-one\nwait-load 20\nexpect-frames 1 20")), 0);
+        assert_eq!(live(&s), [1, 0, 1]);
+        assert!(s.app.tabs.iter().all(|t| !t.discarded));
+        assert_eq!(sites::SLEEPS.with(std::cell::Cell::get), sleeps);
+        // They come back with their tab, as far as there are places.
+        assert_eq!(s.run_script("tab 1\nexpect-frames 1 20"), 0);
+        s.finish();
+    }
+
     #[test]
     fn opaque_frames_use_distinct_processes_across_redirects_and_self_navigation() {
-        let _host = TestHost::new(ProcessModel::Site, 8);
+        // With four places the two frames fill theirs: each hop waits.
+        for places in [8, 4] { opaque_frames_use_distinct_processes(places); }
+    }
+
+    fn opaque_frames_use_distinct_processes(places: usize) {
+        let _host = TestHost::new(ProcessModel::Site, places);
         let server = Server::start();
         let mut s = Session::new(None, false).unwrap();
         let url = format!("http://127.0.0.1:{}/opaque-parent", server.port);
