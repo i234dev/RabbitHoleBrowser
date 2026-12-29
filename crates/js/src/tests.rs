@@ -2266,46 +2266,6 @@ fn incremental_gc_keeps_references_moved_while_marking() {
     assert!(realm.heap.collections > 3, "only {} collections", realm.heap.collections);
 }
 
-/// A weak-key chain spans several parts. Move entries from the end of
-/// large containers to already visited positions while safe points run.
-#[test]
-fn incremental_gc_keeps_large_containers_and_weak_chains_consistent() {
-    let source = r#"
-        var table = new WeakMap(), first = {}, tail = first;
-        var array = [], props = {}, saved = new Map();
-        for (var i = 0; i < 640; ++i) {
-            var next = { id: i };
-            table.set(tail, next);
-            tail = next;
-            array.push({ n: i });
-            props['p' + i] = { n: i + 1 };
-        }
-        next = tail = null;
-        function take(i) {
-            var key = 'p' + i;
-            var pair = [array[i], props[key]];
-            array[i] = null;
-            delete props[key];
-            saved.set(i, pair);
-        }
-        for (var i = 639; i >= 0; --i) take(i);
-        var node = first, total = 0;
-        for (var i = 0; i < 640; ++i) {
-            var prev = node;
-            node = table.get(node);
-            table.delete(prev);
-            var pair = saved.get(i);
-            total += node.id + pair[0].n + pair[1].n;
-        }
-        total
-    "#;
-    let mut realm = Realm::new();
-    realm.gcx.stress = crate::realm::GC_STRESS_INCREMENTAL;
-    let result = realm.eval(source, "large-inc.js").unwrap();
-    assert_eq!(result.as_number(), Some((3 * 639 * 640 / 2 + 640) as f64));
-    assert!(realm.gcx.stress_n > 0);
-}
-
 /// The write barrier at the heap level: a reference moved from an object
 /// the marker has not scanned to one it already scanned survives.
 #[test]

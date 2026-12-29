@@ -1050,22 +1050,6 @@ impl PropertyMap {
         }
     }
 
-    /// Drop backing keys and values of a dead dictionary together. A
-    /// sparse hash index must also be empty before a large table drops.
-    #[inline]
-    pub(crate) fn release_part(&mut self, count: usize) -> bool {
-        let ReprMut::Dict(d) = self.repr.get_mut(dict!(self)) else { return false };
-        if d.entries.is_empty() || (d.entries.len() <= count && d.index.capacity() <= count * 2) {
-            return false;
-        }
-        let Dict { entries, index, .. } = &mut **d;
-        let keep = entries.len().saturating_sub(count);
-        for (key, _) in entries.drain(keep..).flatten() {
-            index.remove(&key);
-        }
-        true
-    }
-
     /// Give the storage of a dead object back for reuse (the map is left
     /// empty).
     pub fn recycle(&mut self) {
@@ -1205,28 +1189,13 @@ impl PropertyMap {
         }
     }
 
-    /// Number of backing slots, including deleted dictionary entries. The
-    /// collector budgets these even when they have no value left to visit.
-    #[inline]
-    pub(crate) fn value_slots(&self) -> usize {
-        match self.repr.get(dict!(self)) {
-            Repr::Shaped(_) => self.values.len(),
-            Repr::Dict(d) => d.entries.len(),
-        }
-    }
-
     /// Visit every property value (insertion order).
     #[inline]
-    pub fn for_each_value(&self, f: impl FnMut(&Property)) {
-        self.visit_values(0..self.value_slots(), f);
-    }
-
-    #[inline]
-    pub(crate) fn visit_values(&self, range: std::ops::Range<usize>, mut f: impl FnMut(&Property)) {
+    pub fn for_each_value(&self, mut f: impl FnMut(&Property)) {
         match self.repr.get(dict!(self)) {
-            Repr::Shaped(_) => self.values[range].iter().for_each(f),
+            Repr::Shaped(_) => self.values.iter().for_each(f),
             Repr::Dict(d) => {
-                for (_, p) in d.entries[range].iter().flatten() {
+                for (_, p) in d.entries.iter().flatten() {
                     f(p);
                 }
             }
@@ -1246,13 +1215,13 @@ impl PropertyMap {
         }
     }
 
-    /// Visit one range of backing slots. Accessor getter and setter
-    /// references are objects, so string sharing leaves them alone.
-    pub(crate) fn compact_values(&mut self, range: std::ops::Range<usize>, f: &mut dyn FnMut(&mut crate::value::Value)) {
+    /// Idle compaction: visit every stored property value mutably (the
+    /// values of accessors are not visited).
+    pub(crate) fn compact_values(&mut self, f: &mut dyn FnMut(&mut crate::value::Value)) {
         match self.repr.get_mut(dict!(self)) {
-            ReprMut::Shaped(_) => self.values[range].iter_mut().for_each(|p| f(&mut p.value)),
+            ReprMut::Shaped(_) => self.values.iter_mut().for_each(|p| f(&mut p.value)),
             ReprMut::Dict(d) => {
-                for (_, p) in d.entries[range].iter_mut().flatten() {
+                for (_, p) in d.entries.iter_mut().flatten() {
                     f(&mut p.value);
                 }
             }

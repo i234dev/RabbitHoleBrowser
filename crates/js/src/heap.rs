@@ -646,56 +646,6 @@ impl MapData {
         let cap = (w * 2).next_power_of_two().max(8);
         self.rebuild(cap);
     }
-    /// Unpin a collector cursor without running a full table rebuild in
-    /// the last slice. A later insertion or deletion may compact a sparse
-    /// ordered Map as usual.
-    fn end_gc_iteration(&mut self) {
-        self.iterators = self.iterators.saturating_sub(1);
-    }
-
-    /// Weak collections have no observable insertion order. Walking
-    /// backwards lets us fill a hole from the already inspected tail,
-    /// updating the hash index before the program runs again. Entries
-    /// appended between slices are live for this cycle.
-    fn sweep_weak(&mut self, range: std::ops::Range<usize>, marks: &[u8]) {
-        for i in range.rev() {
-            if let Some((key, _)) = &self.entries[i] {
-                if !key.as_object().is_some_and(|id| marks.get(id.0 as usize) == Some(&WHITE)) {
-                    continue;
-                }
-                let (_, slot) = self.find(key, self.hashes[i]).expect("indexed weak key");
-                self.table[slot] = SLOT_DELETED;
-                self.table_deleted += 1;
-                self.entries[i] = None;
-                self.live -= 1;
-            }
-            if self.iterators != 1 {
-                continue;
-            }
-            let last = self.entries.len() - 1;
-            if let Some((key, _)) = &self.entries[last] {
-                let (_, slot) = self.find(key, self.hashes[last]).expect("indexed weak tail");
-                self.table[slot] = i as u32;
-            }
-            self.entries.swap_remove(i);
-            self.hashes.swap_remove(i);
-        }
-    }
-
-    fn trim_weak(&mut self) {
-        let n = self.entries.len();
-        if self.iterators != 0 || self.entries.capacity() <= n * 2 + 16 {
-            return;
-        }
-        self.entries.shrink_to(n * 2);
-        self.hashes.shrink_to(n * 2);
-        // Rebuild here only if the entire remainder fits in one part.
-        if n <= WEAK_PART {
-            self.table = Vec::new();
-            self.rebuild((n * 2).next_power_of_two().max(8));
-        }
-    }
-
     /// A copy without deleted entries or iteration state.
     pub fn snapshot(&self) -> MapData {
         let mut d = MapData::default();
@@ -1276,51 +1226,6 @@ fn class_name_of(tag: u16) -> Option<&'static str> {
     CLASS_NAMES.read().unwrap_or_else(|e| e.into_inner()).get(tag as usize - 1).copied()
 }
 
-/// Do not let a single dead array, dictionary or map run all its value
-/// destructors in one step. The dead object is detached before yielding.
-const DROP_PART: usize = 128;
-
-impl Object {
-    fn release_payload(&mut self, budget: &mut GcBudget) -> bool {
-        #[inline]
-        fn release<T>(values: &mut Vec<T>) -> bool {
-            if values.len() <= DROP_PART {
-                return false;
-            }
-            values.truncate(values.len() - DROP_PART);
-            true
-        }
-
-        loop {
-            let more = self.props.release_part(DROP_PART) || match &mut self.kind {
-                ObjectKind::Array { elements, .. } => release(elements),
-                ObjectKind::Native(n) => release(&mut n.captures),
-                ObjectKind::Bound(b) => release(&mut b.args),
-                ObjectKind::Map(m) | ObjectKind::Set(m) | ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m) => release(&mut m.entries),
-                ObjectKind::Generator(g) => {
-                    if g.queue.len() > DROP_PART {
-                        g.queue.truncate(g.queue.len() - DROP_PART);
-                        true
-                    } else {
-                        g.frame.as_mut().and_then(|fr| fr.extra.as_mut()).is_some_and(|e| release(&mut e.saved))
-                    }
-                }
-                ObjectKind::Promise(p) => release(&mut p.fulfill_reactions) || release(&mut p.reject_reactions),
-                ObjectKind::Slots(d) => release(&mut d.values) || release(&mut d.list),
-                ObjectKind::ForInIterator(it) => release(&mut it.keys),
-                _ => false,
-            };
-            if !more {
-                self.props.recycle();
-                return true;
-            }
-            if budget.spend(DROP_PART / 8) || budget.exhausted() {
-                return false;
-            }
-        }
-    }
-}
-
 /// State of a `for-in` enumeration.
 #[derive(Debug)]
 pub struct ForInState {
@@ -1364,18 +1269,9 @@ const GREY: u8 = 1;
 const BLACK_WEAK: u8 = 2;
 /// Scanned (or allocated during the cycle): nothing left to do.
 pub(crate) const BLACK: u8 = 3;
-/// An empty slot. The sweep skips it without reading the object table
-/// and allocation changes its colour when the id becomes live again.
+/// An empty slot (on the free list when the cycle started): the sweep
+/// skips it without reading the slot.
 const FREE: u8 = 4;
-
-const WEAK_PART: usize = 128;
-
-#[derive(Default)]
-struct WeakWalk {
-    index: usize,
-    /// Exclusive upper bound of the remaining entries in a pinned map.
-    before: Option<usize>,
-}
 
 /// Where the incremental collector is (see [`Heap::start_cycle`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1409,13 +1305,6 @@ impl GcBudget {
     pub fn until(deadline: std::time::Instant) -> GcBudget {
         GcBudget { units: Self::CHECK, deadline: Some(deadline) }
     }
-    /// Check at phase boundaries as well as inside long loops. A root
-    /// snapshot or the preceding phase may have used the whole slice.
-    #[inline]
-    pub(crate) fn exhausted(&self) -> bool {
-        self.units == 0 || self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
-    }
-
     /// Spend `n` units; `true` when the budget is exhausted.
     #[inline]
     fn spend(&mut self, n: usize) -> bool {
@@ -1433,9 +1322,13 @@ impl GcBudget {
     }
 }
 
-/// An ordinary table growth step leaves at least half the allocation
-/// allowance for incremental work, even on a small device.
-const MAX_GROW_BYTES: usize = crate::realm::GC_EMERGENCY_BYTES / 2;
+/// Garbage collected arena with an incremental mark-and-sweep collector.
+///
+/// The largest single growth step of the object table, in bytes: the table
+/// grows by half until half of it would pass this, then by this much (a
+/// 200 MB table is reached in a few steps, and no step leaves more than
+/// 64 MB of the new block unused).
+const MAX_GROW_BYTES: usize = 64 << 20;
 
 /// Slots to add to a table (of `slot_bytes` a slot) holding `cap`: half as
 /// many again, at least 1024, at most [`MAX_GROW_BYTES`] worth.
@@ -1447,7 +1340,7 @@ fn grow_step(cap: usize, slot_bytes: usize) -> usize {
 /// in steps ([`Heap::mark_step`]) interleaved with the program, then sweeps
 /// in steps ([`Heap::sweep_step`]). Marking is snapshot-at-the-beginning:
 /// everything reachable when the cycle started, plus everything allocated
-/// since (black or outside the remaining sweep), survives. Every change
+/// since (allocated black), survives it. That holds because every change
 /// to an object goes through [`Heap::get_mut`] / [`Heap::try_get_mut`]
 /// (or native code that checks [`Heap::marking`] and takes those paths
 /// while it is set), whose write barrier scans an unscanned object before
@@ -1456,8 +1349,7 @@ fn grow_step(cap: usize, slot_bytes: usize) -> usize {
 /// `collections` moves), so ids stay unique within a cycle.
 pub struct Heap {
     objects: Vec<Option<Object>>,
-    /// Descending. Allocate at the back and trim at the front.
-    free: std::collections::VecDeque<u32>,
+    free: Vec<u32>,
     marks: Vec<u8>,
     /// A trim ([`Heap::shrink_slots`], [`Heap::trim_slots`]) was asked for
     /// while a cycle was running and has not happened yet.
@@ -1467,26 +1359,18 @@ pub struct Heap {
     pub(crate) marking: bool,
     phase: GcPhase,
     grey: Vec<u32>,
-    /// Snapshot roots, activated weak realms and values waiting on a key.
-    pending_roots: Vec<std::vec::IntoIter<ObjectId>>,
-    /// Grey object suspended inside a variable-length field.
-    tracing: Option<(u32, usize)>,
     /// Weak collections scanned by the marker (ephemeron pass).
     weak: Vec<u32>,
-    weak_walk: WeakWalk,
-    /// A growing tree keeps inserting and disposing of pending keys
-    /// incremental too, including a long chain of keys in reverse order.
-    ephemerons: std::collections::BTreeMap<u32, Vec<ObjectId>>,
+    /// Ephemeron values waiting for their (unmarked) key, by key, as of
+    /// the last ephemeron pass: scanning the key shades them, so a chain
+    /// key -> value -> key ... is marked in one pass instead of one link
+    /// per pass.
+    ephemerons: std::collections::HashMap<u32, Vec<u32>, crate::value::FxBuild>,
     /// Sweep position and end (the table length when marking finished).
     sweep_at: usize,
     sweep_end: usize,
-    /// Private until the collection generation advances. During merging
-    /// the first part holds pending new holes, the suffix is the result.
-    swept: std::collections::VecDeque<u32>,
-    sweep_freed: usize,
-    merged: usize,
-    /// At most one dead object with values still to release.
-    dropping: Option<Box<Object>>,
+    /// Slots freed by the running sweep (reused once it finishes).
+    swept: Vec<u32>,
     pub allocated_since_gc: usize,
     pub live_count: usize,
     /// Objects allocated since the heap was made (pacing).
@@ -1517,6 +1401,35 @@ fn is_weak_kind(k: &ObjectKind) -> bool {
     matches!(k, ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_))
 }
 
+/// Add the slots a sweep freed (`swept`, ascending) to the free list
+/// (`free`, descending: `pop` takes the lowest), keeping it descending.
+fn merge_free(free: &mut Vec<u32>, swept: &mut Vec<u32>) {
+    if swept.is_empty() {
+        return;
+    }
+    // Usually all of `free` lies above the new slots (a collection ends
+    // after the allocator took the low ones): append the new ones lowest last.
+    if free.last().is_none_or(|&lowest_old| lowest_old > *swept.last().unwrap()) {
+        free.extend(swept.drain(..).rev());
+        return;
+    }
+    let mut merged = Vec::with_capacity(free.len() + swept.len());
+    let (mut a, mut b) = (0, swept.len());
+    while a < free.len() && b > 0 {
+        if free[a] > swept[b - 1] {
+            merged.push(free[a]);
+            a += 1;
+        } else {
+            merged.push(swept[b - 1]);
+            b -= 1;
+        }
+    }
+    merged.extend_from_slice(&free[a..]);
+    merged.extend(swept[..b].iter().rev());
+    swept.clear();
+    *free = merged;
+}
+
 /// Grey `id` if it is white (allocated-black and out-of-range ids are left).
 #[inline(always)]
 fn shade(marks: &mut [u8], grey: &mut Vec<u32>, id: ObjectId) {
@@ -1544,23 +1457,17 @@ impl Heap {
     pub fn new() -> Heap {
         Heap {
             objects: Vec::with_capacity(1024),
-            free: Default::default(),
+            free: Vec::new(),
             marks: Vec::new(),
             trim_pending: false,
             marking: false,
             phase: GcPhase::Idle,
             grey: Vec::new(),
-            pending_roots: Vec::new(),
-            tracing: None,
             weak: Vec::new(),
-            weak_walk: WeakWalk::default(),
             ephemerons: Default::default(),
             sweep_at: 0,
             sweep_end: 0,
-            swept: Default::default(),
-            sweep_freed: 0,
-            merged: 0,
-            dropping: None,
+            swept: Vec::new(),
             allocated_since_gc: 0,
             live_count: 0,
             allocated_total: 0,
@@ -1598,9 +1505,8 @@ impl Heap {
         self.allocated_since_gc += 1;
         self.allocated_total += 1;
         self.live_count += 1;
-        let i = if let Some(i) = self.free.pop_back() {
+        let i = if let Some(i) = self.free.pop() {
             self.objects[i as usize] = Some(obj);
-            self.marks[i as usize] = WHITE;
             i
         } else {
             if self.objects.len() == self.objects.capacity() {
@@ -1609,11 +1515,8 @@ impl Heap {
             self.objects.push(Some(obj));
             (self.objects.len() - 1) as u32
         };
-        // The sweep has already prepared earlier slots for the next
-        // cycle. New slots past its end are outside this collection.
-        let index = i as usize;
-        if self.marking || (self.phase == GcPhase::Sweeping && (self.sweep_at..self.sweep_end).contains(&index)) {
-            self.alloc_black(index);
+        if self.phase != GcPhase::Idle {
+            self.alloc_black(i as usize);
         }
         ObjectId(i)
     }
@@ -1678,7 +1581,7 @@ impl Heap {
     /// caller must verify that the slot has not been reused first.
     pub fn upgrade_weak(&mut self, id: ObjectId) -> Option<Value> {
         self.try_get(id)?;
-        if self.phase == GcPhase::Sweeping && self.unswept_white(id.0 as usize) {
+        if self.phase == GcPhase::Sweeping && self.marks.get(id.0 as usize) == Some(&WHITE) {
             return None;
         }
         let value = Value::Object(id);
@@ -1704,16 +1607,21 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn barrier_slow(&mut self, i: usize) {
-        let Heap { objects, marks, grey, .. } = self;
+        let Heap { objects, marks, grey, weak, .. } = self;
         if marks[i] == BLACK_WEAK {
             return;
         }
         let Some(obj) = objects[i].as_ref() else { return };
-        // WeakMap.set and delete shade the previous entry separately.
-        // A paused scan has already protected its prefix.
-        let from = self.tracing.filter(|(id, _)| *id as usize == i).map_or(0, |(_, at)| at);
-        visit_refs_part(obj, &mut TraceWindow::new(from, usize::MAX), &mut |id| shade(marks, grey, id));
-        self.scanned(i);
+        visit_refs(obj, &mut |id| shade(marks, grey, id));
+        if is_weak_kind(&obj.kind) {
+            // Its entries wait for the ephemeron pass; values it is about
+            // to lose are shaded by `WeakMap.prototype.set` / `delete`
+            // (see `Heap::shade_value`).
+            marks[i] = BLACK_WEAK;
+            weak.push(i as u32);
+        } else {
+            marks[i] = BLACK;
+        }
     }
 
     /// While marking: keep `v` for this cycle. For values about to be
@@ -1731,7 +1639,7 @@ impl Heap {
     /// Objects in use. A sweep under way has emptied the slots it freed but
     /// only takes them off `live_count` when it ends, so they are not counted.
     pub fn live_objects(&self) -> usize {
-        self.live_count.saturating_sub(self.sweep_freed)
+        self.live_count.saturating_sub(self.swept.len())
     }
 
     pub fn len(&self) -> usize {
@@ -1756,20 +1664,8 @@ impl Heap {
         self.phase = GcPhase::Idle;
         self.grey = Vec::new();
         self.weak = Vec::new();
-        let mut budget = GcBudget::until(deadline);
-        if !self.resume_drop(&mut budget) {
-            return true;
-        }
-        while self.ephemerons.pop_first().is_some() {
-            if budget.spend(1) {
-                return true;
-            }
-        }
-        self.pending_roots = Vec::new();
-        self.tracing = None;
-        self.swept = Default::default();
-        self.sweep_freed = 0;
-        self.merged = 0;
+        self.ephemerons = Default::default();
+        self.swept = Vec::new();
         while !self.objects.is_empty() {
             let keep = self.objects.len().saturating_sub(DRAIN_CHUNK);
             self.objects.truncate(keep);
@@ -1785,79 +1681,74 @@ impl Heap {
         if self.objects.is_empty() {
             self.objects = Vec::new();
             self.marks = Vec::new();
-            self.free = Default::default();
+            self.free = Vec::new();
             self.live_count = 0;
             return false;
         }
         true
     }
 
-    /// Drop the empty tail and give back all spare capacity (explicit
-    /// memory trim). The host uses `trim_step` between tasks.
+    /// Drop the empty slots at the end of the object table and give the
+    /// spare capacity back (call between collections, from the host's
+    /// idle/trim path).
     pub fn shrink_slots(&mut self) {
-        self.trim_step(true, &mut GcBudget::unlimited());
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+            self.trim_pending = true;
+            return;
+        }
+        self.trim_pending = false;
+        while matches!(self.objects.last(), Some(None)) {
+            self.objects.pop();
+        }
+        let n = self.objects.len();
+        self.free.retain(|&i| (i as usize) < n);
+        self.free.shrink_to_fit();
+        self.swept = Vec::new();
+        self.grey = Vec::new();
+        self.weak = Vec::new();
+        self.objects.shrink_to_fit();
+        self.marks.truncate(n);
+        self.marks.shrink_to_fit();
     }
 
-    /// A trim was interrupted or refused during a cycle.
+    /// A trim was refused (a cycle was running) and is still owed: the host
+    /// retries it from its idle path.
     pub fn trim_pending(&self) -> bool {
         self.trim_pending
     }
 
-    /// Keep a little spare capacity after an ordinary collection.
-    /// Returns the bytes of table capacity released.
+    /// Drop the empty slots at the end of the object table and give back
+    /// the capacity beyond an eighth over what is left (the table doubles
+    /// when it grows, so a load-time peak of garbage would otherwise set
+    /// its size for good). Call between collections, at an idle point.
+    /// Slot numbers never change, so object ids stay valid. Returns the
+    /// bytes of table capacity released.
     pub fn trim_slots(&mut self) -> usize {
-        let before = self.objects.capacity();
-        self.trim_step(false, &mut GcBudget::unlimited());
-        before.saturating_sub(self.objects.capacity()) * SLOT_BYTES
-    }
-
-    /// Remove slots and their free-list entries together. If the program
-    /// fills a low hole or grows the table after a yield, the next call
-    /// checks the new tail. No object id moves.
-    pub(crate) fn trim_step(&mut self, exact: bool, budget: &mut GcBudget) -> bool {
-        self.trim_pending = true;
-        if self.phase != GcPhase::Idle || budget.exhausted() {
-            return false;
-        }
-        let mut removed = 0usize;
-        while matches!(self.objects.last(), Some(None)) {
-            self.objects.pop();
-            self.marks.truncate(self.objects.len());
-            let slot = self.free.pop_front();
-            debug_assert_eq!(slot, Some(self.objects.len() as u32));
-            removed += 1;
-            if removed % 16 == 0 && budget.spend(1) {
-                return false;
-            }
-        }
-        let n = self.objects.len();
-        let keep = if exact { n } else { n + n / 8 };
-        let limit = if exact { n } else { keep + keep / 8 };
-        if self.objects.capacity() > limit {
-            self.objects.shrink_to(keep);
-            if budget.exhausted() {
-                return false;
-            }
-        }
-        if self.marks.capacity() > limit {
-            self.marks.shrink_to(keep);
-            if budget.exhausted() {
-                return false;
-            }
-        }
-        if exact {
-            self.free.shrink_to_fit();
-            self.grey = Vec::new();
-            self.weak = Vec::new();
-            self.pending_roots = Vec::new();
-        } else if self.free.capacity() > 2 * self.free.len() + 1024 {
-            self.free.shrink_to(self.free.len() + self.free.len() / 8);
-        }
-        if exact || self.swept.capacity() > 2 * n + 1024 {
-            self.swept = Default::default();
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+            self.trim_pending = true;
+            return 0;
         }
         self.trim_pending = false;
-        true
+        let before = self.objects.capacity();
+        while matches!(self.objects.last(), Some(None)) {
+            self.objects.pop();
+        }
+        let n = self.objects.len();
+        // `free` is descending: the slots past the new end come first.
+        let cut = self.free.partition_point(|&i| i as usize >= n);
+        self.free.drain(..cut);
+        let keep = n + n / 8;
+        if self.objects.capacity() > keep + keep / 8 {
+            self.objects.shrink_to(keep);
+        }
+        self.marks.truncate(n);
+        if self.marks.capacity() > keep + keep / 8 {
+            self.marks.shrink_to(keep);
+        }
+        if self.free.capacity() > 2 * self.free.len() + 1024 {
+            self.free.shrink_to(self.free.len() + self.free.len() / 8);
+        }
+        before.saturating_sub(self.objects.capacity()) * SLOT_BYTES
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1872,218 +1763,27 @@ impl Heap {
     /// allocated from now on) survives it. Finishes a cycle in progress
     /// first.
     pub fn start_cycle(&mut self, roots: &[ObjectId]) {
-        self.begin_cycle();
-        for &id in roots {
-            shade(&mut self.marks, &mut self.grey, id);
-        }
-    }
-
-    /// The realm has already made an independent copy of the roots.
-    pub(crate) fn start_snapshot(&mut self, roots: Vec<ObjectId>) {
-        self.begin_cycle();
-        self.pending_roots.push(roots.into_iter());
-    }
-
-    fn begin_cycle(&mut self) {
         if self.phase != GcPhase::Idle {
             self.finish_cycle();
         }
-        // The previous sweep reset survivors and recorded every hole.
-        // Only slots appended since then need fresh mark bytes.
-        self.marks.reserve_exact(self.objects.len().saturating_sub(self.marks.len()));
+        self.marks.clear();
+        // Exactly the table's length (a plain `resize` would double).
+        self.marks.reserve_exact(self.objects.len().saturating_sub(self.marks.capacity()));
         self.marks.resize(self.objects.len(), WHITE);
+        for &f in &self.free {
+            self.marks[f as usize] = FREE;
+        }
         self.grey.clear();
-        debug_assert!(self.weak.is_empty() && self.ephemerons.is_empty());
-        self.weak_walk = WeakWalk::default();
-        debug_assert!(self.pending_roots.is_empty() && self.tracing.is_none());
+        self.weak.clear();
+        self.ephemerons.clear();
+        for &r in roots {
+            if self.objects.get(r.0 as usize).is_some_and(|o| o.is_some()) {
+                shade(&mut self.marks, &mut self.grey, r);
+            }
+        }
         self.allocated_since_gc = 0;
         self.phase = GcPhase::Marking;
         self.marking = true;
-    }
-
-    /// Called once for every object the marker or the pre-write barrier
-    /// finishes. A function reached by the barrier also keeps its realm.
-    fn scanned(&mut self, i: usize) {
-        let obj = self.objects[i].as_ref().unwrap();
-        if !self.weak_realms.is_empty() {
-            let r = match &obj.kind {
-                ObjectKind::Function(c) => c.code.realm.get() as usize,
-                ObjectKind::Native(nf) => nf.realm as usize,
-                _ => usize::MAX,
-            };
-            if let Some(roots) = self.weak_realms.get_mut(r).and_then(Option::take) {
-                self.pending_roots.push(roots.into_iter());
-            }
-        }
-        if !self.ephemerons.is_empty() {
-            if let Some(values) = self.ephemerons.remove(&(i as u32)) {
-                if values.len() == 1 {
-                    shade(&mut self.marks, &mut self.grey, values[0]);
-                } else {
-                    self.pending_roots.push(values.into_iter());
-                }
-            }
-        }
-        if is_weak_kind(&obj.kind) {
-            self.marks[i] = BLACK_WEAK;
-            self.weak.push(i as u32);
-        } else {
-            self.marks[i] = BLACK;
-        }
-    }
-
-    /// The snapshot itself is atomic. Only its owned ids cross slices.
-    fn shade_roots(&mut self, budget: &mut GcBudget) -> bool {
-        while let Some(roots) = self.pending_roots.last_mut() {
-            let n = TRACE_PART.min(roots.len());
-            for id in roots.by_ref().take(n) {
-                shade(&mut self.marks, &mut self.grey, id);
-            }
-            if roots.len() == 0 {
-                self.pending_roots.pop();
-            }
-            let work = (n / 16).max(usize::from(!self.pending_roots.is_empty()));
-            if budget.spend(work) || (n == TRACE_PART && budget.exhausted()) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn trace_grey(&mut self, i: usize, mut from: usize, budget: &mut GcBudget) -> bool {
-        // A pre-write barrier since the last slice traced the old contents
-        // in full. The saved position then has no meaning in the new ones.
-        if self.marks[i] != GREY {
-            return !budget.spend(1);
-        }
-        let Some(obj) = self.objects[i].as_ref() else {
-            self.marks[i] = BLACK;
-            return !budget.spend(1);
-        };
-        loop {
-            let mut part = TraceWindow::new(from, TRACE_PART);
-            let mut edges = 1usize;
-            visit_refs_part(obj, &mut part, &mut |id| {
-                edges += 1;
-                shade(&mut self.marks, &mut self.grey, id)
-            });
-            let work = 1 + edges.max(TRACE_PART - part.left) / 16;
-            if !part.more {
-                self.scanned(i);
-                return !budget.spend(work);
-            }
-            from += TRACE_PART;
-            if budget.spend(work) || budget.exhausted() {
-                self.tracing = Some((i as u32, from));
-                return false;
-            }
-        }
-    }
-
-    /// Keep a short prefetch queue. On a yield only the id and offset of
-    /// the partially traced object survive, plus the grey ids on the stack.
-    fn drain_grey(&mut self, budget: &mut GcBudget) -> bool {
-        if let Some((id, from)) = self.tracing.take() {
-            if !self.trace_grey(id as usize, from, budget) {
-                return false;
-            }
-        }
-        const QUEUE: usize = 16;
-        const QUEUE_PARTS: usize = 8;
-        let mut queue = [0u32; QUEUE];
-        let (mut head, mut len) = (0usize, 0usize);
-        loop {
-            while len < QUEUE {
-                let Some(j) = self.grey.pop() else { break };
-                let slot: *const Option<Object> = &self.objects[j as usize];
-                crate::alloc::prefetch(slot);
-                crate::alloc::prefetch((slot as *const u8).wrapping_add(64));
-                queue[(head + len) % QUEUE] = j;
-                len += 1;
-            }
-            if len == 0 {
-                return true;
-            }
-            if len > QUEUE_PARTS {
-                if let Some(o) = &self.objects[queue[(head + QUEUE_PARTS) % QUEUE] as usize] {
-                    o.prefetch_parts();
-                }
-            }
-            let i = queue[head] as usize;
-            head = (head + 1) % QUEUE;
-            len -= 1;
-            if !self.trace_grey(i, 0, budget) {
-                for k in 0..len {
-                    self.grey.push(queue[(head + k) % QUEUE]);
-                }
-                return false;
-            }
-        }
-    }
-
-    /// Scan weak collections once in each phase. During marking, values
-    /// with a white key wait for `scanned` to activate them. A key that
-    /// was already grey or black keeps its value immediately. Weak sets
-    /// have no separate value. Sweeping runs before any mark is reset.
-    fn visit_weak(&mut self, budget: &mut GcBudget) -> bool {
-        while let Some(&id) = self.weak.get(self.weak_walk.index) {
-            let mut work = 1;
-            let mut more = false;
-            if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = &mut self.objects[id as usize] {
-                // Use MapData's iterator pin to prevent a script's delete
-                // or rehash from shifting the entries before our cursor.
-                let end = match self.weak_walk.before {
-                    Some(end) => end.min(m.entries.len()),
-                    None => {
-                        m.iteration_started();
-                        m.entries.len()
-                    }
-                };
-                let begin = end.saturating_sub(WEAK_PART);
-                work += (end - begin) / 4;
-                if self.marking {
-                    for (key, value) in m.entries[begin..end].iter().flatten() {
-                        let Some(vid) = value.as_object() else { continue };
-                        if self.marks.get(vid.0 as usize) != Some(&WHITE) {
-                            continue;
-                        }
-                        if let Some(kid) = key.as_object() {
-                            if kid == vid {
-                                continue;
-                            }
-                            match self.marks.get(kid.0 as usize).copied() {
-                                Some(WHITE) => {
-                                    self.ephemerons.entry(kid.0).or_default().push(vid);
-                                    continue;
-                                }
-                                None | Some(FREE) => continue,
-                                _ => {}
-                            }
-                        }
-                        shade(&mut self.marks, &mut self.grey, vid);
-                    }
-                } else {
-                    m.sweep_weak(begin..end, &self.marks);
-                }
-                more = begin != 0;
-                if more {
-                    self.weak_walk.before = Some(begin);
-                } else {
-                    m.end_gc_iteration();
-                    if !self.marking {
-                        m.trim_weak();
-                    }
-                }
-            }
-            if !more {
-                self.weak_walk.index += 1;
-                self.weak_walk.before = None;
-            }
-            if budget.spend(work) || (work > 1 && budget.exhausted()) {
-                return false;
-            }
-        }
-        true
     }
 
     /// Mark within `budget`; `true` once marking is complete (the cycle
@@ -2092,24 +1792,112 @@ impl Heap {
         if self.phase != GcPhase::Marking {
             return true;
         }
-        if budget.exhausted() {
-            return false;
-        }
+        // Objects taken from the grey stack wait in a short queue before
+        // being scanned: their slot is prefetched when they enter it and
+        // their parts (property storage, boxed kind) half-way through, so
+        // that the scan finds them loaded instead of missing the cache on
+        // each in turn.
+        const QUEUE: usize = 16;
+        const QUEUE_PARTS: usize = 8;
+        let mut queue = [0u32; QUEUE];
         loop {
-            if !self.shade_roots(budget) || !self.drain_grey(budget) {
-                return false;
+            {
+                let Heap { objects, marks, grey, weak, ephemerons, weak_realms, .. } = self;
+                let (mut head, mut len) = (0usize, 0usize);
+                loop {
+                    while len < QUEUE {
+                        let Some(j) = grey.pop() else { break };
+                        if marks[j as usize] != GREY {
+                            continue;
+                        }
+                        let slot: *const Option<Object> = &objects[j as usize];
+                        crate::alloc::prefetch(slot);
+                        crate::alloc::prefetch((slot as *const u8).wrapping_add(64));
+                        queue[(head + len) % QUEUE] = j;
+                        len += 1;
+                    }
+                    if len == 0 {
+                        break;
+                    }
+                    if len > QUEUE_PARTS {
+                        if let Some(o) = &objects[queue[(head + QUEUE_PARTS) % QUEUE] as usize] {
+                            o.prefetch_parts();
+                        }
+                    }
+                    let i = queue[head] as usize;
+                    head = (head + 1) % QUEUE;
+                    len -= 1;
+                    if marks[i] != GREY {
+                        continue;
+                    }
+                    if !ephemerons.is_empty() {
+                        if let Some(vs) = ephemerons.remove(&(i as u32)) {
+                            for v in vs {
+                                shade(marks, grey, ObjectId(v));
+                            }
+                        }
+                    }
+                    let Some(obj) = objects[i].as_ref() else {
+                        marks[i] = BLACK;
+                        continue;
+                    };
+                    let mut n = 1;
+                    visit_refs(obj, &mut |id| {
+                        n += 1;
+                        shade(marks, grey, id)
+                    });
+                    if !weak_realms.is_empty() {
+                        let r = match &obj.kind {
+                            ObjectKind::Function(c) => c.code.realm.get() as usize,
+                            ObjectKind::Native(nf) => nf.realm as usize,
+                            _ => usize::MAX,
+                        };
+                        if let Some(roots) = weak_realms.get_mut(r).and_then(Option::take) {
+                            for id in roots {
+                                shade(marks, grey, id);
+                            }
+                        }
+                    }
+                    if is_weak_kind(&obj.kind) {
+                        marks[i] = BLACK_WEAK;
+                        weak.push(i as u32);
+                    } else {
+                        marks[i] = BLACK;
+                    }
+                    if budget.spend(1 + n / 16) {
+                        // The queued objects are still grey: back to the stack.
+                        for k in 0..len {
+                            grey.push(queue[(head + k) % QUEUE]);
+                        }
+                        return false;
+                    }
+                }
             }
-            if !self.pending_roots.is_empty() {
-                continue;
+            // WeakMap / WeakSet entries whose key is reachable keep their
+            // value (which may make more keys reachable): repeat until
+            // nothing new is marked.
+            let Heap { objects, marks, grey, weak, ephemerons, .. } = self;
+            ephemerons.clear();
+            for &w in weak.iter() {
+                if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = &objects[w as usize] {
+                    for (k, v) in m.entries.iter().flatten() {
+                        if let Some(vid) = v.as_object() {
+                            if marks.get(vid.0 as usize).is_some_and(|&m| m != WHITE) {
+                                continue;
+                            }
+                            match k.as_object().map(|kid| (kid, marks.get(kid.0 as usize).copied())) {
+                                Some((kid, Some(WHITE))) => ephemerons.entry(kid.0).or_default().push(vid.0),
+                                Some((_, None)) => {}
+                                _ => shade(marks, grey, vid),
+                            }
+                        }
+                    }
+                }
             }
-            if !self.visit_weak(budget) {
-                return false;
-            }
-            if self.grey.is_empty() {
+            if grey.is_empty() {
                 break;
             }
         }
-        self.weak_walk = WeakWalk::default();
         self.marking = false;
         self.phase = GcPhase::Sweeping;
         // Weak realms whose functions were not reached.
@@ -2121,54 +1909,7 @@ impl Heap {
         self.weak_realms.clear();
         self.sweep_at = 0;
         self.sweep_end = self.objects.len();
-        debug_assert!(self.swept.is_empty() && self.sweep_freed == 0 && self.merged == 0);
-        true
-    }
-
-    /// Old and newly freed slots are both descending. Merge their high
-    /// ends into the back of `swept`, leaving low old slots available to
-    /// allocations between slices. The merged suffix remains private
-    /// until the collection counter invalidates cached ids.
-    fn merge_step(&mut self, budget: &mut GcBudget) -> bool {
-        if self.swept.is_empty() {
-            return true;
-        }
-        if self.merged != 0 || !self.free.is_empty() {
-            while self.merged < self.swept.len() || !self.free.is_empty() {
-                let slot = if self.merged == self.swept.len() || self.free.front() > self.swept.front() {
-                    self.free.pop_front().unwrap()
-                } else {
-                    self.swept.pop_front().unwrap()
-                };
-                self.swept.push_back(slot);
-                self.merged += 1;
-                if self.merged % 16 == 0 && budget.spend(1) {
-                    return false;
-                }
-            }
-        }
-        std::mem::swap(&mut self.free, &mut self.swept);
-        self.merged = 0;
-        true
-    }
-
-    /// During sweeping, marks behind the cursor already belong to the
-    /// next cycle. An object appended past the snapshot survives as well.
-    #[inline]
-    fn unswept_white(&self, i: usize) -> bool {
-        (self.sweep_at..self.sweep_end).contains(&i) && self.marks[i] == WHITE
-    }
-
-    fn resume_drop(&mut self, budget: &mut GcBudget) -> bool {
-        if let Some(dead) = self.dropping.as_mut() {
-            if !dead.release_payload(budget) {
-                return false;
-            }
-            self.dropping = None;
-            if budget.exhausted() {
-                return false;
-            }
-        }
+        self.swept.clear();
         true
     }
 
@@ -2180,28 +1921,9 @@ impl Heap {
             GcPhase::Marking => return false,
             GcPhase::Sweeping => {}
         }
-        if budget.exhausted() {
-            return false;
-        }
         let debug = std::env::var_os("RH_DEBUG_GC").is_some();
         #[cfg(feature = "jit")]
         let _defer = crate::jit::DeferCode::begin();
-        if !self.resume_drop(budget) {
-            return false;
-        }
-        // Unreached keys can no longer wake up. Drop pending lists in
-        // small batches before visiting weak entries with the final colours.
-        while self.ephemerons.pop_first().is_some() {
-            if budget.spend(1) {
-                return false;
-            }
-        }
-        if !self.weak.is_empty() {
-            if !self.visit_weak(budget) {
-                return false;
-            }
-            self.weak.clear();
-        }
         // Look-ahead (in slots) of the prefetches of what dead objects
         // own: freeing them reads their scattered parts, which would
         // otherwise each miss the cache in turn.
@@ -2210,13 +1932,14 @@ impl Heap {
         while self.sweep_at < self.sweep_end {
             let i = self.sweep_at;
             self.sweep_at += 1;
-            // The weak pass already removed dead keys. Only dead objects
-            // need their slot, even in a table with many empty slots.
+            // Only dead objects and scanned weak collections need their
+            // slot: the marks of live objects (allocated during the cycle
+            // included: they hold no unmarked keys) and of empty slots are
+            // enough. A heap that grew for documents now gone has many
+            // empty slots; reading them all would cost a cache miss each.
             match self.marks[i] {
-                FREE | BLACK | BLACK_WEAK => {
-                    if self.marks[i] != FREE {
-                        self.marks[i] = WHITE;
-                    }
+                FREE => continue,
+                BLACK => {
                     if budget.spend(1) {
                         return false;
                     }
@@ -2226,7 +1949,7 @@ impl Heap {
             }
             // The slots themselves, further ahead (the look-ahead above
             // reads them).
-            if self.marks.get(i + 2 * AHEAD).is_some_and(|&m| m == WHITE) {
+            if self.marks.get(i + 2 * AHEAD).is_some_and(|&m| m == WHITE || m == BLACK_WEAK) {
                 crate::alloc::prefetch(self.objects.as_ptr().wrapping_add(i + 2 * AHEAD));
             }
             if i + AHEAD < self.sweep_end && self.marks[i + AHEAD] == WHITE {
@@ -2246,9 +1969,9 @@ impl Heap {
                 // Unfinished iterators that die end their iteration.
                 if let Some(Object { kind: ObjectKind::MapIterator { target, index, .. }, .. }) = &self.objects[i] {
                     let t = target.0 as usize;
-                    if *index != MAP_ITER_DONE && !self.unswept_white(t) {
-                        if let Some(Object { kind: ObjectKind::Map(m) | ObjectKind::Set(m) | ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects.get_mut(t).and_then(Option::as_mut) {
-                            m.end_gc_iteration();
+                    if *index != MAP_ITER_DONE && self.marks.get(t).is_some_and(|&m| m != WHITE) {
+                        if let Some(Object { kind: ObjectKind::Map(m) | ObjectKind::Set(m) | ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects[t].as_mut() {
+                            m.iteration_ended();
                         }
                     }
                 }
@@ -2258,25 +1981,31 @@ impl Heap {
                     let keys: Vec<String> = o.props.iter().take(6).map(|(k, _)| format!("{k:?}")).collect();
                     FREED_INFO.with(|m| m.borrow_mut().insert(i as u32, format!("{} {:?} props={:?}", o.kind.name(), o.class_name(), keys)));
                 }
-                self.marks[i] = FREE;
-                self.swept.push_front(i as u32);
-                self.sweep_freed += 1;
-                if !slot.as_mut().unwrap().release_payload(budget) {
-                    self.dropping = slot.take().map(Box::new);
-                    return false;
+                if let Some(o) = slot.as_mut() {
+                    o.props.recycle();
                 }
                 *slot = None;
+                self.swept.push(i as u32);
+            } else if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects[i].as_mut() {
+                // Entries whose key is unreachable go with it.
+                let marks = &self.marks;
+                let dead: Vec<Value> = m.entries.iter().flatten().filter(|(k, _)| k.as_object().is_some_and(|o| marks.get(o.0 as usize).is_some_and(|&c| c == WHITE))).map(|(k, _)| k.clone()).collect();
+                for k in &dead {
+                    m.delete(k);
+                }
             }
             if budget.spend(1) {
                 return false;
             }
         }
-        if budget.exhausted() || !self.merge_step(budget) {
-            return false;
-        }
-        let freed = std::mem::take(&mut self.sweep_freed);
+        let freed = self.swept.len();
         self.live_count -= freed;
         self.last_freed = freed;
+        // Reuse low slots first: `free` is kept in descending order, so that
+        // `pop` takes the lowest. The slots that stay used are then the
+        // low ones and the table's tail empties, where it can be trimmed
+        // (see [`Heap::trim_slots`]).
+        merge_free(&mut self.free, &mut self.swept);
         self.collections = self.collections.saturating_add(1);
         self.gc_cycles = self.gc_cycles.wrapping_add(1);
         self.phase = GcPhase::Idle;
@@ -2312,54 +2041,26 @@ impl Heap {
 
 }
 
-/// Number of backing slots between time checks inside a single object.
-/// Count holes and non-object values too, even if none of them call `f`.
-const TRACE_PART: usize = 256;
-
-/// A window on the concatenation of an object's variable-length fields.
-/// A resumed visit can skip entire earlier fields in constant time. Fixed
-/// edges (prototype, parent scope, etc.) may be shaded again harmlessly.
-struct TraceWindow {
-    skip: usize,
-    left: usize,
-    more: bool,
-}
-
-impl TraceWindow {
-    fn new(skip: usize, left: usize) -> Self {
-        Self { skip, left, more: false }
-    }
-
-    #[inline]
-    fn take(&mut self, len: usize) -> std::ops::Range<usize> {
-        let start = self.skip.min(len);
-        self.skip -= start;
-        let count = self.left.min(len - start);
-        self.left -= count;
-        self.more |= start + count < len;
-        start..start + count
-    }
-}
-
 /// Call `f` with every object directly referenced by `obj` (strong
 /// references: the entries of weak collections are left out).
 #[inline]
 pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
-    visit_refs_part(obj, &mut TraceWindow::new(0, usize::MAX), f);
-}
-
-#[inline]
-fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(ObjectId)) {
     #[inline(always)]
     fn val(f: &mut impl FnMut(ObjectId), v: &Value) {
         if let Some(o) = v.as_object() {
             f(o);
         }
     }
+    #[inline(always)]
+    fn opt(f: &mut impl FnMut(ObjectId), v: &Option<Value>) {
+        if let Some(v) = v {
+            val(f, v);
+        }
+    }
     if let Some(p) = obj.proto {
         f(p);
     }
-    obj.props.visit_values(part.take(obj.props.value_slots()), |p| {
+    obj.props.for_each_value(|p| {
         val(f, &p.value);
         if let Some(o) = p.setter_object() {
             f(o);
@@ -2367,7 +2068,7 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
     });
     match &obj.kind {
         ObjectKind::Array { elements, .. } => {
-            for v in &elements[part.take(elements.len())] {
+            for v in elements {
                 val(f, v);
             }
         }
@@ -2386,14 +2087,14 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
             }
         }
         ObjectKind::Native(n) => {
-            for v in &n.captures[part.take(n.captures.len())] {
+            for v in &n.captures {
                 val(f, v);
             }
         }
         ObjectKind::Bound(b) => {
             f(b.target);
             val(f, &b.this);
-            for v in &b.args[part.take(b.args.len())] {
+            for v in &b.args {
                 val(f, v);
             }
         }
@@ -2401,12 +2102,12 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
             if let Some(p) = s.parent {
                 f(p);
             }
-            for v in &s.slots[part.take(s.slots.len())] {
+            for v in s.slots.iter() {
                 val(f, v);
             }
         }
         ObjectKind::Map(m) | ObjectKind::Set(m) => {
-            for (k, v) in m.entries[part.take(m.entries.len())].iter().flatten() {
+            for (k, v) in m.entries.iter().flatten() {
                 val(f, k);
                 val(f, v);
             }
@@ -2416,22 +2117,28 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
         ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_) => {}
         ObjectKind::Generator(g) => {
             if let Some(fr) = &g.frame {
-                visit_frame_part(fr, part, f);
+                visit_frame(fr, f);
             }
             if let Some(p) = g.promise {
                 f(p);
             }
-            for (_, v, p) in g.queue.range(part.take(g.queue.len())) {
+            for (_, v, p) in &g.queue {
                 val(f, v);
                 f(*p);
             }
         }
         ObjectKind::Promise(p) => {
             val(f, &p.value);
-            let fulfill = &p.fulfill_reactions[part.take(p.fulfill_reactions.len())];
-            let reject = &p.reject_reactions[part.take(p.reject_reactions.len())];
-            for r in fulfill.iter().chain(reject) {
-                visit_reaction(r, f);
+            for r in p.fulfill_reactions.iter().chain(p.reject_reactions.iter()) {
+                opt(f, &r.handler);
+                if let Some((a, b, c)) = &r.capability {
+                    val(f, a);
+                    val(f, b);
+                    val(f, c);
+                }
+                if let Some((_, v)) = &r.native {
+                    val(f, v);
+                }
             }
         }
         ObjectKind::TypedArray(t) | ObjectKind::DataView(t) => f(t.buffer),
@@ -2450,9 +2157,7 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
         ObjectKind::ModuleBinding { scope, .. } => f(*scope),
         ObjectKind::MappedArguments(m) => f(m.scope),
         ObjectKind::Slots(d) => {
-            let values = &d.values[part.take(d.values.len())];
-            let list = &d.list[part.take(d.list.len())];
-            for v in values.iter().chain(list) {
+            for v in d.values.iter().chain(d.list.iter()) {
                 val(f, v);
             }
         }
@@ -2462,10 +2167,6 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
 
 /// Objects referenced by a suspended frame (see [`trace_frame`]).
 pub fn visit_frame(fr: &Frame, f: &mut impl FnMut(ObjectId)) {
-    visit_frame_part(fr, &mut TraceWindow::new(0, usize::MAX), f);
-}
-
-fn visit_frame_part(fr: &Frame, part: &mut TraceWindow, f: &mut impl FnMut(ObjectId)) {
     let mut val = |v: &Value| {
         if let Some(o) = v.as_object() {
             f(o);
@@ -2485,7 +2186,7 @@ fn visit_frame_part(fr: &Frame, part: &mut TraceWindow, f: &mut impl FnMut(Objec
             val(&Value::Object(g));
         }
         val(&e.completion);
-        for v in &e.saved[part.take(e.saved.len())] {
+        for v in &e.saved {
             val(v);
         }
     }
@@ -2496,37 +2197,52 @@ pub fn trace_object(obj: &Object, out: &mut Vec<Value>) {
     visit_refs(obj, &mut |id| out.push(Value::Object(id)));
 }
 
-/// An asynchronous context is a strong edge of the reaction throughout
-/// its lifetime, both on a pending promise and in the job queue.
-#[inline]
-pub(crate) fn visit_reaction(r: &PromiseReaction, f: &mut impl FnMut(ObjectId)) {
-    let mut visit = |v: &Value| {
-        if let Some(id) = v.as_object() {
-            f(id);
-        }
-    };
-    if let Some(v) = &r.handler {
-        visit(v);
+fn push_val(out: &mut Vec<Value>, v: &Value) {
+    if v.is_object() {
+        out.push(v.clone());
     }
-    if let Some((a, b, c)) = &r.capability {
-        visit(a);
-        visit(b);
-        visit(c);
+}
+
+fn push_opt(out: &mut Vec<Value>, v: &Option<Value>) {
+    if let Some(v) = v {
+        push_val(out, v);
     }
-    if let Some((_, v)) = &r.native {
-        visit(v);
+}
+
+fn push_id(out: &mut Vec<Value>, id: Option<ObjectId>) {
+    if let Some(id) = id {
+        out.push(Value::Object(id));
     }
-    visit(&r.ctx);
 }
 
 pub fn trace_reaction(r: &PromiseReaction, out: &mut Vec<Value>) {
-    visit_reaction(r, &mut |id| out.push(Value::Object(id)));
+    push_opt(out, &r.handler);
+    if let Some((a, b, c)) = &r.capability {
+        push_val(out, a);
+        push_val(out, b);
+        push_val(out, c);
+    }
+    if let Some((_, v)) = &r.native {
+        push_val(out, v);
+    }
+    push_val(out, &r.ctx);
 }
 
-/// Active frames keep values on the realm stack. Suspended frames
-/// carry their own saved slots.
+/// Values referenced by a frame itself; the slots of an active frame are
+/// traced with the realm's value stack, those of a suspended one here.
 pub fn trace_frame(f: &Frame, out: &mut Vec<Value>) {
-    visit_frame(f, &mut |id| out.push(Value::Object(id)));
+    out.push(Value::Object(f.scope));
+    push_val(out, &f.this);
+    push_id(out, f.func);
+    push_val(out, &f.new_target);
+    if let Some(e) = &f.extra {
+        push_opt(out, &e.arguments_obj);
+        push_id(out, e.generator);
+        push_val(out, &e.completion);
+        for v in &e.saved {
+            push_val(out, v);
+        }
+    }
 }
 
 /// Slots dropped between two clock reads by [`Heap::drain_step`].
@@ -2716,262 +2432,15 @@ mod slot_tests {
     }
 
     #[test]
-    fn roots_can_wait_across_a_mutation_and_an_allocation() {
-        let mut heap = Heap::new();
-        let last = plain(&mut heap);
-        let roots: Vec<_> = (0..TRACE_PART * 3).map(|_| plain(&mut heap)).collect();
-        let tail = *roots.last().unwrap();
-        heap.get_mut(tail).proto = Some(last);
-        heap.start_snapshot(roots);
-        assert!(!heap.mark_step(&mut GcBudget::units(1)));
-        assert_eq!(heap.marks[tail.0 as usize], WHITE);
-        heap.get_mut(tail).proto = None;
-        let fresh = plain(&mut heap);
-        heap.finish_cycle();
-        assert!(heap.try_get(tail).is_some());
-        assert!(heap.try_get(last).is_some());
-        assert!(heap.try_get(fresh).is_some());
-        heap.collect(&[tail]);
-        assert!(heap.try_get(last).is_none());
-        assert!(heap.try_get(fresh).is_none());
-    }
-
-    #[test]
-    fn a_paused_array_stays_grey_until_the_pre_write_barrier() {
-        let mut heap = Heap::new();
-        let first = plain(&mut heap);
-        let last = plain(&mut heap);
-        let mut elements = vec![Value::Undefined; TRACE_PART * 4];
-        elements[0] = Value::Object(first);
-        *elements.last_mut().unwrap() = Value::Object(last);
-        let array = heap.alloc(Object::new(None, ObjectKind::Array { length: elements.len() as u32, elements }));
-        heap.start_cycle(&[array]);
-        assert!(!heap.mark_step(&mut GcBudget::units(1)));
-        assert_eq!(heap.tracing, Some((array.0, TRACE_PART)));
-        assert_eq!(heap.marks[array.0 as usize], GREY);
-        assert_eq!(heap.marks[last.0 as usize], WHITE);
-        heap.get_mut(array).kind = ObjectKind::Ordinary;
-        assert_eq!(heap.marks[array.0 as usize], BLACK);
-        heap.finish_cycle();
-        assert!(heap.try_get(first).is_some());
-        assert!(heap.try_get(last).is_some());
-        assert_eq!(heap.collect(&[array]), 2);
-    }
-
-    #[test]
-    fn scan_resumes_across_dictionary_and_map_boundaries() {
-        use crate::value::PropertyKey;
-        let mut heap = Heap::new();
-        let setter = plain(&mut heap);
-        let key = plain(&mut heap);
-        let target = plain(&mut heap);
-        let mut entries = MapData::default();
-        for i in 0..TRACE_PART * 2 {
-            entries.set(Value::Number(i as f64), Value::Undefined);
-        }
-        entries.set(Value::Object(key), Value::Object(target));
-        let mut o = Object::new(None, ObjectKind::Map(Box::new(entries)));
-        for i in 0..TRACE_PART + 11 {
-            o.props.insert(PropertyKey::from(format!("v{i}").as_str()), Property::data(Value::Undefined, ALL));
-        }
-        o.props.insert(PropertyKey::from("set"), Property::accessor(None, Some(Value::Object(setter)), ALL));
-        let id = heap.alloc(o);
-        heap.start_cycle(&[id]);
-        for n in 1..=3 {
-            assert!(!heap.mark_step(&mut GcBudget::units(1)));
-            assert_eq!(heap.tracing, Some((id.0, TRACE_PART * n)));
-        }
-        heap.finish_cycle();
-        for edge in [setter, key, target] {
-            assert!(heap.try_get(edge).is_some());
-        }
-    }
-
-    #[test]
-    fn ephemeron_chain_wakes_across_parts_and_a_write_barrier() {
-        let mut heap = Heap::new();
-        let chain: Vec<_> = (0..WEAK_PART * 4).map(|_| plain(&mut heap)).collect();
-        let mut entries = MapData::default();
-        for pair in chain.windows(2) {
-            entries.set(Value::Object(pair[0]), Value::Object(pair[1]));
-        }
-        let map = heap.alloc(Object::new(None, ObjectKind::WeakMap(Box::new(entries))));
-        heap.start_cycle(&[map]);
-        // Only the map, then the last part of the entries. Its white keys
-        // are waiting. Turn one of them black without using the grey stack.
-        assert!(!heap.mark_step(&mut GcBudget::units(1)));
-        assert!(!heap.mark_step(&mut GcBudget::units(1)));
-        let split = chain.len() - WEAK_PART;
-        assert!(heap.ephemerons.contains_key(&chain[split].0));
-        heap.barrier(chain[split]);
-        while !heap.mark_step(&mut GcBudget::units(1)) {}
-        while !heap.sweep_step(&mut GcBudget::units(1)) {}
-        assert!(heap.try_get(chain[split - 1]).is_none());
-        for &id in &chain[split..] {
-            assert!(heap.try_get(id).is_some());
-        }
-        let ObjectKind::WeakMap(m) = &heap.get(map).kind else { unreachable!() };
-        assert_eq!(m.iterators, 0);
-        assert_eq!(m.size(), WEAK_PART - 1);
-        assert_eq!(m.get(&Value::Object(chain[split])).and_then(|v| v.as_object()), Some(chain[split + 1]));
-        // No chain can retain itself once the initial key is gone.
-        assert_eq!(heap.collect(&[map]), WEAK_PART);
-    }
-
-    #[test]
-    fn weak_walk_survives_deletion_rehash_and_addition_between_steps() {
-        let mut heap = Heap::new();
-        let keys: Vec<_> = (0..WEAK_PART * 4).map(|_| plain(&mut heap)).collect();
-        let live = keys[1];
-        let value = plain(&mut heap);
-        let mut entries = MapData::default();
-        for &key in &keys {
-            entries.set(Value::Object(key), Value::Object(value));
-        }
-        let map = heap.alloc(Object::new(None, ObjectKind::WeakMap(Box::new(entries))));
-        heap.start_cycle(&[live, map]);
-        assert!(!heap.mark_step(&mut GcBudget::units(2)));
-        assert!(!heap.mark_step(&mut GcBudget::units(1)));
-        let added = plain(&mut heap);
-        let ObjectKind::WeakMap(m) = &mut heap.get_mut(map).kind else { unreachable!() };
-        assert_eq!(m.iterators, 1);
-        for &id in &keys[2..] {
-            m.delete(&Value::Object(id));
-        }
-        m.set(Value::Object(added), Value::Undefined);
-        while !heap.mark_step(&mut GcBudget::units(1)) {}
-        while heap.weak_walk.before.is_none() {
-            assert!(!heap.sweep_step(&mut GcBudget::units(1)));
-        }
-        assert!(heap.upgrade_weak(keys[0]).is_none());
-        let next = plain(&mut heap);
-        let ObjectKind::WeakMap(m) = &mut heap.get_mut(map).kind else { unreachable!() };
-        m.set(Value::Object(next), Value::Object(added));
-        while !heap.sweep_step(&mut GcBudget::units(1)) {}
-        let ObjectKind::WeakMap(m) = &heap.get(map).kind else { unreachable!() };
-        assert_eq!(m.iterators, 0);
-        assert_eq!(m.size(), 3);
-        assert_eq!(m.get(&Value::Object(live)).and_then(|v| v.as_object()), Some(value));
-        assert!(m.has(&Value::Object(added)));
-        assert!(m.has(&Value::Object(next)));
-        assert!(heap.try_get(value).is_some());
-    }
-
-    #[test]
-    fn weak_set_sweep_is_interruptible_and_keeps_moved_keys_indexed() {
-        let mut heap = Heap::new();
-        let keys: Vec<_> = (0..WEAK_PART * 4).map(|_| plain(&mut heap)).collect();
-        let mut entries = MapData::default();
-        for &id in &keys {
-            entries.set(Value::Object(id), Value::Object(id));
-        }
-        let set = heap.alloc(Object::new(None, ObjectKind::WeakSet(Box::new(entries))));
-        let mut roots: Vec<_> = keys.iter().step_by(5).copied().collect();
-        roots.push(set);
-        heap.start_cycle(&roots);
-        assert!(heap.mark_step(&mut GcBudget::unlimited()));
-        assert!(!heap.sweep_step(&mut GcBudget::units(1)));
-        let ObjectKind::WeakSet(m) = &heap.get(set).kind else { unreachable!() };
-        assert_eq!(m.iterators, 1);
-        assert!(m.size() > roots.len() && m.size() < keys.len());
-        heap.finish_cycle();
-        let ObjectKind::WeakSet(m) = &heap.get(set).kind else { unreachable!() };
-        assert_eq!(m.iterators, 0);
-        assert_eq!(m.size(), roots.len() - 1);
-        for (i, &id) in keys.iter().enumerate() {
-            assert_eq!(m.has(&Value::Object(id)), i % 5 == 0);
-        }
-    }
-
-    #[test]
-    fn large_dead_payload_yields_without_leaving_a_recoverable_slot() {
-        use crate::value::PropertyKey;
-        let mut heap = Heap::new();
-        let size = DROP_PART * 4;
-        let mut obj = Object::new(None, ObjectKind::Array {
-            length: size as u32,
-            elements: vec![Value::str("element"); size],
-        });
-        for i in 0..size {
-            obj.props.insert(PropertyKey::from(format!("v{i}").as_str()), Property::data(Value::str("field"), ALL));
-        }
-        let dead = heap.alloc(obj);
-        heap.start_cycle(&[]);
-        assert!(heap.mark_step(&mut GcBudget::unlimited()));
-        assert!(!heap.sweep_step(&mut GcBudget::units(1)));
-        assert!(heap.dropping.is_some());
-        assert_eq!(heap.live_objects(), 0);
-        assert!(heap.upgrade_weak(dead).is_none());
-        let next = plain(&mut heap);
-        assert_ne!(next, dead);
-        let mut steps = 0;
-        while !heap.sweep_step(&mut GcBudget::units(1)) {
-            steps += 1;
-        }
-        assert!(steps >= 5);
-        assert!(heap.dropping.is_none());
-        assert!(heap.try_get(next).is_some());
-        assert_eq!(plain(&mut heap), dead);
-    }
-
-    #[test]
     fn merge_keeps_the_free_list_descending() {
-        let mut heap = Heap::new();
-        heap.free = [90, 70, 50, 10].into();
-        heap.swept = [95, 80, 60, 5].into();
-        assert!(heap.merge_step(&mut GcBudget::unlimited()));
-        assert_eq!(heap.free.iter().copied().collect::<Vec<_>>(), vec![95, 90, 80, 70, 60, 50, 10, 5]);
-        assert!(heap.swept.is_empty());
-        heap.swept = [3, 2, 1].into();
-        assert!(heap.merge_step(&mut GcBudget::unlimited()));
-        assert_eq!(heap.free.iter().copied().collect::<Vec<_>>(), vec![95, 90, 80, 70, 60, 50, 10, 5, 3, 2, 1]);
-    }
-
-    #[test]
-    fn allocation_during_sweep_and_merge_never_reuses_a_new_hole() {
-        let mut heap = Heap::new();
-        let ids: Vec<_> = (0..96).map(|_| plain(&mut heap)).collect();
-        let odd: Vec<_> = ids.iter().skip(1).step_by(2).copied().collect();
-        assert_eq!(heap.collect(&odd), 48);
-        let generation = heap.collections;
-        heap.start_cycle(&[ids[1]]);
-        assert!(heap.mark_step(&mut GcBudget::unlimited()));
-        assert!(!heap.sweep_step(&mut GcBudget::units(4)));
-        assert!(heap.upgrade_weak(ids[1]).is_some());
-        assert!(heap.upgrade_weak(ids[5]).is_none());
-        // Two old holes behind the cursor, one ahead of it.
-        assert_eq!([plain(&mut heap), plain(&mut heap), plain(&mut heap)], [ids[0], ids[2], ids[4]]);
-        assert!(!heap.sweep_step(&mut GcBudget::units(92)));
-        assert!(!heap.sweep_step(&mut GcBudget::units(1)));
-        assert!(heap.merged > 0);
-        assert_eq!(heap.live_objects(), 4);
-        assert_eq!(heap.collections, generation);
-        assert_eq!(plain(&mut heap), ids[6]);
-        assert_eq!(heap.finish_cycle(), 47);
-        assert_eq!(heap.live_objects(), 5);
-        assert_ne!(heap.collections, generation);
-        assert_eq!(plain(&mut heap), ids[3]);
-        assert_eq!(heap.collect(&[]), 6);
-        for id in ids {
-            assert_eq!(plain(&mut heap), id);
-        }
-    }
-
-    #[test]
-    fn an_interrupted_trim_can_span_another_cycle() {
-        let mut heap = Heap::new();
-        let ids: Vec<_> = (0..96).map(|_| plain(&mut heap)).collect();
-        heap.collect(&[ids[0]]);
-        assert!(!heap.trim_step(true, &mut GcBudget::units(1)));
-        assert!(heap.trim_pending() && heap.len() < ids.len() && heap.len() > 2);
-        let fresh = plain(&mut heap);
-        assert_eq!(fresh, ids[1]);
-        heap.collect(&[fresh]);
-        while !heap.trim_step(true, &mut GcBudget::units(1)) {}
-        assert_eq!(heap.len(), 2);
-        assert_eq!(plain(&mut heap), ids[0]);
-        assert!(!heap.trim_pending());
-        assert_eq!(heap.collect(&[]), 2);
+        let mut free = vec![90, 70, 50, 10];
+        let mut swept = vec![5, 60, 80, 95];
+        merge_free(&mut free, &mut swept);
+        assert_eq!(free, vec![95, 90, 80, 70, 60, 50, 10, 5]);
+        assert!(swept.is_empty());
+        let mut swept = vec![1, 2, 3];
+        merge_free(&mut free, &mut swept);
+        assert_eq!(free, vec![95, 90, 80, 70, 60, 50, 10, 5, 3, 2, 1]);
     }
 
     /// After a cycle the lowest free slots are reused first, the table's
@@ -2994,7 +2463,7 @@ mod slot_tests {
         assert!(heap.objects.capacity() <= (live_top + 1) * 3 / 2 + 1, "{} slots, capacity {}", heap.len(), heap.objects.capacity());
         assert!(released > 0);
         assert!(heap.free.iter().all(|&i| (i as usize) < heap.len()));
-        assert!(heap.free.iter().zip(heap.free.iter().skip(1)).all(|(a, b)| a > b));
+        assert!(heap.free.windows(2).all(|w| w[0] > w[1]));
         // The survivors are where they were, and allocation still works.
         for k in &keep {
             assert!(heap.objects[k.0 as usize].is_some());
