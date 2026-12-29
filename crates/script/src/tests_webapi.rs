@@ -4086,6 +4086,75 @@ fn the_cost_of_a_burst_of_messages() {
     }
 }
 
+/// Many messages that wait are given to the page in several turns, in order,
+/// each with its microtasks before the next one.
+#[test]
+fn waiting_messages_leave_a_turn_to_the_rest_of_the_page() {
+    let port = ws_counting_server(60);
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    run(&mut env, &mut host, &format!(r#"
+        globalThis.seen = [];
+        const ws = new WebSocket('ws://127.0.0.1:{port}/');
+        ws.onmessage = e => {{
+            Promise.resolve().then(() => seen.push('after ' + e.data));
+            const end = Date.now() + 10;
+            while (Date.now() < end);
+            seen.push(e.data);
+        }};
+        ws.onclose = () => seen.push('closed');
+    "#));
+    // All of them are there.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (mut total, mut most, mut t) = (0, 0, 1100.0);
+    while total < 121 {
+        assert!(t < 60_000.0, "{total}");
+        host.run_timers(&mut env, t);
+        host.run_jobs(&mut env);
+        let now: usize = run(&mut env, &mut host, "console.log(seen.length)")[0].parse().unwrap();
+        (most, total) = (most.max(now - total), now);
+        if (3..119).contains(&total) {
+            assert!(host.next_due().is_some_and(|due| due <= t), "the rest is due at once");
+        }
+        t += 16.0;
+    }
+    // 100 ms of ten each, and the one that passes them.
+    assert!(most <= 24, "{most} in one turn");
+    let want: Vec<String> = (0..60).flat_map(|i| [i.to_string(), format!("after {i}")]).chain(["closed".to_string()]).collect();
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.join())"), vec![want.join(",")]);
+}
+
+/// The time budget is of each message, not of all that wait: none is lost
+/// for what the others took, and one that never ends is stopped alone.
+#[test]
+fn each_message_has_its_own_time_budget() {
+    let port = ws_counting_server(40);
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    host.realm().set_task_budget(Some(std::time::Duration::from_millis(150)));
+    run(&mut env, &mut host, &format!(r#"
+        globalThis.seen = [];
+        const ws = new WebSocket('ws://127.0.0.1:{port}/');
+        ws.onmessage = e => {{
+            if (e.data === '7') for (;;);
+            const end = Date.now() + 10;
+            while (Date.now() < end);
+            seen.push(e.data);
+        }};
+        ws.onclose = () => console.log('closed');
+    "#));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut t = 1100.0;
+    while !env.logs.iter().any(|(_, m)| m == "closed") {
+        assert!(t < 60_000.0, "{:?}", env.logs);
+        host.run_timers(&mut env, t);
+        host.run_jobs(&mut env);
+        t += 16.0;
+    }
+    let want: Vec<String> = (0..40).filter(|i| *i != 7).map(|i| i.to_string()).collect();
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.join())"), vec![want.join(",")]);
+}
+
 #[test]
 fn websocket_over_network_client() {
     let port = ws_echo_server();

@@ -315,6 +315,9 @@ pub const TICK_SLICE: std::time::Duration = std::time::Duration::from_millis(100
 /// already used (one timer task at least).
 const TIMERS_MIN_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// The same for what came through the page's connections.
+const SOCKETS_MIN_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// `button` value of mouse events that report no changed button (`button` -1).
 pub const NO_BUTTON: u8 = 255;
 
@@ -1805,12 +1808,9 @@ impl ScriptHost {
                 frames::checkpoint();
             }
             // Network connections (WebSocket / EventSource).
-            realm.begin_task();
-            if sockets::has_connections() && sockets::poll(realm) {
-                ran = true;
-                realm.begin_task();
-                shadow::flush(realm);
-                realm.run_jobs();
+            if sockets::has_connections() {
+                let until = slice_end.max(std::time::Instant::now() + SOCKETS_MIN_SLICE);
+                ran |= sockets::run(realm, until);
             }
             // Update the rendering: Resize / Intersection observers.
             let origin = state().borrow().time_origin;
@@ -1913,10 +1913,7 @@ impl ScriptHost {
             let soon = st.last_tick + 50.0;
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
-        if !st.sockets_idle() && st.looks.sockets.stale() {
-            // Something may have come through a connection. What comes in
-            // bursts is delivered every ~16 ms.
-            let soon = st.last_tick + 16.0;
+        if let Some(soon) = st.sockets_due() {
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
         if let Some(r) = natives::render_due(&st) {

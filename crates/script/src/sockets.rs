@@ -7,7 +7,8 @@ use crate::env::with_env;
 use crate::host::*;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_net::{EventSource, SseEvent, WebSocket, WsEvent, WsMessage};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
 
 pub enum Conn {
     Ws(WebSocket),
@@ -17,6 +18,10 @@ pub enum Conn {
 #[derive(Default)]
 pub struct Sockets {
     conns: HashMap<u32, (Conn, Value)>,
+    /// What came through the connections and the page has not been given, in
+    /// the order of each. (No script value: a connection that is removed takes
+    /// its events with it.)
+    events: VecDeque<(u32, Event)>,
     next: u32,
     hook: Option<Value>,
 }
@@ -148,11 +153,20 @@ fn conn_close(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value
     });
     if sse {
         // A closed EventSource dispatches nothing more.
-        if let Some((_, obj)) = with_sockets(|s| s.conns.remove(&id)) {
-            unroot_value(realm, &obj);
-        }
+        remove(realm, id);
     }
     Ok(Value::Undefined)
+}
+
+/// The connection is over: nothing more of it is delivered.
+fn remove(realm: &mut Realm, id: u32) {
+    let gone = with_sockets(|s| {
+        s.events.retain(|(of, _)| *of != id);
+        s.conns.remove(&id)
+    });
+    if let Some((_, obj)) = gone {
+        unroot_value(realm, &obj);
+    }
 }
 
 fn set_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -162,64 +176,74 @@ fn set_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     Ok(Value::Undefined)
 }
 
-/// Poll every connection and dispatch its events (event loop turn).
-/// Returns whether anything was delivered.
-pub(crate) fn poll(realm: &mut Realm) -> bool {
+/// Take what came through the connections and dispatch it, until `until`: one
+/// event at least, and the rest in the next turn (see [`HostState::sockets_due`]),
+/// so that input and painting get theirs. Each event is a task of its own, with
+/// its own time budget and a microtask checkpoint after it. Returns whether
+/// anything was delivered.
+pub(crate) fn run(realm: &mut Realm, until: Instant) -> bool {
     let signal = with_env(|env| env.network_signal());
     state().borrow_mut().looks.sockets.take(signal.as_ref());
-    let (hook, batch): (Option<Value>, Vec<(u32, Value, Vec<Event>)>) = with_sockets(|s| {
-        let batch = s
-            .conns
-            .iter()
-            .map(|(id, (c, obj))| {
-                let evs: Vec<Event> = match c {
-                    Conn::Ws(ws) => ws.poll().into_iter().map(Event::Ws).collect(),
-                    Conn::Sse(es) => es.poll().into_iter().map(Event::Sse).collect(),
-                };
-                (*id, obj.clone(), evs)
-            })
-            .filter(|(_, _, e)| !e.is_empty())
-            .collect();
-        (s.hook.clone(), batch)
+    let hook = with_sockets(|s| {
+        let Sockets { conns, events, hook, .. } = s;
+        for (id, (conn, _)) in conns.iter() {
+            match conn {
+                Conn::Ws(ws) => events.extend(ws.poll().into_iter().map(|e| (*id, Event::Ws(e)))),
+                Conn::Sse(es) => events.extend(es.poll().into_iter().map(|e| (*id, Event::Sse(e)))),
+            }
+        }
+        hook.clone()
     });
     let Some(hook) = hook else { return false };
     let mut any = false;
-    for (id, obj, events) in batch {
-        for ev in events {
-            any = true;
-            let args: Vec<Value> = match ev {
-                Event::Ws(WsEvent::Open { protocol, extensions }) => vec![obj.clone(), Value::str("open"), Value::str(&protocol), Value::str(&extensions)],
-                Event::Ws(WsEvent::Message(WsMessage::Text(t))) => vec![obj.clone(), Value::str("message"), Value::str(&t)],
-                Event::Ws(WsEvent::Message(WsMessage::Binary(b))) => {
-                    let ab = crate::fetch::make_array_buffer(realm, b);
-                    vec![obj.clone(), Value::str("binary"), ab]
-                }
-                Event::Ws(WsEvent::Error(e)) => {
-                    crate::host::log_network_failure("a WebSocket", &e);
-                    vec![obj.clone(), Value::str("error"), Value::str("")]
-                }
-                Event::Ws(WsEvent::Close { code, reason, was_clean }) => {
-                    if let Some((_, o)) = with_sockets(|s| s.conns.remove(&id)) {
-                        unroot_value(realm, &o);
-                    }
-                    vec![obj.clone(), Value::str("close"), Value::Number(code as f64), Value::str(&reason), Value::Bool(was_clean)]
-                }
-                Event::Sse(SseEvent::Open) => vec![obj.clone(), Value::str("open")],
-                Event::Sse(SseEvent::Message { event, data, last_event_id, origin }) => vec![obj.clone(), Value::str("sse"), Value::str(&event), Value::str(&data), Value::str(&last_event_id), Value::str(&origin)],
-                Event::Sse(SseEvent::Error { reconnecting, message }) => {
-                    if !reconnecting {
-                        if let Some((_, o)) = with_sockets(|s| s.conns.remove(&id)) {
-                            unroot_value(realm, &o);
-                        }
-                    }
-                    crate::host::log_network_failure("an EventSource", &message);
-                    vec![obj.clone(), Value::str("error"), Value::str(""), Value::Bool(reconnecting)]
-                }
-            };
-            call_logged(realm, &hook, Value::Undefined, &args, "socket event");
+    // (Past the host's own limit every call fails: what is left waits.)
+    let stopped = |realm: &Realm| realm.wall_deadline().is_some_and(|d| Instant::now() >= d);
+    while !stopped(realm) {
+        let next = with_sockets(|s| {
+            let (id, event) = s.events.pop_front()?;
+            Some((id, s.conns.get(&id).map(|(_, obj)| obj.clone()), event))
+        });
+        let Some((id, obj, event)) = next else { break };
+        let Some(obj) = obj else { continue };
+        any = true;
+        realm.begin_task();
+        deliver(realm, &hook, id, obj, event);
+        realm.begin_task();
+        crate::shadow::flush(realm);
+        realm.run_jobs();
+        if Instant::now() >= until {
+            break;
         }
     }
     any
+}
+
+fn deliver(realm: &mut Realm, hook: &Value, id: u32, obj: Value, event: Event) {
+    // The last event of a connection. (Its object is rooted until then.)
+    let last = matches!(event, Event::Ws(WsEvent::Close { .. }) | Event::Sse(SseEvent::Error { reconnecting: false, .. }));
+    let args: Vec<Value> = match event {
+        Event::Ws(WsEvent::Open { protocol, extensions }) => vec![obj, Value::str("open"), Value::str(&protocol), Value::str(&extensions)],
+        Event::Ws(WsEvent::Message(WsMessage::Text(t))) => vec![obj, Value::str("message"), Value::str(&t)],
+        Event::Ws(WsEvent::Message(WsMessage::Binary(b))) => {
+            let ab = crate::fetch::make_array_buffer(realm, b);
+            vec![obj, Value::str("binary"), ab]
+        }
+        Event::Ws(WsEvent::Error(e)) => {
+            log_network_failure("a WebSocket", &e);
+            vec![obj, Value::str("error"), Value::str("")]
+        }
+        Event::Ws(WsEvent::Close { code, reason, was_clean }) => vec![obj, Value::str("close"), Value::Number(code as f64), Value::str(&reason), Value::Bool(was_clean)],
+        Event::Sse(SseEvent::Open) => vec![obj, Value::str("open")],
+        Event::Sse(SseEvent::Message { event, data, last_event_id, origin }) => vec![obj, Value::str("sse"), Value::str(&event), Value::str(&data), Value::str(&last_event_id), Value::str(&origin)],
+        Event::Sse(SseEvent::Error { reconnecting, message }) => {
+            log_network_failure("an EventSource", &message);
+            vec![obj, Value::str("error"), Value::str(""), Value::Bool(reconnecting)]
+        }
+    };
+    call_logged(realm, hook, Value::Undefined, &args, "socket event");
+    if last {
+        remove(realm, id);
+    }
 }
 
 enum Event {
@@ -241,6 +265,17 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
 }
 
 impl HostState {
+    /// When the connections are to be looked at next (ms, as `last_tick`).
+    pub(crate) fn sockets_due(&self) -> Option<f64> {
+        if !self.sockets.events.is_empty() {
+            // The rest of what the last turn left.
+            return Some(self.last_tick);
+        }
+        // Something may have come through one. What comes in bursts is
+        // delivered every ~16 ms.
+        (!self.sockets_idle() && self.looks.sockets.stale()).then_some(self.last_tick + 16.0)
+    }
+
     /// No open connection to poll.
     pub fn sockets_idle(&self) -> bool {
         self.sockets.conns.is_empty()
