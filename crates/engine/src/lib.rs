@@ -229,6 +229,27 @@ fn may_import(text: &str) -> bool {
 }
 
 impl CssSheet {
+    /// The `style-src-elem` violations of the way this response to a request
+    /// for `url` came, of an element with `nonce` or of an import. (Paths do
+    /// not count after a redirect: the origins are enough.)
+    fn redirect_violations(&self, csp: &[rabbithole_net::csp::Policy], url: &Url, nonce: Option<&str>) -> Vec<rabbithole_net::csp::Violation> {
+        if csp.is_empty() || self.failed {
+            return Vec::new();
+        }
+        let own = url.origin();
+        let mut out: Vec<rabbithole_net::csp::Violation> = Vec::new();
+        for origin in self.access.origins.iter().filter(|origin| **origin != own) {
+            let Some(hop) = Url::parse_absolute(&format!("{origin}/")) else { continue };
+            for v in rabbithole_net::csp::check_style_element(csp, &hop, nonce, true) {
+                // (One of each policy.)
+                if !out.iter().any(|o| o.report_only == v.report_only && o.original_policy == v.original_policy) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
     /// The text a document applies. A wrong Content-Type is ignored, except
     /// in quirks mode for a CORS-same-origin response whose URL has the
     /// document's origin: one redirected through another origin needs the
@@ -1163,12 +1184,62 @@ pub(crate) struct StyleRefusal {
     /// A CSP violation (enforced or report-only) must be reported; false
     /// for an integrity failure.
     pub csp: bool,
-    /// The refused `<link>` request.
+    /// The refused request: of a `<link>`, or of a sheet that the element's
+    /// sheet imports (which does not drop the element's own).
     pub url: Option<Url>,
     /// The `<style>` element's text.
     pub source: String,
     /// Identifies the refused content (URL or text) for de-duplication.
     pub key: u64,
+    /// What to report, when asking again about `url` would not tell: an
+    /// import has no nonce, and a response has the way it came.
+    pub violations: Vec<rabbithole_net::csp::Violation>,
+}
+
+/// A stylesheet or style attribute violation to report at its element.
+pub(crate) struct StyleViolation {
+    pub node: NodeId,
+    pub effective: &'static str,
+    pub url: Option<Url>,
+    /// Inline source.
+    pub source: String,
+    /// See [`StyleRefusal::violations`].
+    pub found: Vec<rabbithole_net::csp::Violation>,
+}
+
+/// The document whose sheets import others, as [`Loader::resolve_imports`]
+/// needs it.
+struct ImportsFor<'a> {
+    env: MediaEnv,
+    quirks: bool,
+    csp: &'a [rabbithole_net::csp::Policy],
+    /// The element of the sheet, if it has one, for the reports.
+    owner: Option<NodeId>,
+    refused: &'a std::cell::RefCell<Vec<StyleRefusal>>,
+}
+
+impl ImportsFor<'_> {
+    /// Whether an import of `url` may go on with `violations`, which are kept
+    /// for the reports.
+    fn allows(&self, url: &Url, violations: Vec<rabbithole_net::csp::Violation>) -> bool {
+        let allowed = !refuses(&violations);
+        if let Some(node) = self.owner.filter(|_| !violations.is_empty()) {
+            let key = hash_of(&("import", url.to_string()));
+            self.refused.borrow_mut().push(StyleRefusal { node, blocked: false, csp: true, url: Some(url.clone()), source: String::new(), key, violations });
+        }
+        allowed
+    }
+}
+
+/// Whether one of `violations` is of a policy that is enforced.
+fn refuses(violations: &[rabbithole_net::csp::Violation]) -> bool {
+    violations.iter().any(|v| !v.report_only)
+}
+
+/// The `style-src-elem` violations of an `@import` of `url`: the nonce and the
+/// hashes of the element are for its own sheet.
+fn import_violations(csp: &[rabbithole_net::csp::Policy], url: &Url) -> Vec<rabbithole_net::csp::Violation> {
+    rabbithole_net::csp::check_url(csp, "style-src-elem", url, false)
 }
 
 fn hash_of<T: std::hash::Hash + ?Sized>(v: &T) -> u64 {
@@ -1922,12 +1993,12 @@ impl Loader {
                 if violations.is_empty() {
                     return true;
                 }
-                let blocked = violations.iter().any(|v| !v.report_only);
+                let blocked = refuses(&violations);
                 let key = match &url {
                     Some(u) => hash_of(&u.to_string()),
                     None => hash_of(&text),
                 };
-                refused.push(StyleRefusal { node: n, blocked, csp: true, url, source: text, key });
+                refused.push(StyleRefusal { node: n, blocked, csp: true, url, source: text, key, violations: Vec::new() });
                 !blocked
             });
         }
@@ -2009,6 +2080,8 @@ impl Loader {
             if let Src::Inline(text, ..) = &s {
                 self.note_inline_imports(text, base, document);
             }
+            let imports_refused = std::cell::RefCell::new(Vec::new());
+            let imports_for = ImportsFor { env, quirks, csp, owner: elem, refused: &imports_refused };
             // The thread's parse cache outlives the loader. Never put
             // resolved @imports there: their bytes and permissions belong
             // to this document's resource cache, even on a text hit.
@@ -2021,7 +2094,7 @@ impl Loader {
                     if imports { sheet } else { wrap_media(sheet, media) }
                 });
                 if !imports { return sheet; }
-                self.resolve_imports(&mut sheet, url, external.unwrap_or(document), 0, env, blocking(elem), quirks);
+                self.resolve_imports(&mut sheet, url, external.unwrap_or(document), 0, blocking(elem), &imports_for);
                 wrap_media(sheet, media)
             };
             let parsed = match &s {
@@ -2037,13 +2110,24 @@ impl Loader {
                         self.note_sheet_requests(url, *cors, sheet, 0);
                     }
                     let mut text = entry.as_ref().and_then(|sheet| sheet.applicable(quirks, &css_origin));
+                    // Content Security Policy, for where the response came from.
+                    if let (Some(sheet), Some(n)) = (&entry, elem) {
+                        let violations = sheet.redirect_violations(csp, url, doc.attr(n, "nonce"));
+                        if !violations.is_empty() {
+                            let blocked = refuses(&violations);
+                            refused.push(StyleRefusal { node: n, blocked, csp: true, url: Some(url.clone()), source: String::new(), key: hash_of(&("redirect", url.to_string())), violations });
+                            if blocked {
+                                text = None;
+                            }
+                        }
+                    }
                     // Subresource Integrity.
                     if let (Some(sheet), Some(meta)) = (entry.filter(|sheet| !sheet.failed && text.is_some()), elem.and_then(|n| link_integrity.get(&n))) {
                         let verdict = sheet.integrity(meta, sheet.readable_by(url, *cors, &css_origin, self.fetcher.local_files != LocalFiles::Refused));
                         if verdict != Some(true) {
                             // None: being fetched again (see above).
                             if verdict == Some(false) {
-                                refused.push(StyleRefusal { node: elem.unwrap(), blocked: true, csp: false, url: Some(url.clone()), source: String::new(), key: hash_of(&key) });
+                                refused.push(StyleRefusal { node: elem.unwrap(), blocked: true, csp: false, url: Some(url.clone()), source: String::new(), key: hash_of(&key), violations: Vec::new() });
                             }
                             text = None;
                         }
@@ -2051,6 +2135,7 @@ impl Loader {
                     text.map(|text| parse(&text, media.as_deref(), &format!("link {import_key}{url}"), quirks, Some(url)))
                 }
             };
+            refused.append(&mut imports_refused.borrow_mut());
             if let Some(mut sheet) = parsed {
                 sheet.source_id = {
                     use std::hash::{Hash, Hasher};
@@ -2084,8 +2169,9 @@ impl Loader {
 
     /// Fetch stylesheets and (recursively) the sheets they `@import` into
     /// the cache, so that collecting them later does not wait for the
-    /// network. Runs on a background thread.
-    pub(crate) fn fetch_css_with_imports(&self, urls: &[CssRequest], env: MediaEnv) {
+    /// network. Runs on a background thread. `csp`: the document's policies,
+    /// which `urls` passed already.
+    pub(crate) fn fetch_css_with_imports(&self, urls: &[CssRequest], env: MediaEnv, csp: &[rabbithole_net::csp::Policy]) {
         rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let mut level = urls.to_vec();
         for _ in 0..MAX_IMPORT_DEPTH {
@@ -2096,7 +2182,11 @@ impl Loader {
             let origin = self.css_origin();
             let texts: Vec<_> = {
                 let caches = self.caches.lock().unwrap();
-                level.into_iter().filter_map(|r| caches.css.get(&r.key(&origin)).map(|sheet| (r, sheet.text.clone()))).collect()
+                level.into_iter().filter_map(|r| {
+                    let sheet = caches.css.get(&r.key(&origin))?;
+                    // (Without the nonce of a `<link>`: at worst its imports wait for the collection.)
+                    (!refuses(&sheet.redirect_violations(csp, &r.url, None))).then(|| (r, sheet.text.clone()))
+                }).collect()
             };
             let mut next = Vec::new();
             for (parent, text) in texts {
@@ -2105,7 +2195,7 @@ impl Loader {
                 }
                 for r in rabbithole_css::parse_stylesheet(&text).rules.iter() {
                     if let Rule::Import { href, modifiers, query, supported: true, .. } = r {
-                        if let Some(url) = css_import_url(&parent.url, href).filter(|u| self.may_use(u)) {
+                        if let Some(url) = css_import_url(&parent.url, href).filter(|u| self.may_use(u) && !refuses(&import_violations(csp, u))) {
                             let render_blocking = parent.render_blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
                             next.push(CssRequest::import(url, &parent.url, modifiers.as_deref(), render_blocking));
                         }
@@ -2205,16 +2295,17 @@ impl Loader {
     }
 
     /// Replace `@import` rules with the imported sheet's rules (wrapped in
-    /// their media query), fetching as needed, up to a fixed depth.
-    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, source: &Url, depth: usize, env: MediaEnv, blocking: bool, quirks: bool) {
+    /// their media query), fetching as needed, up to a fixed depth. One that
+    /// the document's policies refuse is not asked for, nor taken from the cache.
+    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, source: &Url, depth: usize, blocking: bool, page: &ImportsFor) {
         if depth >= MAX_IMPORT_DEPTH || !self.load_stylesheets {
             Arc::make_mut(&mut sheet.rules).retain(|r| !matches!(r, Rule::Import { .. }));
             return;
         }
         let imports: Vec<_> = sheet.rules.iter().enumerate().filter_map(|(i, rule)| {
             let Rule::Import { href, modifiers, query, supported: true, .. } = rule else { return None };
-            let url = css_import_url(sheet_url, href).filter(|u| self.may_use(u))?;
-            let blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
+            let url = css_import_url(sheet_url, href).filter(|u| self.may_use(u) && page.allows(u, import_violations(page.csp, u)))?;
+            let blocking = blocking && query.evaluate_dpr(&page.env, self.device_pixel_ratio);
             let request = CssRequest::import(url, source, modifiers.as_deref(), blocking);
             Some((i, request))
         }).collect();
@@ -2242,21 +2333,25 @@ impl Loader {
             }
             let loaded = request.and_then(|request| {
                 let entry = self.caches.lock().unwrap().css.get(&self.css_request_key(&request)).cloned();
-                let text = entry.filter(|s| !s.failed)?.applicable(quirks, &self.css_origin())?;
+                let entry = entry.filter(|s| !s.failed)?;
+                if !page.allows(&request.url, entry.redirect_violations(page.csp, &request.url, None)) {
+                    return None;
+                }
+                let text = entry.applicable(page.quirks, &self.css_origin())?;
                 Some((request, text))
             });
             let Some((request, text)) = loaded else {
-                // The layer has its place in the order though the sheet did not load
-                // (CSS Cascade 5, "Importing Style Sheets": `@import`).
+                // The layer has its place in the order though the sheet did not load, or was
+                // refused (CSS Cascade 5, "Importing Style Sheets": `@import`).
                 if let Some(name) = &layer {
                     new_rules.push(rabbithole_css::import_into_layer(Vec::new(), name).0);
                 }
                 continue;
             };
             let url = request.url;
-            let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
+            let mut imported = rabbithole_css::parse_stylesheet_in(&text, page.quirks);
             imported.base_url = Some(url.to_string());
-            self.resolve_imports(&mut imported, &url, &url, depth + 1, env, request.render_blocking, quirks);
+            self.resolve_imports(&mut imported, &url, &url, depth + 1, request.render_blocking, page);
             // Preserve the declaring sheet, not just resolved URL
             // strings: the source of a referrer is this sheet.
             let import_base = imported.base_url.map(String::into_boxed_str);
@@ -3451,8 +3546,8 @@ pub struct Page {
     /// Running CSS transitions and animations.
     pub anim: animations::AnimationState,
     /// Stylesheet and style attribute CSP violations to report at their
-    /// elements: (element, effective directive, request URL, inline source).
-    pub(crate) csp_style_violations: Vec<(NodeId, &'static str, Option<Url>, String)>,
+    /// elements.
+    pub(crate) csp_style_violations: Vec<StyleViolation>,
     /// Refused stylesheet content already reported: (element, content key).
     pub(crate) csp_style_reported: HashSet<(NodeId, u64)>,
 }
@@ -4149,13 +4244,13 @@ impl Engine {
                 if blocked {
                     page.doc.csp_blocked_style_attrs.insert(n);
                 }
-                page.csp_style_violations.push((n, "style-src-attr", None, value));
+                page.csp_style_violations.push(StyleViolation { node: n, effective: "style-src-attr", url: None, source: value, found: Vec::new() });
             }
             // Inline event handler attributes are checked (and reported) as
             // the parser creates them; the script side finds which fail.
             let handlers: Vec<NodeId> = page.doc.descendants(Document::ROOT).filter(|&n| page.doc.element(n).is_some_and(|el| el.attrs.iter().any(|(name, _)| name.starts_with("on") && name.len() > 2))).collect();
             for n in handlers {
-                page.csp_style_violations.push((n, "script-src-attr", None, String::new()));
+                page.csp_style_violations.push(StyleViolation { node: n, effective: "script-src-attr", url: None, source: String::new(), found: Vec::new() });
             }
         }
         page.svg_filters.policies = csp;
@@ -5379,7 +5474,7 @@ impl Page {
         }
         for r in refused {
             if r.csp && self.csp_style_reported.insert((r.node, r.key)) {
-                self.csp_style_violations.push((r.node, "style-src-elem", r.url, r.source));
+                self.csp_style_violations.push(StyleViolation { node: r.node, effective: "style-src-elem", url: r.url, source: r.source, found: r.violations });
             }
         }
     }

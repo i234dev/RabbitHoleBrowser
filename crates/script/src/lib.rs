@@ -2161,6 +2161,12 @@ impl ScriptHost {
         })
     }
 
+    /// Report `violations` already found of a request of `node` for `url`.
+    pub fn csp_report_found(&mut self, env: &mut dyn HostEnv, node: NodeId, url: &Url, violations: &[rabbithole_net::csp::Violation]) {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| violations.iter().for_each(|v| crate::csp::report(realm, v, url, Some(n))));
+    }
+
     /// The referrer policy of requests from this realm: a worker's own,
     /// else the document's.
     pub(crate) fn request_referrer_policy(&self, env: &dyn HostEnv) -> rabbithole_net::ReferrerPolicy {

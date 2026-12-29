@@ -440,7 +440,7 @@ fn violation_sample(violation: &Violation, source: &str) -> String {
 }
 
 /// Fire a `securitypolicyviolation` event (CSP3 §5.3, report a violation).
-fn report(realm: &mut Realm, violation: &Violation, blocked: &Url, target: Option<NodeRef>) {
+pub(crate) fn report(realm: &mut Realm, violation: &Violation, blocked: &Url, target: Option<NodeRef>) {
     let mut u = blocked.without_fragment();
     u.username.clear();
     u.password.clear();

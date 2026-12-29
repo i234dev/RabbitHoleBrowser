@@ -276,8 +276,9 @@ impl Engine {
         res.clock.get_or_insert(self.start);
         let tx = page.resources.tx.clone();
         let env = crate::page_media_env(page, self.scripting, self.device_pixel_ratio);
+        let csp = crate::page_csp(page);
         std::thread::spawn(move || {
-            loader.fetch_css_with_imports(&fresh, env);
+            loader.fetch_css_with_imports(&fresh, env, &csp);
             let _ = tx.send(Done::Css(fresh.iter().map(|r| loader.css_request_key(r)).collect()));
             loader.notify_arrival();
         });

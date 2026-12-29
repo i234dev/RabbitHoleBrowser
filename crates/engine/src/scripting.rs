@@ -4104,11 +4104,16 @@ impl Engine {
         // Content Security Policy violations of styles first: the report
         // task was queued before the error.
         if !page.csp_style_violations.is_empty() && page.script.host.is_some() {
-            for (n, effective, url, source) in std::mem::take(&mut page.csp_style_violations) {
+            for v in std::mem::take(&mut page.csp_style_violations) {
                 let Some(mut host) = page.script.host.take() else { break };
                 {
                     let mut env = EngineEnv { engine: self, page };
-                    host.csp_report_style(&mut env, n, effective, url.as_ref(), &source);
+                    match &v.url {
+                        Some(url) if !v.found.is_empty() => host.csp_report_found(&mut env, v.node, url, &v.found),
+                        url => {
+                            host.csp_report_style(&mut env, v.node, v.effective, url.as_ref(), &v.source);
+                        }
+                    }
                     host.run_jobs(&mut env);
                 }
                 page.script.host = Some(host);
