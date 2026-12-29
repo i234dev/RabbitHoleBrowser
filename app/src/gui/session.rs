@@ -24,6 +24,8 @@
 //! wait-tabs N              (wait up to 20 seconds for N open tabs)
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
+//! wait-shown X Y RRGGBB [X Y RRGGBB ...]  (up to 20 seconds, until one picture of the window
+//!                          has each colour at its point of the page; a press then goes by that picture)
 //! shot NAME | tabs
 //! phone                    (heed viewport metas; before the page is opened)
 //! expect-list open|closed  (the list of a select)
@@ -87,6 +89,20 @@ fn frame_expectation(arg: &str) -> Result<(usize, Duration), &'static str> {
         return Err("expect-frames needs a count and optional seconds");
     }
     Ok((count, Duration::from_secs_f64(seconds)))
+}
+
+type Shown = (f32, f32, [u8; 3]);
+
+fn shown_points(arg: &str) -> Result<Vec<Shown>, &'static str> {
+    const NEEDS: &str = "wait-shown needs X Y RRGGBB, once or more";
+    let words: Vec<_> = arg.split_whitespace().collect();
+    if words.is_empty() || words.len() % 3 != 0 { return Err(NEEDS); }
+    words.chunks(3).map(|point| {
+        let at = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite());
+        let colour = u32::from_str_radix(point[2], 16).ok().filter(|_| point[2].len() == 6).ok_or(NEEDS)?;
+        let [_, r, g, b] = colour.to_be_bytes();
+        Ok((at(point[0]).ok_or(NEEDS)?, at(point[1]).ok_or(NEEDS)?, [r, g, b]))
+    }).collect()
 }
 
 /// Log lines about refused requests and protocol trouble (stderr is teed).
@@ -563,6 +579,10 @@ impl Session {
                     Err(format!("renderer key is {key}"))
                 }
             }
+            "wait-shown" => {
+                let points = shown_points(arg)?;
+                self.wait_shown(&points)
+            }
             "shot" => {
                 need("a name")?;
                 self.shot(arg, false)
@@ -630,6 +650,26 @@ impl Session {
             (true, Some(r)) => Ok(r.trim().to_string()),
             (true, None) => Err(PAGE_GONE.into()),
             _ => Err("no result within 20 s".into()),
+        }
+    }
+
+    /// Nothing comes between the picture found here and the next command.
+    fn wait_shown(&mut self, points: &[Shown]) -> Result<String, String> {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.step();
+            let _ = self.app.paint(1200, 800);
+            let (area, scale) = (self.app.chrome().page_area(), self.app.page_scale());
+            let canvas = &self.app.canvas;
+            let rgba = canvas.to_rgba8();
+            let seen: Vec<Option<[u8; 3]>> = points.iter().map(|&(x, y, _)| {
+                let (x, y) = ((area.x + x * scale) as usize, (area.y + y * scale) as usize);
+                let at = (y * canvas.width as usize + x) * 4;
+                (x < canvas.width as usize).then(|| rgba.get(at..at + 3).map(|p| [p[0], p[1], p[2]])).flatten()
+            }).collect();
+            let shown = seen.iter().zip(points).all(|(seen, (.., want))| seen.is_some_and(|p| p.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 8)));
+            if shown { return Ok(String::new()); }
+            if Instant::now() >= end { return Err(format!("not shown in 20 s, at those points: {seen:02x?}")); }
         }
     }
 
@@ -894,6 +934,14 @@ mod tests {
         assert_eq!(frame_expectation("2 0.25"), Ok((2, std::time::Duration::from_millis(250))));
         for bad in ["", "-1", "1.5", "1 inf", "1 NaN", "1 -2", "1 601", "1 2 3"] {
             assert!(frame_expectation(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shown_points_come_in_threes_with_a_whole_colour() {
+        assert_eq!(super::shown_points("40 80.5 cc8811 1 2 0000ff"), Ok(vec![(40.0, 80.5, [0xcc, 0x88, 0x11]), (1.0, 2.0, [0, 0, 0xff])]));
+        for bad in ["", "40 80", "40 80 cc88", "40 80 cc8811 1", "NaN 1 cc8811", "1 1 zz8811"] {
+            assert!(super::shown_points(bad).is_err(), "{bad}");
         }
     }
 
