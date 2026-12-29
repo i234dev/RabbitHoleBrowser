@@ -57,6 +57,27 @@ pub(super) fn placement(rect: Rect, clip: Rect, anchor: RemoteAnchor, parent: (f
     ((x, y), visible.intersect(&parent_clip))
 }
 
+/// Where the picture of a page starts when it is shown in `area`.
+pub(super) fn page_corner(area: Rect) -> (f32, f32) { (area.x.floor(), area.y.floor()) }
+
+/// The device pixels that the owner's raster covers in full with the subframe
+/// placed by [`placement`] (same arguments). The raster has the box at its
+/// fractional position: the pixels at an edge are mixed with what is around it.
+pub(super) fn painted(rect: Rect, clip: Rect, anchor: RemoteAnchor, parent: (f32, f32), scroll: (f32, f32),
+    scale: f32, baked_at: Option<(f32, f32)>) -> Rect
+{
+    let delta = anchor.offset(baked_at.unwrap_or(scroll));
+    let offset = (scroll.0 - delta.0, scroll.1 - delta.1);
+    // A scroll between two pixels is in the raster, or rounded when it is shown.
+    let axis = |parent: f32, clip: f32, size: f32, offset: f32| {
+        let (a, b) = ((clip - offset) * scale, clip * scale - (offset * scale).round());
+        let (from, to) = (parent.round() + a.max(b).ceil(), parent.round() + (a.min(b) + size * scale).floor());
+        (from, (to - from).max(0.0))
+    };
+    let ((x, w), (y, h)) = (axis(parent.0, clip.x, clip.w, offset.0), axis(parent.1, clip.y, clip.h, offset.1));
+    Rect::new(x, y, w, h)
+}
+
 #[derive(Default)]
 pub(super) struct Surface {
     width: usize,

@@ -4,7 +4,7 @@
 use super::placeholder::{Hole, Key, PLACEHOLDERS};
 use super::{Frame, Node, Route, Tree, CHILD, MAX_TREE_PIXELS};
 use crate::gui::content::{cpu_filters, Backdrop};
-use crate::gui::frame_surface::{placement, Surface};
+use crate::gui::frame_surface::{page_corner, painted, placement, Surface};
 use rabbithole_engine::gfx::{Canvas, Rect};
 
 #[derive(Clone, Copy)]
@@ -13,6 +13,8 @@ pub(super) struct Placement {
     pub origin: (f32, f32),
     pub interactive: bool,
     pub(super) clip: Rect,
+    /// The pixels that are the frame's alone (see `frame_surface::painted`).
+    painted: Rect,
     pub(super) scroll: (f32, f32),
     pub(super) revision: u64,
     token: u8,
@@ -234,8 +236,40 @@ impl Display {
             let mut child = Canvas::new(side, side);
             child.data.fill(u32::from(token) + 1);
             assert!(display.surface.put(&mut page, &child, (0.0, 0.0), area, u32::from(token), token - 1, token));
-            display.layers.push(Placement { route, origin: (0.0, 0.0), clip: area, scroll: (0.0, 0.0), interactive: true, revision: 0, token, warp, clear: false });
+            display.layers.push(Placement { route, origin: (0.0, 0.0), clip: area, painted: area, scroll: (0.0, 0.0), interactive: true, revision: 0, token, warp, clear: false });
         }
+        display
+    }
+
+    /// A frame with the box `rect` (CSS px) in a page shown in `area` at
+    /// `scale` and scrolled to `scroll`. Something of the page covers the
+    /// device pixels `over` (x, y, w, h).
+    #[cfg(test)]
+    pub(super) fn staged_at(route: Route, rect: Rect, area: Rect, scroll: (f32, f32), scale: f32, over: [usize; 4]) -> Display {
+        let (width, height) = (area.right().ceil() as usize, area.bottom().ceil() as usize);
+        let mut page = Canvas::new(width as u32, height as u32);
+        let mut display = Display { valid: true, scale, area, ..Display::default() };
+        let mark = rabbithole_engine::remote_frame_color(1);
+        page.data.fill(1);
+        assert!(display.surface.reset(&page));
+        // The marker as the page paints it: mixed where the box covers a pixel in part.
+        let left = area.x.floor() + rect.x * scale - (scroll.0 * scale).round();
+        let top = area.y.floor() + rect.y * scale - (scroll.1 * scale).round();
+        let part = |at: usize, from: f32, size: f32| ((at as f32 + 1.0).min(from + size) - (at as f32).max(from)).clamp(0.0, 1.0);
+        for y in 0..height {
+            for x in 0..width {
+                let cover = part(x, left, rect.w * scale) * part(y, top, rect.h * scale);
+                if cover > 0.0 { page.data[y * width + x] = if cover > 0.998 { mark } else { 2 }; }
+            }
+        }
+        for row in over[1]..over[1] + over[3] { page.data[row * width + over[0]..][..over[2]].fill(1); }
+        let mut child = Canvas::new((rect.w * scale).round() as u32, (rect.h * scale).round() as u32);
+        child.data.fill(5);
+        let anchor = rabbithole_engine::RemoteAnchor::Document;
+        let (origin, clip) = placement(rect, rect, anchor, page_corner(area), scroll, area, scale, None);
+        let painted = painted(rect, rect, anchor, page_corner(area), scroll, scale, None);
+        assert!(display.surface.put(&mut page, &child, origin, clip, mark, 0, 1));
+        display.layers.push(Placement { route, origin, clip, painted, scroll: (0.0, 0.0), interactive: true, revision: 0, token: 1, warp: None, clear: false });
         display
     }
 
@@ -270,7 +304,13 @@ impl Display {
         );
         if ![screen.x, screen.y, screen.right(), screen.bottom()].iter().all(|v| v.is_finite()) { return None; }
         let visible = screen.intersect(&p.clip);
-        if visible.w < 1.0 || visible.h < 1.0 || !self.surface.owns(p.token, visible) { return None; }
+        if visible.w < 1.0 || visible.h < 1.0 { return None; }
+        // A pixel at an edge of the frame that its box covers in part shows the
+        // page too and is the page's, also under a control that reaches it.
+        // Every other one must be the frame's.
+        let (x, y) = (p.clip.x.ceil(), p.clip.y.ceil());
+        let whole = Rect::new(x, y, p.clip.right().floor() - x, p.clip.bottom().floor() - y).intersect(&p.painted);
+        if !self.surface.owns(p.token, visible.intersect(&whole)) { return None; }
         Some((visible, p.clip))
     }
 
@@ -430,7 +470,7 @@ impl Tree {
                 layer
             } else {
                 Placement {
-                    route: node.owner, origin: (area.x, area.y), clip: area,
+                    route: node.owner, origin: page_corner(area), clip: area, painted: area,
                     scroll: display.scroll, interactive: true, revision: root.remote_revision, token: 0, warp: None, clear: false,
                 }
             };
@@ -445,6 +485,7 @@ impl Tree {
             let baked_at = (!owner_frame.has_moving_layers()).then_some(owner_frame.scroll);
             let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor,
                 parent.origin, parent.scroll, parent.clip, scale, baked_at);
+            let painted = painted(node.spec.rect, node.spec.clip, node.spec.anchor, parent.origin, parent.scroll, scale, baked_at);
             let clip = clip.intersect(&area);
             if clip.is_empty() {
                 if parent.interactive && node.takes_keys() { display.away.extend(node.route()); }
@@ -485,7 +526,7 @@ impl Tree {
                 if composed { display.empty.push((token, parent.token)); }
                 if let Some(doc) = gap.filter(|_| owned) {
                     display.gap = Some(Placement {
-                        route: Route::of(&doc.handle), origin: (x, y), interactive: true, clip,
+                        route: Route::of(&doc.handle), origin: (x, y), interactive: true, clip, painted,
                         scroll: doc.scroll, revision: doc.revision, token, warp: None, clear: false,
                     });
                 }
@@ -556,7 +597,7 @@ impl Tree {
             }
             if composed {
                 display.layers.push(Placement {
-                    route, origin: (x, y), clip,
+                    route, origin: (x, y), clip, painted,
                     scroll: placement_scroll(frame, doc.scroll), revision: frame.remote_revision,
                     interactive: node.spec.interactive && parent.interactive && owned, token, warp, clear: under.is_some(),
                 });
@@ -578,7 +619,7 @@ impl Tree {
         let baked_at = (!root.has_moving_layers()).then_some(root.scroll);
         for node in &self.nodes {
             if node.owner.tab & CHILD != 0 || node.spec.clip.is_empty() || node.document.as_ref().is_none_or(|d| d.frame.is_none()) && !root.unders.iter().any(|u| u.id == node.spec.id) { continue; }
-            let (_, clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, (area.x, area.y), scroll, area, scale, baked_at);
+            let (_, clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, page_corner(area), scroll, area, scale, baked_at);
             let clip = clip.intersect(&area);
             if !clip.is_empty() { out.push(clip); }
         }
@@ -599,7 +640,7 @@ impl Tree {
                 (layer.origin, layer.clip, layer.scroll, (!frame.has_moving_layers()).then_some(frame.scroll))
             } else {
                 if root.remote_revision != self.root_revision { continue; }
-                (( area.x, area.y), area, display.scroll, (!root.has_moving_layers()).then_some(root.scroll))
+                (page_corner(area), area, display.scroll, (!root.has_moving_layers()).then_some(root.scroll))
             };
             let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, origin, pscroll, pclip, scale, baked_at);
             let rect = Rect::new(x, y, node.spec.rect.w * scale, node.spec.rect.h * scale)
