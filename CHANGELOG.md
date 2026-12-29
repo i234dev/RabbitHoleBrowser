@@ -6,6 +6,149 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.84
+
+On Android you can pinch to zoom and move around the page with two fingers.
+On a wide page laid out for a desktop, double-tap a block of text to zoom
+in on it. Double-tap again to zoom out. Turning the phone keeps your
+place. Going Back or reloading a page can restore both the zoom and the
+scroll position.
+
+The browser follows Android's light or dark theme as it changes. To keep
+the same theme, choose Light or Dark in the menu or in Settings. Pages
+that offer a dark theme pick up the same preference through
+`prefers-color-scheme`. Once you dismiss the keyboard, opening the tab
+list keeps the keyboard out of the way.
+
+A drag handle on a row of a list no longer holds up a swipe on the other
+rows. While a long script runs, a separate thread can draw the rows you
+scroll to. When a header sticks to the top of the screen, the browser
+keeps the tiles it already drew. A blurred header shows what moves under
+it as you scroll. Fixed and sticky boxes are drawn where they belong after a
+jump in the page.
+
+A tab that goes out of view on Android can keep a picture of the visible
+part of the page and give its tiles back. With many tabs open, that leaves
+more room to draw the one in front. The browser also responds to requests
+from Android to free memory long after the app went into the background.
+It discards background tabs in steps, not all at once, and keeps those
+where you typed something or that play sound. What you typed in a form
+can come back when you return to it with Back or Forward, or when a
+discarded tab loads again.
+
+Switching to another app after scrolling a long page no longer ends the
+browser on Android. In a test that repeats those steps on one phone, 0.2.83
+ended in 3 of 10 runs and this version in none of 20 (28 December 2026).
+
+The browser can request style sheets, scripts and important images as the
+HTML arrives. It fetches imported modules in the background. An `async`
+script can run while a deferred script is still on its way. When you
+follow a link, the process for the next page can start while the browser
+waits for the response. Cancelling a request frees its connection slot
+even if the server has yet to reply.
+
+Text can appear while a web font is still loading. On a test page where
+two font requests never got an answer, first paint went from 15.1 s to
+0.18 s (two development builds, 27 December 2026).
+
+On pages that change often, the browser reuses measurements of table cells
+and flex items. It can keep the boxes of unchanged rows when rebuilding a
+list. Changing a CSS custom property restyles the elements that use it.
+The JavaScript compiler handles more operations on typed arrays, generators
+and async functions in native code. A completed `await` can release the
+JavaScript environment of a page you left.
+
+A page waiting for data can sleep until the data arrives. In a macOS test
+with a pending `fetch`, the page process went from 84 wakeups per second
+to 0 with the tab in front and from 8 to 0 with it hidden (development
+builds, 26 December 2026). Pausing a video lets
+the decoder sleep. The browser closes the audio output after a period with
+nothing playing.
+
+In a multiline text field, taps, arrow keys and text selection now follow
+the lines on screen. Clicking inside an empty editor puts the caret where
+you can type. Arrow keys work in radio groups and closed drop-down lists.
+Hidden form fields stay hidden even when a style rule applies to all inputs.
+Dates and numbers formatted without an explicit locale use the browser's
+language.
+
+Code written in an HTML attribute such as `onclick` or `onload` finds the
+members of its element, of its form and of the document by name. A shop that
+waited for ever behind a loading picture now finishes loading. A product
+list, icons and a header that were missing on other shops appear.
+
+A window opened by a click appears even when the page was busy and heard of
+the click late. After you leave full screen on a busy page, its button works
+again. An image from the cache has its size as soon as it says it is complete.
+
+Large embedded pages that used to come up blank can now fit on screen
+at a lower resolution. More frames with a transparent background show the
+page underneath. Images created from a page's own `blob:` URLs work in
+backgrounds and masks. Icons missing from some style sheets and SVG
+drawings appear again.
+
+On desktop, generic font families such as `serif` and `sans-serif` use the
+system fonts. On macOS, `system-ui` uses San Francisco. Text can balance
+around floats without splitting a word to even up the lines. A title with
+tight letter spacing can fit without losing its last letters to an ellipsis.
+
+CSS transitions can start when an element first appears with
+`@starting-style`. A box can stay on screen during an exit transition
+with `allow-discrete`. Nested flex containers keep percentage heights,
+and tables share the width of cells that span several columns.
+
+Canvas paths stay in native code as you add to them. The software WebGL
+renderer can generate mipmaps for floating-point textures again when
+linear filtering is enabled in a WebGL 1 context.
+
+If you go Back to a slow page and open Reader view before it arrives, the
+new history entry follows the page still on screen. The loading line stays
+on when the previous page finishes while the next one is on its way.
+
+### Changes to be aware of
+
+- On pages with double-tap zoom, a single tap waits briefly for the next
+  tap. On Android a `touchmove` listener added by the window or document
+  as the finger goes down may arrive too late to stop a swipe.
+- Escape keeps the text and focus in an ordinary field. In a search
+  field it clears the text.
+- A vertical slider follows a drag up and down. A drag across it no longer
+  changes its value.
+- A click follows the address the link has after its click handlers run.
+  On a fragment navigation, `popstate` sees the previous `:target`.
+- A frame waits for earlier scripts that block the parser. The window's
+  `load` event waits for scripts inserted during loading and their imports.
+  A module script whose import cannot be fetched fires `error`.
+- `document.currentScript` still refers to a classic script during the
+  microtasks that run as it finishes. In a module it is `null`.
+- `document.getElementsByName()` returns a live `NodeList`. Removing a
+  matching element while walking the list changes it immediately.
+- In quirks mode some CSS lengths can be written without a unit. This
+  also applies to `@supports` in a quirks mode sheet.
+- Media query lists report changes after the window's `resize` handlers,
+  in the order the lists were created.
+- Setting the width or height of a canvas resets its drawing state at
+  once. A style set just after the resize applies to the next draw.
+
+### Known costs
+
+- Reading `childNodes.length` over and over in a script takes about 48 % more
+  instructions than in 0.2.83. A text that changes while the page scrolls
+  takes about 8 % more, spent on having rows ready to show.
+- An event handler written in an HTML attribute that calls global functions
+  many times takes up to 89 % more instructions in a test loop.
+- On Android, opening a page again after all the tabs of its site were hidden
+  for a while may have to decode some large images again.
+- On one Android test phone, returning to the browser with 35 tabs open
+  took 256 and 371 ms in two runs, against 213 and 231 ms in 0.2.83, which
+  had dropped its background tabs by then. This version kept them.
+- On a Mac, more of the garbage collector's work now falls while a page runs
+  scripts and less while the next page loads. In Speedometer 3.1 some
+  workloads are slower than in 0.2.83; the benchmark record lists each of
+  them.
+- `url()` with request modifiers, such as `integrity()` or `cross-origin()`,
+  is supported only in `@font-face`. Elsewhere, what it names is not loaded.
+
 ## 0.2.83
 
 Navigation: a link to a file, or to an address that answers 204 or 205, no
