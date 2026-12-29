@@ -573,6 +573,9 @@ pub struct Loader {
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
     pub xml_documents: bool,
+    /// The sites where the user wants what lies over the pages taken away
+    /// (`overlays`).
+    pub overlay_sites: Arc<overlays::Sites>,
     /// The document's requests made while it arrived (see [`early`]).
     early: Option<Arc<early::EarlyRequests>>,
     caches: Arc<Mutex<Caches>>,
@@ -1376,6 +1379,7 @@ impl Default for Loader {
             network_policy: Default::default(),
             blobs: Arc::default(),
             xml_documents: false,
+            overlay_sites: Arc::default(),
             early: None,
             caches: Arc::new(Mutex::new(Caches::default())),
         }
@@ -3359,6 +3363,8 @@ pub struct Page {
     pub cosmetic_sheet: Option<Stylesheet>,
     /// What the user had taken away from over the page.
     pub(crate) overlays: overlays::State,
+    /// What of that goes on by itself: none in most pages.
+    pub(crate) standing: Option<Box<overlays::standing::Standing>>,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
     /// `history.scrollRestoration` is `manual`.
@@ -4011,6 +4017,7 @@ impl Engine {
             cosmetic_rescan: false,
             cosmetic_sheet: None,
             overlays: Default::default(),
+            standing: None,
             image_state: images::ImageState::default(),
             resources: Default::default(),
             svg_filters: Default::default(),
@@ -4114,6 +4121,8 @@ impl Engine {
         if let Some(sheet) = page.cosmetic_sheet.clone() {
             page.sheets.push(sheet);
         }
+        // (Before the first picture.)
+        self.set_overlay_site_of_new(&mut page);
         if let Some(fragment) = page.url.fragment.clone() {
             page.set_target(Some(&fragment));
         }

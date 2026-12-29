@@ -1537,6 +1537,7 @@ impl Engine {
                     ClickTarget::Element(c)
                 };
                 let over = (page.frame_depth == 0).then(|| self.over_page(page));
+                page.overlays_pressed(c);
                 let (a, o) = self.click_element_depth(page, target, Some((x, y)), m, 0, count.max(1), &mut dispatched);
                 if let Some(over) = over.filter(|_| document.is_for(&page.doc)) { self.note_opened(page, over); }
                 // mouseup may have disabled the candidate. Report an actual

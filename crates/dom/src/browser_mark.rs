@@ -15,6 +15,8 @@ pub enum BrowserMark {
     Press,
     /// Its `inert` attribute does not count.
     Reach,
+    /// It is rendered even if a rule of the user's hides it.
+    Keep,
 }
 
 impl Document {
@@ -31,6 +33,11 @@ impl Document {
             None => self.browser_marks.remove(&node),
         };
         if old != mark { self.record(Mutation::Node { node }); }
+    }
+
+    /// The elements with this mark.
+    pub fn browser_marked(&self, mark: BrowserMark) -> Vec<NodeId> {
+        self.browser_marks.iter().filter(|(_, m)| **m == mark).map(|(&n, _)| n).collect()
     }
 
     /// The document gives way to another in its place (`document.open()`).

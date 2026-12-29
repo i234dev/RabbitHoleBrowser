@@ -123,6 +123,8 @@ pub(crate) struct IndexedRule {
     /// Some declaration is `revert` / `revert-layer`.
     pub(crate) uses_rollback: bool,
     uses_custom_function: bool,
+    /// A rule of the user's ([`rabbithole_css::RULE_USER_HIDES`]).
+    user_hides: bool,
     /// Inside `@starting-style`: matches only while [`with_starting_rules`].
     pub(crate) starting: bool,
 }
@@ -513,6 +515,7 @@ impl RuleIndex {
                     uses_attr,
                     uses_rollback,
                     uses_custom_function,
+                    user_hides: rule.flags & rabbithole_css::RULE_USER_HIDES != 0,
                 });
                 if is_slotted_selector(sel) {
                     self.slotted.push(idx);
@@ -1034,6 +1037,8 @@ pub(crate) struct ElementOut {
     /// `sibling-count()`, so it must be restyled whenever its parent's list
     /// of child elements changes.
     pub(crate) sibling_dep: bool,
+    /// A rule of the user's hides it.
+    pub(crate) user_hides: bool,
     /// The custom properties its declarations (and those of its pseudo-elements) name.
     pub(crate) reads: crate::vars::Names,
 }
@@ -1368,7 +1373,35 @@ pub(crate) fn compute_element<'a>(
     if let Some(mark) = doc.browser_mark(node) {
         apply_browser_mark(&mut out, mark);
     }
+    if out.user_hides { apply_user_rule(doc, node, &mut out); }
     out
+}
+
+/// An element that a rule of the user's matched when it was styled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserHidden {
+    pub node: NodeId,
+    /// Without the rule it would be seen.
+    pub shown: bool,
+}
+
+rabbithole_tls::thread_local! {
+    static USER_HIDDEN: std::cell::RefCell<Vec<UserHidden>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What rules of the user's matched on this thread since the last time.
+pub fn take_user_hidden() -> Vec<UserHidden> {
+    USER_HIDDEN.take()
+}
+
+#[cold]
+fn apply_user_rule(doc: &Document, node: NodeId, out: &mut ElementOut) {
+    use rabbithole_dom::BrowserMark;
+    // (No rule takes the page itself away.)
+    if Some(node) == doc.html_element() || Some(node) == doc.body() { return; }
+    let shown = !out.style.display.is_none() && out.style.visibility == Visibility::Visible && out.style.opacity > 0.0;
+    USER_HIDDEN.with_borrow_mut(|all| all.push(UserHidden { node, shown }));
+    if doc.browser_mark(node) != Some(BrowserMark::Keep) { apply_browser_mark(out, BrowserMark::Hide); }
 }
 
 /// What the user had the browser do to this element, over any rule.
@@ -1398,7 +1431,7 @@ fn apply_browser_mark(out: &mut ElementOut, mark: rabbithole_dom::BrowserMark) {
             if style.pointer_events == PointerEvents::None { style.pointer_events = PointerEvents::Auto; }
         }
         BrowserMark::Press => Rc::make_mut(&mut out.style).pointer_events = PointerEvents::Auto,
-        BrowserMark::Reach => {}
+        BrowserMark::Reach | BrowserMark::Keep => {}
     }
 }
 
@@ -1428,6 +1461,7 @@ fn compute_element_shared<'a>(
     let mut rollback = false;
     let mut need_functions = false;
     let mut scoped_rules = false;
+    let mut hidden = false;
     matched.clear();
     let index = scopes.for_scope(doc.containing_shadow_root(node));
     let index_id = index as *const RuleIndex as usize;
@@ -1442,6 +1476,10 @@ fn compute_element_shared<'a>(
         #[cfg(test)]
         RULES_TRIED.with(|n| n.set(n.get() + 1));
         if let Some(proximity) = r.match_proximity(doc, node, cx) {
+            if r.user_hides {
+                hidden = true;
+                continue;
+            }
             need_attrs |= r.uses_attr;
             rollback |= r.uses_rollback;
             need_functions |= r.uses_custom_function;
@@ -1556,7 +1594,7 @@ fn compute_element_shared<'a>(
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc, node));
-    let share = if need_attrs || scoped_rules || functions.is_some() || sample_attr { None } else { share };
+    let share = if need_attrs || scoped_rules || functions.is_some() || sample_attr || hidden { None } else { share };
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
         cq: (cq_w.to_bits(), cq_h.to_bits()),
@@ -1595,6 +1633,7 @@ fn compute_element_shared<'a>(
     let mut out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     // (Such a style is not shared: the scope is there only with `need_attrs`.)
     out.reads = reads;
+    out.user_hides = hidden;
     out.sibling_dep = need_attrs && TREE_POS_READ.with(std::cell::Cell::get);
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
@@ -2244,7 +2283,7 @@ fn cascade_matched(
     }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false, reads: Default::default() };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false, user_hides: false, reads: Default::default() };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }

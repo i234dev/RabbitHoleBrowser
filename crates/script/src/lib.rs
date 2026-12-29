@@ -2066,6 +2066,12 @@ impl ScriptHost {
         }
     }
 
+    /// Is there a listener that could keep the page from scrolling and no
+    /// longer can?
+    pub fn has_demoted(&self) -> bool {
+        self.state.borrow().listeners.values().flatten().any(|l| l.demoted && !l.removed.get())
+    }
+
     /// The touch that begins is on something of the page's to drag: whoever
     /// hears it may cancel it.
     pub fn set_touch_owned(&self, owned: bool) {

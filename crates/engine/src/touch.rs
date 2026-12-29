@@ -595,6 +595,11 @@ impl TouchState {
         self.finger(id).is_some_and(|s| !s.pointer_cancelled)
     }
 
+    /// Is no finger down?
+    pub(crate) fn is_idle(&self) -> bool {
+        self.fingers.is_empty()
+    }
+
     pub(crate) fn pointer_active_any(&self) -> bool {
         self.fingers.iter().any(|s| !s.pointer_cancelled)
     }

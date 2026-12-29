@@ -17,6 +17,19 @@
 //! * What has a password, a payment or text of the user in it stays, and so
 //!   do menus, players, editors, what the user opened and can close, and
 //!   what is the page itself.
+//! * What came back afterwards, and the sites where the user wants this
+//!   always, are in [`standing`]. Without being asked, less is hidden: see
+//!   [`By::Site`].
+
+mod selector;
+pub(crate) mod standing;
+
+pub use rabbithole_adblock::overlay as rules;
+pub use selector::valid_rule;
+pub use standing::{Site, Sites};
+
+/// Rules offered for one page at most.
+pub const MOST_RULES: usize = 8;
 
 use std::collections::HashMap;
 
@@ -34,6 +47,10 @@ const POINTS: usize = COLUMNS * ROWS;
 const ROUNDS: usize = 4;
 /// Score from which something is hidden (see [`Look::score`]).
 const ENOUGH: u32 = 5;
+/// The same when nobody asked.
+const PLAIN: u32 = 7;
+/// Things hidden that are known again when they come back.
+const KNOWN: usize = 16;
 /// Text read of the page or of one element at most.
 const TEXT: usize = 60_000;
 /// Elements looked at below one at most; more is too large to be sure of.
@@ -69,6 +86,56 @@ pub struct Removed {
     pub scroll_to: Option<f32>,
 }
 
+/// Who wants something hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    /// The user, who sees it; `anyway`: also what cannot be looked at.
+    User { anyway: bool },
+    /// The user did, and here it is again: nothing else goes.
+    Again,
+    /// The user chose the site. What may be of use stays: a cookie dialog,
+    /// anything with a field or a frame in it, what came with a press or had
+    /// one in it.
+    Site,
+}
+
+impl By {
+    fn anyway(self) -> bool { self == By::User { anyway: true } }
+    fn user(self) -> bool { matches!(self, By::User { .. }) }
+}
+
+/// What something that was hidden looks like when it is back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Known {
+    tag: String,
+    /// The tree it is in, by the tag of its host.
+    host: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    text: String,
+}
+
+impl Known {
+    fn new(page: &Page, n: NodeId) -> Known {
+        let doc = &page.doc;
+        let names = |name| doc.attr(n, name).unwrap_or("").split_ascii_whitespace().filter(|c| selector::stable(c)).map(str::to_string).collect::<Vec<_>>();
+        Known {
+            tag: doc.tag(n).unwrap_or("").to_string(),
+            host: doc.containing_shadow_root(n).and_then(|r| doc.shadow_host(r)).and_then(|h| doc.tag(h)).map(str::to_string),
+            id: names("id").pop(),
+            classes: names("class"),
+            text: visible_text(page, n, 200).split_whitespace().collect::<Vec<_>>().join(" "),
+        }
+    }
+
+    /// Is `self` what `old` was? By what it says or, if it says nothing, by
+    /// its names. (The same frame of a dialog may say something else.)
+    fn is(&self, old: &Known) -> bool {
+        let named = self.id.is_some() && self.id == old.id || !old.classes.is_empty() && self.classes == old.classes;
+        self.tag == old.tag && self.host == old.host && if self.text.len() >= 8 { self.text == old.text } else { self.text == old.text && named }
+    }
+}
+
 /// What was done to a page, to undo it.
 #[derive(Debug, Default)]
 pub(crate) struct State {
@@ -81,6 +148,8 @@ pub(crate) struct State {
     was: Option<(f32, f32)>,
     /// What came over the page in a click of the user.
     opened: Vec<NodeId>,
+    /// What was hidden.
+    known: Vec<Known>,
 }
 
 impl Page {
@@ -99,6 +168,25 @@ impl Page {
             self.overlays = State { document: Some(self.doc.weak_identity()), ..State::default() };
         }
         &mut self.overlays
+    }
+
+    /// Was `n` hidden before, or is it like something that was?
+    fn was_taken_away(&self, n: NodeId) -> bool {
+        self.overlays_are_current() && !self.overlays.known.is_empty() && {
+            let new = Known::new(self, n);
+            self.overlays.known.iter().any(|old| new.is(old))
+        }
+    }
+
+    /// A rule hid a modal: Undo has a mark to take away.
+    fn note_hidden_by_rule(&mut self, n: NodeId) {
+        let marked = &mut self.overlays_state().marked;
+        if !marked.contains(&n) { marked.push(n); }
+    }
+
+    /// Is something of this document hidden?
+    fn overlays_gone(&self) -> bool {
+        self.ruled() || self.overlays_are_current() && !self.overlays.known.is_empty()
     }
 }
 
@@ -119,7 +207,7 @@ fn html_or_body(doc: &Document, n: NodeId) -> bool {
 
 /// `n` and what it is in, in the tree that is rendered.
 fn ancestors(doc: &Document, n: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    std::iter::successors(Some(n), |&n| doc.flat_parent(n))
+    std::iter::successors(Some(n), |&n| doc.flat_parent(n).or_else(|| doc.shadow_host(n)))
 }
 
 /// Are there more elements below `root`, and in the frames there, than are
@@ -240,23 +328,28 @@ struct Layer {
 
 /// One search, with what it read of the page.
 struct Look {
-    /// Length of the page's text.
-    text: usize,
+    by: By,
+    /// Length of the page's text, once it was asked for.
+    text: Option<usize>,
     is_page: HashMap<NodeId, bool>,
     /// Something that takes room over the page is there with reason.
     kept: bool,
 }
 
 impl Look {
-    fn new(page: &Page) -> Look {
-        Look { text: page.doc.body().map_or(0, |b| visible_text(page, b, TEXT).len()), is_page: HashMap::new(), kept: false }
+    fn new(by: By) -> Look {
+        Look { by, text: None, is_page: HashMap::new(), kept: false }
+    }
+
+    fn text(&mut self, page: &Page) -> usize {
+        *self.text.get_or_insert_with(|| page.doc.body().map_or(0, |b| visible_text(page, b, TEXT).len()))
     }
 
     /// Is it the page itself, or most of it?
     fn is_page(&mut self, page: &Page, n: NodeId) -> bool {
         if let Some(&known) = self.is_page.get(&n) { return known; }
-        let own = visible_text(page, n, TEXT).len();
-        let is = own > 0 && (own * 10 > self.text * 4 || self.text.saturating_sub(own) < 200)
+        let (own, text) = (visible_text(page, n, TEXT).len(), self.text(page));
+        let is = own > 0 && (own * 10 > text * 4 || text.saturating_sub(own) < 200)
             || any_below(&page.doc, n, |n| page.doc.tag(n) == Some("main") || page.doc.attr(n, "role") == Some("main"));
         self.is_page.insert(n, is);
         is
@@ -300,7 +393,8 @@ impl Look {
     }
 
     /// What is to be hidden of what is on top now.
-    fn choose(&mut self, page: &Page, lock: Lock, before: bool, anyway: bool) -> Result<Vec<NodeId>, Left> {
+    fn choose(&mut self, page: &Page, lock: Lock, before: bool) -> Result<Vec<NodeId>, Left> {
+        let (by, anyway) = (self.by, self.by.anyway());
         let layers = self.layers(page);
         let dimmed: usize = layers.iter().filter(|l| l.backdrop).map(|l| l.points).sum();
         let modal = top_modal(&page.doc);
@@ -310,19 +404,26 @@ impl Look {
         let low_sheet = only_bars && (dimmed > 0 || lock.styles && !lock.already && !before);
         let mut chosen = Vec::new();
         for (layer, bar) in layers.iter().zip(&bars).filter(|(l, _)| !l.backdrop) {
+            let back = page.was_taken_away(layer.root);
+            if by == By::Again && !back {
+                self.kept |= bar.is_none();
+                continue;
+            }
             // Headers, players and carts at an edge leave the page usable,
             // whatever it listens for; a low sheet over a dimmed page, or one
             // whose styles lock it, does not.
-            if bar.is_some_and(|bottom| !(bottom && low_sheet)) { continue; }
-            if layer.points * 4 < POINTS && dimmed == 0 && bar.is_none() && modal != Some(layer.root) { continue; }
+            if !back && bar.is_some_and(|bottom| !(bottom && low_sheet)) { continue; }
+            if !back && layer.points * 4 < POINTS && dimmed == 0 && bar.is_none() && modal != Some(layer.root) { continue; }
             if asks_sign_in(page, layer.root) { return Err(Left::SignIn); }
             if holds_typed(page, layer.root) { return Err(Left::Typed); }
             // (A backdrop that came in the click may be all that was seen of it.)
             let opened = page.overlays_are_current() && page.overlays.opened.iter().any(|&o| {
                 layers.iter().filter(|l| l.backdrop || l.root == layer.root).any(|l| contains(&page.doc, l.root, o) || contains(&page.doc, o, l.root))
             });
-            if opened && any_below(&page.doc, layer.root, |n| closes(page, n)) { return Err(Left::Opened); }
-            if is_needed(page, layer.root) || self.score(page, layer, dimmed, lock) < ENOUGH {
+            if !back && opened && (by == By::Site || any_below(&page.doc, layer.root, |n| closes(page, n))) { return Err(Left::Opened); }
+            let enough = if by == By::Site { PLAIN } else { ENOUGH };
+            let plain = by != By::Site || back || !may_be_of_use(page, layer.root) && (lock.styles || modal == Some(layer.root) || page.viewport_scroll_end().1 >= 1.0);
+            if !plain || is_needed(page, layer.root) || !back && self.score(page, layer, dimmed, lock) < enough {
                 self.kept = true;
                 continue;
             }
@@ -345,6 +446,18 @@ impl Look {
         }
         Ok(chosen)
     }
+}
+
+/// Is there something in it for the user to fill in, or that cannot be read?
+/// Did the user press in it? (Nobody asked for it to go.)
+fn may_be_of_use(page: &Page, root: NodeId) -> bool {
+    page.user_activation_active() || is_too_large(page, root)
+        || page.overlays_pressed_on().is_some_and(|n| contains(&page.doc, root, n))
+        || any_below(&page.doc, root, |n| match page.doc.tag(n) {
+            Some("select" | "textarea" | "iframe" | "frame" | "object" | "embed" | "video") => true,
+            Some("input") => !page.doc.attr(n, "type").is_some_and(|t| ["hidden", "button", "submit", "image", "reset"].iter().any(|b| t.eq_ignore_ascii_case(b))),
+            _ => page.doc.attr(n, "contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")) || matches!(page.doc.attr(n, "role"), Some("textbox" | "radio" | "checkbox" | "switch" | "slider" | "option")),
+        })
 }
 
 /// A box over all of the page with nothing in it.
@@ -398,27 +511,58 @@ impl Engine {
 
     /// Hide what keeps the user from the page and let it scroll. `anyway`:
     /// also what [`Left::Frame`] and [`Left::Large`] are about.
+    /// What was hidden goes again if it comes back (see
+    /// [`Engine::look_for_overlays`]).
     pub fn remove_overlays(&self, page: &mut Page, anyway: bool) -> Removed {
+        let done = self.clear_page(page, By::User { anyway });
+        if done.hidden > 0 || done.freed { page.watch_overlays(); }
+        done
+    }
+
+    fn clear_page(&self, page: &mut Page, by: By) -> Removed {
         let mut done = Removed::default();
         if page.doc.fullscreen_element().is_some() { return done; }
         self.restyle(page);
         let was = page.page_scroll;
         page.overlays_state();
         let already = page.overlays_freed();
+        let mut look = Look::new(by);
+        // Something of this page is gone, so its lock has nothing to be for.
+        let gone = page.overlays_gone();
+        let site = page.standing_site();
+        let (unlock, ignore) = (site.is_some_and(|s| s.unlock_scroll), site.is_some_and(|s| s.ignore_touch));
+        if !by.user() && !gone && !unlock && !ignore && look.layers(page).iter().all(|l| bar(page, l.root).is_some()) { return done; }
         let (freeing, styles, needs_overlay) = self.free_page(page, &mut done);
         let roots: Vec<NodeId> = [Some(Document::ROOT), page.doc.html_element(), page.doc.body()].into_iter().flatten().collect();
         // (A page can stop the finger and the wheel instead. So does one with
         // a map or a carousel: alone it says nothing.)
         let stops = page.viewport_scroll_end().1 >= 1.0 && page.script.host.as_ref().is_some_and(|h| h.root_stops_scroll(&roots));
-        let lock = Lock { styles, any: styles || already || stops, already };
-        let consent = crate::consent::detect(page).map(|d| d.frames.first().copied().unwrap_or(d.root));
-        let mut look = Look::new(page);
-        let mut hidden = Vec::new();
+        // (Nor does it when nobody asked.)
+        let lock = Lock { styles, any: styles || by != By::Site && (already || stops), already };
+        let find_consent = |page: &Page| crate::consent::detect(page).map(|d| d.frames.first().copied().unwrap_or(d.root));
+        let part_of = |page: &Page, n: NodeId, c: NodeId| contains(&page.doc, n, c) || contains(&page.doc, c, n);
+        let mut consent = if by.user() { find_consent(page) } else { None };
+        let mut hidden: Vec<NodeId> = Vec::new();
+        let mut back = false;
+        let known_before = page.overlays_state().known.clone();
         for _ in 0..ROUNDS {
-            match look.choose(page, lock, !hidden.is_empty(), anyway) {
+            match look.choose(page, lock, gone && !by.user() || !hidden.is_empty()) {
                 Ok(found) if found.is_empty() => break,
                 Ok(found) => {
+                    if by == By::Site {
+                        consent = consent.or_else(|| find_consent(page));
+                        if consent.is_some_and(|c| found.iter().any(|&n| part_of(page, n, c))) {
+                            look.kept = true;
+                            break;
+                        }
+                    }
                     for n in found {
+                        let known = Known::new(page, n);
+                        let all = &mut page.overlays_state().known;
+                        if all.iter().any(|old| known.is(old)) { back = true; } else {
+                            if all.len() == KNOWN { all.remove(0); }
+                            all.push(known);
+                        }
                         page.doc.set_browser_mark(n, Some(BrowserMark::Hide));
                         hidden.push(n);
                     }
@@ -434,17 +578,25 @@ impl Engine {
         // Or it can have got listeners since that stop it: the others no longer do.
         let again = already && stops;
         let newly = !already || !freeing.is_empty() || again;
+        let loose = lock.styles || again || ignore && stops && !already;
+        // (Nobody asked: a lock goes with what it was for, or by a rule.)
+        let asked = by.user() || gone || unlock || ignore;
         // What stays has the page locked with reason.
-        if done.left.is_some() || hidden.is_empty() && (look.kept || !(lock.styles || again) || !newly || needs_overlay) {
+        if done.left.is_some() || hidden.is_empty() && (look.kept || !loose || !newly || needs_overlay && !gone && !unlock || !asked) {
             for (n, old) in freeing { page.doc.set_browser_mark(n, old); }
+            page.overlays_state().known = known_before;
             for n in hidden { page.doc.set_browser_mark(n, None); }
             self.restyle(page);
             return Removed { left: done.left, ..Removed::default() };
         }
         done.hidden = hidden.len();
-        done.consent = consent.is_some_and(|c| hidden.iter().any(|&n| contains(&page.doc, n, c) || contains(&page.doc, c, n)));
+        done.consent = consent.is_some_and(|c| hidden.iter().any(|&n| part_of(page, n, c)));
+        if back {
+            let rules = hidden.iter().filter_map(|&n| selector::rule_for(page, n, &hidden)).collect();
+            page.add_session_rules(rules);
+        }
         let mut marks: Vec<NodeId> = freeing.into_iter().map(|(n, _)| n).collect();
-        if !hidden.is_empty() { marks.extend(self.reach_page(page, &look)); }
+        if !hidden.is_empty() { marks.extend(self.reach_page(page, &mut look)); }
         marks.extend(hidden);
         let unpressed: Vec<NodeId> = [page.doc.html_element(), page.doc.body()].into_iter().flatten()
             .filter(|&n| page.doc.browser_mark(n).is_none() && page.styles.get(n).is_some_and(|s| s.pointer_events == PointerEvents::None)).collect();
@@ -452,7 +604,7 @@ impl Engine {
             page.doc.set_browser_mark(n, Some(BrowserMark::Press));
             marks.push(n);
         }
-        if lock.any {
+        if lock.any || loose || stops {
             done.freed = newly;
             page.overlays.freed = true;
             page.overlays.was.get_or_insert(was);
@@ -491,11 +643,13 @@ impl Engine {
     }
 
     /// The part of the page an overlay had made `inert` can be used again.
-    fn reach_page(&self, page: &mut Page, look: &Look) -> Vec<NodeId> {
+    fn reach_page(&self, page: &mut Page, look: &mut Look) -> Vec<NodeId> {
         let mut inert: Vec<NodeId> = page.doc.descendants(Document::ROOT)
             .filter(|&n| page.doc.attr(n, "inert").is_some() && page.doc.browser_mark(n).is_none()).collect();
         // (With what is beside it: a header, a footer.)
-        let around: Vec<_> = inert.iter().filter(|&&n| visible_text(page, n, TEXT).len() * 10 > look.text * 4).map(|&n| page.doc.parent(n)).collect();
+        if inert.is_empty() { return inert; }
+        let text = look.text(page);
+        let around: Vec<_> = inert.iter().filter(|&&n| visible_text(page, n, TEXT).len() * 10 > text * 4).map(|&n| page.doc.parent(n)).collect();
         inert.retain(|&n| around.contains(&page.doc.parent(n)));
         for &n in &inert { page.doc.set_browser_mark(n, Some(BrowserMark::Reach)); }
         inert
@@ -503,7 +657,7 @@ impl Engine {
 
     /// Is something hidden or freed in this page?
     pub fn overlays_removed(&self, page: &Page) -> bool {
-        page.overlays_are_current() && (page.overlays.freed || !page.overlays.marked.is_empty())
+        page.ruled() || page.overlays_are_current() && (page.overlays.freed || !page.overlays.marked.is_empty())
     }
 
     /// Undo what [`Engine::remove_overlays`] did, every time it was asked.
@@ -511,6 +665,9 @@ impl Engine {
     pub fn show_overlays(&self, page: &mut Page) -> Option<(f32, f32)> {
         for n in std::mem::take(&mut page.overlays_state().marked) { page.doc.set_browser_mark(n, None); }
         page.overlays.freed = false;
+        page.overlays.known.clear();
+        for n in page.doc.browser_marked(BrowserMark::Keep) { page.doc.set_browser_mark(n, None); }
+        page.pause_overlays();
         if let Some(host) = page.script.host.as_mut() { host.set_yielding(&[]); }
         self.overlays_changed(page);
         page.overlays.was.take()
