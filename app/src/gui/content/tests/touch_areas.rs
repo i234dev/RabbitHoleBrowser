@@ -307,3 +307,17 @@ fn an_area_follows_an_element_moved_by_a_style_change() {
     let a = after(&h, &rx, 2, "a.style.marginTop = '300px'");
     assert!(!a.everywhere && at(&a, 50.0, 350.0) && !at(&a, 50.0, 50.0), "{a:?}");
 }
+
+#[test]
+fn a_slider_is_an_area_that_keeps_the_pan_along_its_track() {
+    let style = "display:block;margin:0;width:100px;height:20px";
+    for (more, bits) in [("", TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH), (";width:20px;height:100px;writing-mode:vertical-lr", TOUCH_ACTION_PAN_X | TOUCH_ACTION_PINCH)] {
+        let a = areas(&format!("<input id=a type=range style='{style}{more}'>"), "");
+        assert!(!a.everywhere && !a.action_unknown, "{a:?}");
+        assert_eq!((pans(&a, 10.0, 10.0), pans(&a, 10.0, 300.0)), (bits, ALL), "{more}");
+    }
+    let (h, rx) = open(&page(&format!("<input id=a type=range style='{style}'>"), ""));
+    assert_eq!(pans(&after(&h, &rx, 1, ""), 10.0, 10.0), TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH);
+    assert_eq!(pans(&after(&h, &rx, 2, "a.disabled = true"), 10.0, 10.0), ALL);
+    assert_eq!(pans(&after(&h, &rx, 3, "a.disabled = false; a.type = 'text'"), 10.0, 10.0), ALL);
+}
