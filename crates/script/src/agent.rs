@@ -827,6 +827,12 @@ pub(crate) fn release_document(state: &Rc<RefCell<HostState>>) {
     st.inline_handlers.clear();
     st.timers.clear();
     st.rafs.clear();
+    // Nothing serves these once the document is gone, and their roots
+    // would keep the realm, which keeps this state.
+    let imports = st.modules.take_imports();
+    let reactions = std::mem::take(&mut st.shadow.ce_queue);
+    drop(st);
+    drop((imports, reactions));
 }
 
 /// The host of realm `index` is gone: the realm (and the host objects that

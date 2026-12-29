@@ -274,7 +274,7 @@ fn an_unchanged_heap_is_not_compacted_again() {
         assert!(first >= 1, "no pass: {:?}", r.gc_pacing_report());
         for _ in 0..3 { settle(&mut r); }
         assert_eq!(r.compaction_passes(), first, "nothing was made since");
-        assert_eq!(show(&mut r, "keep = keep.map(function (o) { return { id: o.id, name: 'nm' + (o.id % 10) } }); keep.length"), "150000");
+        assert_eq!(show(&mut r, "for (var n = 0; n < 2; n++) keep = keep.map(function (o) { return { id: o.id, name: 'nm' + (o.id % 10) } }); keep.length"), "150000");
         settle(&mut r);
         assert!(r.compaction_passes() > first, "every object is a new one");
     }

@@ -131,6 +131,10 @@ const IDLE_GC_STEP: Duration = Duration::from_millis(4);
 /// work (scripts running, messages handled): small, but every turn takes
 /// one, so the teardown always finishes.
 const BUSY_TEARDOWN_STEP: Duration = Duration::from_millis(2);
+
+/// How long the pages of removed frames wait for idle time before busy
+/// turns free them too.
+const PARKED_FRAMES_WAIT: Duration = Duration::from_secs(2);
 /// A teardown still running this long after the navigation takes slices of
 /// [`ESCALATED_TEARDOWN_STEP`] in busy turns.
 const TEARDOWN_ESCALATE_AFTER: Duration = Duration::from_secs(3);
@@ -446,6 +450,11 @@ pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync
 #[cfg(test)]
 pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(Instant, Instant)>)>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether pages were still parked to be freed the last time each tab went
+/// to sleep, of the tabs a test lists here.
+#[cfg(test)]
+pub(crate) static TEST_PARKED: std::sync::Mutex<Vec<(u64, Option<bool>)>> = std::sync::Mutex::new(Vec::new());
+
 /// Notes one sleep for [`TEST_SLEEPS`] when it ends.
 #[cfg(test)]
 struct Asleep { tab: u64, asked: Option<Duration>, at: Instant }
@@ -453,6 +462,9 @@ struct Asleep { tab: u64, asked: Option<Duration>, at: Instant }
 #[cfg(test)]
 impl Asleep {
     fn new(tab: u64, asked: Option<Duration>) -> Asleep {
+        let mut parked = TEST_PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = parked.iter_mut().find(|e| e.0 == tab) { e.1 = Some(rabbithole_js::heap::teardown_pending()); }
+        drop(parked);
         Asleep { tab, asked, at: Instant::now() }
     }
 }
@@ -680,6 +692,8 @@ struct Worker {
     /// Heaps of replaced pages wait to be freed in slices
     /// (`rabbithole_js::heap::teardown_step`).
     teardown_more: bool,
+    /// Since when, for pages of removed frames.
+    parked_since: Option<Instant>,
     /// A navigation happened: once its old page is gone, trim the caches
     /// it held and give the allocator's free memory back (off the
     /// critical path).
@@ -924,6 +938,7 @@ impl Worker {
             last_input: Instant::now(),
             gc_more: false,
             teardown_more: false,
+            parked_since: None,
             post_navigation_due: None,
             reclaim_retry: None,
             scroll_event_pending: false,
@@ -1147,7 +1162,14 @@ impl Worker {
             self.send_session_changes();
             let t3 = Instant::now();
             self.flush();
-            if self.teardown_more {
+            // Pages of frames that went are parked as well. They wait for a
+            // quiet moment, unless none comes: scripts that take frames in
+            // and out are busy with something else just then.
+            if !self.teardown_more && rabbithole_js::heap::teardown_pending() {
+                self.teardown_more = true;
+                self.parked_since = Some(Instant::now());
+            }
+            if self.teardown_more && (self.post_navigation_due.is_some() || self.parked_since.is_none_or(|t| t.elapsed() > PARKED_FRAMES_WAIT)) {
                 // A teardown older than this takes bigger slices.
                 let old = self.post_navigation_due.is_some_and(|t| t.elapsed() > TEARDOWN_ESCALATE_AFTER);
                 self.teardown_slice(if old { ESCALATED_TEARDOWN_STEP } else { BUSY_TEARDOWN_STEP });
@@ -1288,10 +1310,13 @@ impl Worker {
     fn teardown_slice(&mut self, step: Duration) {
         // Only what the teardown frees is quarantined: the new page's own
         // garbage stays reusable, so it does not spread over fresh chunks.
-        rabbithole_js::alloc::quarantine_frees(true);
+        // (Without a navigation no reclaim follows to take it: a removed
+        // frame's memory is for the page to use again.)
+        rabbithole_js::alloc::quarantine_frees(self.post_navigation_due.is_some());
         self.teardown_more = rabbithole_js::heap::teardown_step(Instant::now() + step);
         rabbithole_js::alloc::quarantine_frees(false);
         if !self.teardown_more {
+            self.parked_since = None;
             if let Some(st) = rabbithole_js::heap::take_teardown_stats() {
                 crate::gui::memlog::log_line(&format!(
                     "teardown tab={} heaps={} slots={} slices={} total={:?} max_slice={:?} since_nav={:?}",

@@ -770,7 +770,7 @@ pub fn reclaim_in_background(done: impl FnOnce(ReclaimStats, std::time::Duration
     }
     #[cfg(not(windows))]
     {
-        bg::start(Box::new(done), true)
+        bg::start(Box::new(done), true, 0)
     }
 }
 
@@ -785,7 +785,7 @@ pub fn reclaim_quarantine_in_background(done: impl FnOnce(ReclaimStats, std::tim
     }
     #[cfg(not(windows))]
     {
-        bg::start(Box::new(done), false)
+        bg::start(Box::new(done), false, 0)
     }
 }
 
@@ -830,8 +830,30 @@ pub fn quarantine_cache() {
 const RETURN_MIN_FALL: isize = 8 << 20;
 const RETURN_MIN_INTERVAL_MS: u64 = 2_000;
 const RETURN_BACKOFF_MS: u64 = 30_000;
+/// A round starts no sooner than this many times what the last one took.
+const RETURN_SHARE: u64 = 20;
+/// Milliseconds the last round took.
+static LAST_RETURN_TOOK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long after a round began another may. A round holds every free block
+/// while it runs, so what a page allocates meanwhile takes new chunks, which
+/// makes the next round longer: with rounds of a second every two, a page on
+/// a phone that kept freeing and allocating as much grew without bound.
+/// (What it holds is not all of them: see [`return_reserve`].)
+fn return_wait(took_ms: u64, nothing_new: bool) -> u64 {
+    let least = if nothing_new { RETURN_BACKOFF_MS } else { RETURN_MIN_INTERVAL_MS };
+    least.max(took_ms.saturating_mul(RETURN_SHARE))
+}
 static HIGH_LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LAST_RETURN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The free blocks of each size class a round leaves in the pool, for what the
+/// threads allocate while it runs: more when the last one was long, none when
+/// it was short. In refills of a thread (see [`REFILL_BYTES`]).
+#[cfg(not(windows))]
+fn return_reserve(took_ms: u64) -> usize {
+    (took_ms / 20).min(64) as usize
+}
+
 /// The last round found nothing to return: wait longer unless live bytes fell.
 static LAST_RETURN_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Pages and chunks returned to the OS by [`pool_return_tick`] rounds.
@@ -854,7 +876,7 @@ fn mono_ms() -> u64 {
 /// thread; the caller only hands over its lists) when live bytes fell by 8 MB
 /// below their high mark, or free blocks reached the pool from another
 /// thread's cache, at most every 2 s (30 s after a round that returned
-/// nothing, unless live bytes fell). Also answers a pending flush request and
+/// nothing, unless live bytes fell) and a twentieth of the time. Also answers a pending flush request and
 /// asks the other threads to flush for the next round. Returns whether a
 /// round started; `done` then runs on the reclaim thread.
 pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + Send + 'static) -> bool {
@@ -867,16 +889,21 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
         return false;
     }
     let now = mono_ms();
-    let wait = if !fell && LAST_RETURN_EMPTY.load(Ordering::Relaxed) { RETURN_BACKOFF_MS } else { RETURN_MIN_INTERVAL_MS };
+    let wait = return_wait(LAST_RETURN_TOOK_MS.load(Ordering::Relaxed), !fell && LAST_RETURN_EMPTY.load(Ordering::Relaxed));
     let last = LAST_RETURN_MS.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < wait {
         return false;
     }
     let wrapped = move |st: ReclaimStats, took: std::time::Duration| {
         LAST_RETURN_EMPTY.store(st.released_chunks == 0 && st.decommitted_pages == 0, Ordering::Relaxed);
+        LAST_RETURN_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
         done(st, took)
     };
-    if !reclaim_in_background(wrapped) {
+    #[cfg(windows)]
+    let started = reclaim_in_background(wrapped);
+    #[cfg(not(windows))]
+    let started = bg::start(Box::new(wrapped), true, return_reserve(LAST_RETURN_TOOK_MS.load(Ordering::Relaxed)));
+    if !started {
         return false;
     }
     RETURN_ROUNDS.fetch_add(1, Ordering::Relaxed);
@@ -959,6 +986,8 @@ mod bg {
     /// latter are chains of batches, see [`Pool`]).
     struct Job {
         lists: [[usize; NCLASS]; 3],
+        /// See [`return_reserve`].
+        reserve: usize,
         done: Done,
     }
 
@@ -992,13 +1021,45 @@ mod bg {
         lists
     }
 
-    pub(super) fn start(done: Done, cache: bool) -> bool {
+    /// Give back to the pool up to `refills` refills of each class from the
+    /// blocks of the pool a job took, before it walks the rest.
+    pub(super) unsafe fn keep_reserve(lists: &mut [usize; NCLASS], refills: usize) {
+        if refills == 0 { return; }
+        for (k, list) in lists.iter_mut().enumerate() {
+            let head = *list as *mut u8;
+            if head.is_null() { continue; }
+            // (The blocks follow each other within a batch, and the batches too.)
+            let (mut batch, mut last, mut left) = (head, head, refills * REFILL_BYTES / class_size(k));
+            let rest = loop {
+                left -= 1;
+                let next = next_of(last);
+                if left == 0 {
+                    if next.is_null() { break next_batch(batch); }
+                    // The batch is cut here: what follows is one of its own.
+                    *(next as *mut *mut u8).add(1) = next_batch(batch);
+                    set_next(last, null_mut());
+                    break next;
+                }
+                if !next.is_null() { last = next; continue; }
+                let following = next_batch(batch);
+                if following.is_null() { break following; }
+                (batch, last) = (following, following);
+            };
+            *list = rest as usize;
+            POOL.with(|pool| {
+                *(batch as *mut *mut u8).add(1) = pool.lists[k] as *mut u8;
+                pool.lists[k] = head as usize;
+            });
+        }
+    }
+
+    pub(super) fn start(done: Done, cache: bool, reserve: usize) -> bool {
         let Some(tx) = sender() else { return false };
         if BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
         // SAFETY: the job owns the lists until it gives them back.
-        let job = Job { lists: unsafe { detach(cache) }, done };
+        let job = Job { lists: unsafe { detach(cache) }, reserve, done };
         if let Err(e) = tx.send(job) {
             // The thread is gone: give the blocks back.
             unsafe { restore(&e.0.lists) };
@@ -1010,8 +1071,10 @@ mod bg {
     }
 
     fn main(rx: Receiver<Job>) {
-        while let Ok(job) = rx.recv() {
+        while let Ok(mut job) = rx.recv() {
             let t = Instant::now();
+            // SAFETY: as below.
+            unsafe { keep_reserve(&mut job.lists[2], job.reserve) };
             // SAFETY: the job owns its lists exclusively.
             let st = unsafe { reclaim_job(&job.lists) };
             let took = t.elapsed();
@@ -2044,6 +2107,49 @@ mod tests {
             let slot = find_slot(base).expect("a free block of a chunk that is gone");
             assert_eq!(bytes, USED[slot].load(Ordering::Relaxed), "blocks lost in a chunk");
         }
+    }
+
+    /// Threads find free blocks in the pool while a long round walks the
+    /// others, and none is lost or given twice.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_round_leaves_blocks_for_the_threads() {
+        assert_eq!((return_reserve(14), return_reserve(200), return_reserve(5_000)), (0, 10, 64));
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // A class that nothing else in the tests uses this much.
+        let (k, n) = (class_of(960), 400usize);
+        let mut blocks = vec![[0u64; 120]; n];
+        let at = |i: usize, b: &mut Vec<[u64; 120]>| b[i].as_mut_ptr() as *mut u8;
+        for cut in [1usize, 2, 5, 40] {
+            // Batches of 7 blocks, chained as the pool chains them.
+            let mut lists = [0usize; NCLASS];
+            for start in (0..n).step_by(7).rev() {
+                let end = (start + 7).min(n);
+                for i in start..end {
+                    let next = if i + 1 < end { at(i + 1, &mut blocks) } else { null_mut() };
+                    unsafe { set_next(at(i, &mut blocks), next) };
+                }
+                unsafe { *(at(start, &mut blocks) as *mut *mut u8).add(1) = lists[k] as *mut u8 };
+                lists[k] = at(start, &mut blocks) as usize;
+            }
+            // (Of a class of its own: the pool's list is put aside meanwhile.)
+            let before = POOL.with(|pool| std::mem::take(&mut pool.lists[k]));
+            unsafe { bg::keep_reserve(&mut lists, cut) };
+            let kept = POOL.with(|pool| std::mem::replace(&mut pool.lists[k], before));
+            let mut seen = std::collections::BTreeSet::new();
+            let mut count = |chain: usize| { let mut c = 0; unsafe { join_batches(chain as *mut u8, |p| { assert!(seen.insert(p as usize), "given twice"); c += 1; }) }; c };
+            let want = (cut * REFILL_BYTES / class_size(k)).min(n);
+            assert_eq!((count(kept), count(lists[k])), (want, n - want), "{cut} refills");
+            assert_eq!(seen.len(), n);
+        }
+    }
+
+    #[test]
+    fn long_rounds_are_further_apart() {
+        assert_eq!(return_wait(14, false), RETURN_MIN_INTERVAL_MS);
+        assert_eq!(return_wait(1_000, false), 20_000);
+        assert_eq!(return_wait(14, true), RETURN_BACKOFF_MS);
+        assert_eq!(return_wait(2_000, true), 40_000);
     }
 
     #[test]

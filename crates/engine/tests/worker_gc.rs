@@ -195,7 +195,10 @@ fn run(framed: bool, stress: bool) {
     say(&mut engine, &mut page, framed, "ping", &|t| t.ends_with("pong 6 6"));
     let h = worker_heap(&engine, &mut page);
     let live = h["live_objects"].as_u64().unwrap();
-    assert!(live < 100_000, "the worker's garbage was collected between tasks: {h}");
+    // (Nobody gives this worker idle time, so what the collector lets a busy
+    // script allocate between two cycles may still be there: see `gc_headroom`.
+    // It made 1.6 million objects.)
+    assert!(live < 200_000, "the worker's garbage was collected between tasks: {h}");
     drop(page);
     teardown_finish();
 }
