@@ -9,8 +9,8 @@ use std::cell::RefCell;
 /// A request that violates a policy, which may only want a report.
 pub(crate) struct Found {
     effective: &'static str,
-    url: Url,
-    violations: Vec<Violation>,
+    pub url: Url,
+    pub violations: Vec<Violation>,
 }
 
 /// The source lists of a document, and the violations found with them.
@@ -30,9 +30,10 @@ impl<'a> Sources<'a> {
     }
 
     /// Whether what `url` answered, through the `origins` of its redirects,
-    /// may be used.
+    /// may be used. (Its own was looked at when it was asked for.)
     pub fn accept(&self, effective: &'static str, url: &Url, origins: &[String]) -> bool {
-        self.csp.is_empty() || self.note(effective, url, way(origins, |hop| csp::check_url(self.csp, effective, hop, true)))
+        let own = url.origin();
+        self.csp.is_empty() || self.note(effective, url, way(origins.iter().filter(|origin| **origin != own), |hop| csp::check_url(self.csp, effective, hop, true)))
     }
 
     pub fn take(self) -> Vec<Found> {

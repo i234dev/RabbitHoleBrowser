@@ -2414,7 +2414,7 @@ impl Loader {
                 continue;
             }
             // (The page asks again about this one, and reports it.)
-            if refuses(&rabbithole_net::csp::check_url(csp, "img-src", &url, false)) {
+            if refuses(&rabbithole_net::csp::check_url(csp, images::source_directive(doc, n), &url, false)) {
                 continue;
             }
             if let Some(timings) = &self.timings {
@@ -2430,10 +2430,12 @@ impl Loader {
         }
         let requests: Vec<_> = wanted.iter().map(|(n, u, _)| ImageRequest::new(u.clone(), images::cors_credentials(doc, *n))).collect();
         let caches = self.fetch_images_with_hints(&requests, None);
+        let sources = Sources::new(csp);
         wanted
             .into_iter()
             .zip(requests)
-            .filter_map(|((n, _, d), request)| caches.images.get(&request.key(self)).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
+            .filter_map(|((n, _, d), request)| caches.images.get(&request.key(self)).cloned().flatten()
+                .filter(|img| sources.accept(images::source_directive(doc, n), &request.url, images::origins(img))).map(|img| (n, images::apply_density(img, d))))
             .collect()
     }
 

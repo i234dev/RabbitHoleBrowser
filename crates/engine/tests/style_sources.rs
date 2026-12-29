@@ -1,4 +1,5 @@
-//! The images and fonts that a sheet names, and the policies of its document.
+//! The images and fonts that a sheet or an element names, and the policies of
+//! their document.
 
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Page, Viewport};
@@ -38,6 +39,12 @@ fn serve(far: &str) -> Server {
                 let (status, head, body) = match path.strip_prefix("/far/") {
                     Some(rest) => ("302 Found", format!("Location: {far}/{rest}\r\n"), ""),
                     None if path.ends_with(".svg") => ("200 OK", "Content-Type: image/svg+xml\r\n".into(), SVG),
+                    None if path == "/fetch.js" => ("200 OK", "Content-Type: text/javascript\r\nContent-Security-Policy: connect-src 'self'\r\n".into(),
+                        "const told = []; onsecuritypolicyviolation = v => told.push(v.effectiveDirective + ' ' + new URL(v.blockedURI).pathname);
+                        const xhr = u => new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', u); x.onload = () => done('ok'); x.onerror = () => done('error'); x.send(); });
+                        (async () => { const got = [];
+                            for (const u of ['i.svg', 'far/i.svg']) got.push(await fetch(u).then(() => 'ok', () => 'error'), await xhr(u));
+                            postMessage(got.concat(told).join()); })()"),
                     None if path.ends_with(".js") => ("200 OK", "Content-Type: text/javascript\r\nContent-Security-Policy: font-src 'none'\r\n".into(),
                         "Promise.all(['f.ttf', 'data:font/ttf,x'].map(u => new FontFace('F', `url(${u})`).load().then(() => 'ok', e => e.name))).then(r => postMessage(r.join()))"),
                     None => ("200 OK", "Content-Type: font/ttf\r\n".into(), "a font"),
@@ -270,4 +277,92 @@ fn each_image_and_font_out_of_the_sources_is_reported_once_at_the_document() {
     eval(&e, &mut page, "document.getElementById('a').style.width = '50px'");
     settle(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "told.sort().join()"), "#document font-src /f.ttf,#document img-src /i.svg");
+}
+
+#[test]
+fn an_image_of_an_element_follows_the_sources_after_a_redirect() {
+    let far = serve("");
+    let near = serve(&far.origin);
+    let far_too = format!("img-src 'self' {}", far.origin);
+    for element in [
+        "<img id=i src=/far/i.svg>",
+        "<img id=i srcset='/far/i.svg 1x'>",
+        "<picture><source srcset=/far/i.svg><img id=i></picture>",
+        "<input id=i type=image src=/far/i.svg>",
+        "<video id=i poster=/far/i.svg></video>",
+    ] {
+        for prefetch in [true, false] {
+            let mut e = engine(prefetch);
+            // (The second and the later pages find it in the cache.)
+            for (policy, shown) in [("img-src 'self'", false), ("", true), ("img-src 'self'", false), (far_too.as_str(), true)] {
+                let mut page = open(&mut e, &near, policy, "");
+                eval(&e, &mut page, &format!("window.told = []; document.addEventListener('securitypolicyviolation', v => told.push([v.target.id, v.effectiveDirective, new URL(v.blockedURI).pathname].join(' '))); \
+                    document.body.insertAdjacentHTML('beforeend', `{element}`)"));
+                settle(&e, &mut page);
+                let name = format!("prefetch {prefetch}: {policy}: {element}");
+                let node = page.doc.element_by_id("i").unwrap();
+                assert_eq!(page.images.get(&node).is_some_and(|image| !image.broken), shown, "{name}");
+                assert_eq!(eval(&e, &mut page, "told.join()"), if shown { "" } else { "i img-src /far/i.svg" }, "{name}");
+                // One that is there from the start.
+                let html = format!("<!doctype html><meta http-equiv=Content-Security-Policy content=\"{policy}\">{element}");
+                let mut page = e.load_html(&html, Url::parse_absolute(&format!("{}/page.html", near.origin)).unwrap(), VIEW);
+                settle(&e, &mut page);
+                let node = page.doc.element_by_id("i").unwrap();
+                assert_eq!(page.images.get(&node).is_some_and(|image| !image.broken), shown, "{name}: from the start");
+            }
+        }
+    }
+}
+
+/// An object shows an image as an object: the image sources say nothing of it.
+#[test]
+fn an_image_of_an_object_follows_the_object_sources() {
+    let server = serve("");
+    for element in ["<object type=image/png data=/i.svg></object>", "<embed type=image/png src=/i.svg>"] {
+        for prefetch in [true, false] {
+            for (policy, asked) in [("", true), ("img-src 'none'", true), ("object-src 'none'", false), ("img-src 'none'; object-src 'self'", true)] {
+                let mut e = engine(prefetch);
+                let html = format!("<!doctype html><meta http-equiv=Content-Security-Policy content=\"{policy}\">{element}");
+                let mut page = e.load_html(&html, Url::parse_absolute(&format!("{}/page.html", server.origin)).unwrap(), VIEW);
+                settle(&e, &mut page);
+                assert_eq!(server.was_asked("/i.svg"), asked, "prefetch {prefetch}: {policy}: {element}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_icon_of_a_page_comes_from_the_image_sources() {
+    let far = serve("");
+    let near = serve(&far.origin);
+    let far_too = format!("img-src 'self' {}", far.origin);
+    let mut e = engine(true);
+    for (icon, policy, shown) in [
+        ("/i.svg", "", true),
+        ("/i.svg", "img-src 'self'", true),
+        ("/i.svg", "img-src 'none'", false),
+        ("/far/i.svg", "", true),
+        ("/far/i.svg", "img-src 'self'", false),
+        ("/far/i.svg", far_too.as_str(), true),
+    ] {
+        for kept in [true, false] {
+            if !kept { e.loader.clear_caches(); }
+            let html = format!("<!doctype html><meta http-equiv=Content-Security-Policy content=\"{policy}\"><link rel=icon href={icon}>x");
+            let mut page = e.load_html(&html, Url::parse_absolute(&format!("{}/page.html", near.origin)).unwrap(), VIEW);
+            settle(&e, &mut page);
+            assert_eq!(page.favicon().is_some(), shown, "kept {kept}: {policy}: {icon}");
+        }
+    }
+}
+
+#[test]
+fn what_a_worker_fetches_follows_its_sources_after_a_redirect() {
+    let far = serve("");
+    let near = serve(&far.origin);
+    let mut e = engine(true);
+    let mut page = open(&mut e, &near, "", "");
+    assert_eq!(outcome(&e, &mut page, "new Worker('/fetch.js').onmessage = m => out = m.data"),
+        "ok,ok,error,error,connect-src /far/i.svg,connect-src /far/i.svg");
+    // (Not followed: the other server hears nothing.)
+    assert!(!far.was_asked("/i.svg"));
 }

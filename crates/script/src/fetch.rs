@@ -2496,12 +2496,8 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     run_fetch_read_jobs(realm, started) || any
 }
 
-/// The check of each redirect target against `directive` (documents only: a
-/// worker's violations are reported from its own checks).
+/// The check of each redirect target against `directive`.
 fn fetch_redirect_check(directive: &'static str) -> Option<(rabbithole_net::RedirectCheck, crate::csp::RedirectGuard)> {
-    if state().borrow().worker_info.is_some() {
-        return None;
-    }
     crate::csp::redirect_check(crate::csp::RedirectKind::Url(directive))
 }
 
@@ -2802,6 +2798,11 @@ fn fetch_under(realm: &mut Realm, args: &[Value], directive: &'static str) -> Js
         }
     }
     let result = if url.starts_with("blob:") { blob_url_request(&url, &request.method, &request.headers) } else { with_env(|env| env.fetch(request)) };
+    if let Some((guard, requested, directive)) = csp_guard {
+        for target in guard.take() {
+            crate::csp::blocks(realm, directive, &target, Some(&requested), None);
+        }
+    }
     drop(keepalive);
     match result {
         Ok(resp) => {

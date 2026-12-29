@@ -11,7 +11,7 @@ use rabbithole_css::{parse_media_query, MediaEnv};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Image, Rect};
 use rabbithole_layout::LayoutBox;
-use rabbithole_net::Url;
+use rabbithole_net::{csp::{Policy, Violation}, Url};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -644,6 +644,12 @@ pub(crate) fn is_image_element(doc: &Document, n: NodeId) -> bool {
     }
 }
 
+/// The directive for the image of the element `n`: an object is one whatever
+/// it shows (CSP3 §6.1.9).
+pub(crate) fn source_directive(doc: &Document, n: NodeId) -> &'static str {
+    if matches!(doc.tag(n), Some("object" | "embed")) { "object-src" } else { "img-src" }
+}
+
 pub(crate) fn is_lazy(doc: &Document, n: NodeId) -> bool {
     doc.is_element(n, "img") && doc.attr(n, "loading").is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"))
 }
@@ -868,7 +874,8 @@ pub struct ImageState {
     pub(crate) events: Vec<(NodeId, &'static str, Option<String>)>,
     /// Image requests Content Security Policy refused (img-src), to report
     /// before their error events.
-    csp_violations: Vec<(NodeId, Url)>,
+    /// (with what was found, when only the way the response came tells it).
+    csp_violations: Vec<(NodeId, Url, Vec<Violation>)>,
     /// Loads completed by prefetch before the document had a script host.
     initial_loads: Vec<(NodeId, String)>,
     /// While fetches are in flight, the poll deadline stays fixed until
@@ -1614,7 +1621,7 @@ impl Engine {
         // display size hints).
         let mut fetch_nodes: Vec<(NodeId, String)> = Vec::new();
         // The page's CSP list, built when the first new request needs it.
-        let mut csp: Option<Vec<rabbithole_net::csp::Policy>> = None;
+        let mut csp: Option<Vec<Policy>> = None;
         let mut blobs = HashMap::new();
         for n in nodes {
             let layout_w = rects.get(&n).map(|(r, _)| r.w);
@@ -1716,9 +1723,9 @@ impl Engine {
             // Content Security Policy (img-src): a refused request fails.
             let policies = csp.get_or_insert_with(|| crate::page_csp(page));
             if !policies.is_empty() {
-                let violations = rabbithole_net::csp::check_url(policies, "img-src", &url, false);
+                let violations = rabbithole_net::csp::check_url(policies, source_directive(&page.doc, n), &url, false);
                 if !violations.is_empty() {
-                    page.image_state.csp_violations.push((n, url.clone()));
+                    page.image_state.csp_violations.push((n, url.clone(), Vec::new()));
                 }
                 if violations.iter().any(|v| !v.report_only) {
                     changed |= install(page, n, Some(None), request, false);
@@ -1748,7 +1755,8 @@ impl Engine {
                 }
             }
             let image_key = cors_loader.image_key(&request.url, cors);
-            match cors_loader.cached_image(&image_key) {
+            let cached = cors_loader.cached_image(&image_key).map(|image| image.filter(|image| accepts(page, n, &url, image, policies)));
+            match cached {
                 Some(None) if environment_update => {
                     request.status = Status::Failed;
                     page.image_state.environment_reqs.insert(n, request);
@@ -1784,7 +1792,7 @@ impl Engine {
             };
             let mut bg = collect(&Sources::new(&[]));
             // (The policies are looked at only when there is something to ask for.)
-            let policies: &[rabbithole_net::csp::Policy] = if bg.is_empty() { &[] } else { csp.get_or_insert_with(|| crate::page_csp(page)).as_slice() };
+            let policies: &[Policy] = if bg.is_empty() { &[] } else { csp.get_or_insert_with(|| crate::page_csp(page)).as_slice() };
             let sources = Sources::new(policies);
             if !policies.is_empty() {
                 bg = collect(&sources);
@@ -1826,11 +1834,14 @@ impl Engine {
         }
         let mut icon = None;
         if page.image_state.favicon_url.is_none() && self.loader.load_images {
-            if let Some(u) = favicon_url(&page.doc, &page.base_url, &page.url).filter(|u| may_use(u)) {
+            let candidate = favicon_url(&page.doc, &page.base_url, &page.url).filter(|u| may_use(u));
+            let policies: &[Policy] = if candidate.is_none() { &[] } else { csp.get_or_insert_with(|| crate::page_csp(page)).as_slice() };
+            let sources = Sources::new(policies);
+            if let Some(u) = candidate.filter(|u| sources.ask("img-src", u)) {
                 let key = cors_loader.image_key(&u.to_string(), None);
                 page.image_state.favicon_url = Some(key.clone());
                 match self.loader.cached_image(&key) {
-                    Some(r) => page.image_state.favicon = r,
+                    Some(r) => page.image_state.favicon = r.filter(|image| sources.accept("img-src", &u, origins(image))),
                     None => {
                         if page.image_state.in_flight.insert(key) {
                             icon = Some(u.clone());
@@ -1963,9 +1974,13 @@ impl Engine {
         if done.is_empty() {
             return variants;
         }
+        let policies = crate::page_csp(page);
         if let Some(f) = page.image_state.favicon_url.clone() {
             if done.contains_key(&f) {
-                page.image_state.favicon = self.loader.cached_image(&f).flatten();
+                // (The key starts with the address, which holds no space.)
+                let url = f.split(' ').next().and_then(Url::parse_absolute);
+                page.image_state.favicon = self.loader.cached_image(&f).flatten()
+                    .filter(|image| url.as_ref().is_none_or(|url| Sources::new(&policies).accept("img-src", url, origins(image))));
             }
         }
         let loader = self.loader.bound_to_frames_of(page);
@@ -1974,7 +1989,6 @@ impl Engine {
             .filter(|(_, (image_key, _))| done.contains_key(image_key))
             .map(|(key, (image_key, url))| (key.clone(), image_key.clone(), url.clone()))
             .collect();
-        let policies = if finished.is_empty() { Vec::new() } else { crate::page_csp(page) };
         let sources = Sources::new(&policies);
         for (key, image_key, url) in finished {
             page.image_state.bg_pending.remove(&key);
@@ -1994,7 +2008,9 @@ impl Engine {
             .collect();
         let mut changed = bg_changed || variants;
         for (node, key, request) in ready {
-            let cached = self.loader.cached_image(&key);
+            let url = Url::parse_absolute(&request.url);
+            let cached = self.loader.cached_image(&key)
+                .map(|image| image.filter(|image| url.as_ref().is_none_or(|url| accepts(page, node, url, image, &policies))));
             let document = self.loader.is_document_resource(&key);
             let removed = request.removed && self.can_drop_image_pixels(page) && !page.doc.is_connected(node);
             changed |= install(page, node, cached, request, document);
@@ -2007,7 +2023,10 @@ impl Engine {
             .map(|(&node, request)| (node, request.clone()))
             .collect();
         for (node, request) in ready {
-            if let Some(Some(image)) = loader.cached_image_for(&request.url, request.cors) {
+            let url = Url::parse_absolute(&request.url);
+            let image = loader.cached_image_for(&request.url, request.cors).flatten()
+                .filter(|image| url.as_ref().is_none_or(|url| accepts(page, node, url, image, &policies)));
+            if let Some(image) = image {
                 page.image_state.environment_reqs.remove(&node);
                 changed |= install(page, node, Some(Some(image)), request, false);
             } else if let Some(req) = page.image_state.environment_reqs.get_mut(&node) {
@@ -2415,11 +2434,16 @@ impl Engine {
             return out;
         }
         // Violations first: the report task was queued before the error.
-        for (n, url) in std::mem::take(&mut page.image_state.csp_violations) {
+        for (n, url, found) in std::mem::take(&mut page.image_state.csp_violations) {
             let Some(mut host) = page.script.host.take() else { break };
+            let directive = source_directive(&page.doc, n);
             {
                 let mut env = crate::scripting::EngineEnv { engine: self, page };
-                host.csp_report_url(&mut env, "img-src", n, &url);
+                if found.is_empty() {
+                    host.csp_report_url(&mut env, directive, n, &url);
+                } else {
+                    host.csp_report_found(&mut env, n, &url, &found);
+                }
                 host.run_jobs(&mut env);
             }
             page.script.host = Some(host);
@@ -2485,6 +2509,15 @@ fn favicon_url(doc: &Document, base: &Url, page: &Url) -> Option<Url> {
 /// are not fetched from the network).
 pub(crate) fn is_dangling_fetch(url: &str) -> bool {
     !url.trim_start().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) && Url::potentially_dangling_markup(url)
+}
+
+/// Whether the element `n` may show `image`, the response to its request for
+/// `url`, under the policies `csp`. What violates them is kept to report.
+fn accepts(page: &mut Page, n: NodeId, url: &Url, image: &Image, csp: &[Policy]) -> bool {
+    let sources = Sources::new(csp);
+    let accepted = sources.accept(source_directive(&page.doc, n), url, origins(image));
+    page.image_state.csp_violations.extend(sources.take().into_iter().map(|found| (n, found.url, found.violations)));
+    accepted
 }
 
 /// Put a fetch result on an element (`None` = failed). Returns true when
