@@ -390,9 +390,10 @@
     fsFrameQueued = true;
     requestAnimationFrame(fsRun);
   }
-  function fsRun() {
-    fsFrameQueued = false;
-    // Elements unfullscreened by removal: their document gets the event.
+  // Elements unfullscreened by removal or by the browser: their document gets
+  // the event. Returns whether the browser took any that is still there.
+  function fsNotice() {
+    let taken = false;
     for (const [doc, known] of fsKnown) {
       let now = fsList(doc);
       const gone = known.filter((el) => !now.includes(el));
@@ -401,16 +402,36 @@
         for (const el of now) { N.fullscreenState(el, false); gone.push(el); }
         now = fsList(doc);
       }
-      for (const el of gone) if (!fsPending.some((e) => e[1] === el && e[0] === 'fullscreenchange')) fsPending.push(['fullscreenchange', el, doc]);
+      for (const el of gone) {
+        if (fsPending.some((e) => e[1] === el && e[0] === 'fullscreenchange')) continue;
+        fsPending.push(['fullscreenchange', el, doc]);
+        taken = taken || el.isConnected;
+      }
       if (now.length) fsKnown.set(doc, now); else fsKnown.delete(doc);
     }
+    return taken;
+  }
+  function fsDispatch() {
+    fsLeft = false;
     const batch = fsPending.splice(0);
     for (const [type, el, doc] of batch) {
       const target = el && el.isConnected && fsDoc(el) === doc ? el : doc;
       target.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
     }
+  }
+  function fsRun() {
+    fsFrameQueued = false;
+    fsNotice();
+    fsDispatch();
     fsWatchEscape();
     if (fsKnown.size) fsSchedule();
+  }
+  // An element is about to enter. When the browser ended fullscreen since the
+  // last frame the page has not heard of it, and in the next frame it would
+  // find fullscreen on as before: it hears of the exit now.
+  let fsLeft = false;
+  function fsTellExit() {
+    if (fsNotice() || fsLeft) fsDispatch();
   }
   function fsTrack(doc) { fsKnown.set(doc, fsList(doc)); fsSchedule(); }
   function fsReady(el) {
@@ -463,7 +484,10 @@
     else N.consumeUserActivation();
     return new Promise((resolve, reject) => {
       queueMicrotask(() => {
-        if (error || !fsActive(doc) || !fsReady(el)) {
+        const refused = () => error || !fsActive(doc) || !fsReady(el);
+        if (!refused()) fsTellExit();
+        // (What the page did in that event counts.)
+        if (refused()) {
           fsPending.push(['fullscreenerror', el, doc]); fsSchedule();
           reject(new TypeError('Fullscreen request denied'));
           return;
@@ -545,11 +569,13 @@
   N.setFactory('frameFullscreen', (el, on) => {
     let doc = el.ownerDocument;
     if (on) {
+      if (el.isConnected && fsTop(doc) !== el) fsTellExit();
       if (el.isConnected && fsTop(doc) !== el) { N.fullscreenState(el, true); fsPending.push(['fullscreenchange', el, doc]); fsTrack(doc); }
       return;
     }
     while (el && fsList(doc).includes(el)) {
       N.fullscreenState(el, false); fsPending.push(['fullscreenchange', el, doc]); fsTrack(doc);
+      fsLeft = true;
       if (fsList(doc).length) break;
       let w = doc.defaultView;
       try { el = w && w.frameElement; doc = el && el.ownerDocument; } catch (_) { el = null; }

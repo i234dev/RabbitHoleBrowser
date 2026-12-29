@@ -421,8 +421,9 @@ impl Page {
 
     /// The host leaves fullscreen (Back, a system gesture): every element
     /// of this document and of the frames inside it loses its fullscreen
-    /// flag. The scripts notice at their next animation frame and fire
-    /// `fullscreenchange`. Returns whether anything was fullscreen.
+    /// flag. The scripts notice at their next animation frame, or when
+    /// something enters again before it, and fire `fullscreenchange`.
+    /// Returns whether anything was fullscreen.
     pub fn exit_fullscreen_all(&mut self) -> bool {
         let mut any = false;
         for node in self.doc.fullscreen.clone() {
