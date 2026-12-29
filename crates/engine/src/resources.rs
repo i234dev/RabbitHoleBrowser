@@ -15,7 +15,7 @@
 //! paint for web fonts either: what is still on its way then is handed to
 //! the page (`PendingFonts`), and those fonts delay its `load` event.
 
-use crate::{face_key, CssRequest, Engine, FontFetch, LoadedFont, Loader, Page};
+use crate::{face_key, sources::Sources, CssRequest, Engine, FontFetch, LoadedFont, Loader, Page};
 use rabbithole_dom::Document;
 use rabbithole_style::{FontFace, StyledTree};
 use std::collections::{HashMap, HashSet};
@@ -55,12 +55,13 @@ impl Loader {
     /// The fonts of a document about to be painted, waiting at most
     /// [`FONT_FIRST_PAINT_WAIT`] for the network: those here by then, and
     /// the fetches of the others, which go on.
-    pub(crate) fn fonts_for_first_paint(&self, doc: &Document, styles: &StyledTree) -> (Vec<LoadedFont>, Option<PendingFonts>) {
+    pub(crate) fn fonts_for_first_paint(&self, doc: &Document, styles: &StyledTree, sources: &Sources) -> (Vec<LoadedFont>, Option<PendingFonts>) {
         if styles.font_faces.is_empty() {
             return (Vec::new(), None);
         }
-        let picked = self.pick_fonts(doc, styles, None, &|_| false);
-        let (_, fetch) = self.cached_fonts(&picked);
+        let picked = self.pick_fonts(doc, styles, None, &|_| false, sources);
+        let (_, fetch) = self.cached_fonts(&picked, sources);
+        let csp = Arc::new(sources.csp.to_vec());
         let (tx, rx) = channel();
         let mut pending: HashSet<String> = HashSet::new();
         // A thread each: a slow font must not hold back the others.
@@ -69,10 +70,11 @@ impl Loader {
             pending.insert(key.clone());
             let loader = self.clone();
             let one = FontFetch { requests: vec![request], ..FontFetch::default() };
+            let csp = csp.clone();
             let tx = tx.clone();
             std::thread::spawn(move || {
                 loader.fetch_fonts_into_cache(&one);
-                let data = loader.caches.lock().unwrap().fonts.get(&key).cloned().flatten();
+                let data = loader.caches.lock().unwrap().font(&one.requests[0], &Sources::new(&csp)).flatten();
                 let _ = tx.send(Done::FirstPaint(key, data));
                 loader.notify_arrival();
             });
@@ -91,7 +93,7 @@ impl Loader {
             picked
                 .iter()
                 .filter(|(_, request)| !pending.contains(&request.key))
-                .filter_map(|(face, request)| caches.fonts.get(&request.key).cloned().flatten().map(|data| LoadedFont { face: face.clone(), data }))
+                .filter_map(|(face, request)| caches.font(request, sources).flatten().map(|data| LoadedFont { face: face.clone(), data }))
                 .collect()
         };
         let faces: Vec<_> = fetch.faces.into_iter().filter(|(_, key)| pending.contains(key)).collect();
@@ -207,8 +209,8 @@ impl ResourceLoads {
     }
 
     /// Whether this face's selected request is already in flight.
-    pub(crate) fn is_fetching(&self, face: &FontFace, loader: &Loader) -> bool {
-        !self.fonts_fetching.is_empty() && loader.font_source(face).is_some_and(|r| self.fonts_fetching.contains(&r.key))
+    pub(crate) fn is_fetching(&self, face: &FontFace, loader: &Loader, sources: &Sources) -> bool {
+        !self.fonts_fetching.is_empty() && loader.font_source(face, sources).is_some_and(|r| self.fonts_fetching.contains(&r.key))
     }
 
     fn font_done(&mut self, key: &str) {

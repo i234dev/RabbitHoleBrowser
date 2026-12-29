@@ -3666,6 +3666,9 @@ impl Engine {
         loader.sandbox = loading_sandbox(page, node, popup);
         loader.fetcher.timing = None;
         loader.frame_network_policy(page, node, popup);
+        if !req.url.is_http() {
+            loader.csp = Arc::new(inherited_policies_of(page));
+        }
         let ancestors = if popup { Vec::new() } else { ancestor_origins_of(page) };
         if req.url.scheme == "about" {
             refuse_files_if_opaque(&mut loader);

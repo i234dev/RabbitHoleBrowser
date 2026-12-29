@@ -5,7 +5,7 @@
 //! background fetch + decode with `load`/`error` events, and animated
 //! image playback on the engine tick.
 
-use crate::{Engine, ImageRequest, Page, Viewport};
+use crate::{sources::Sources, Engine, ImageRequest, Page, Viewport};
 use rabbithole_style::ImageUrl;
 use rabbithole_css::{parse_media_query, MediaEnv};
 use rabbithole_dom::{Document, NodeId};
@@ -881,9 +881,9 @@ pub struct ImageState {
     pub(crate) animation_parked: bool,
     /// The engine's clock origin (for `next_script_due` in engine ms).
     pub(crate) clock: Option<Instant>,
-    /// Pending layout key → decoded image cache key. The same address
-    /// can be pending with several different request policies.
-    bg_pending: HashMap<String, String>,
+    /// Pending layout key → decoded image cache key and address. The same
+    /// address can be pending with several different request policies.
+    bg_pending: HashMap<String, (String, Url)>,
     /// Page scroll at the last sync (scroll-driven syncs are throttled).
     last_sync_scroll: (f32, f32),
     /// Images wait to come near (`Status::Deferred`).
@@ -1119,12 +1119,17 @@ pub(crate) fn mask_key(url: &str) -> String {
     format!("{}{url}", rabbithole_layout::MASK_IMAGE_KEY_PREFIX)
 }
 
-fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Image>>, out: &mut Vec<(String, ImageRequest)>) {
+/// The origins the response of `image` came through.
+pub(crate) fn origins(image: &Image) -> &[String] {
+    image.access.as_ref().map_or(&[][..], |access| access.origins.as_slice())
+}
+
+fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Image>>, sources: &Sources, out: &mut Vec<(String, ImageRequest)>) {
     if out.len() >= 64 { return; }
     let mut add = |source: &ImageUrl, mask| {
         let key = layout_key(source, mask);
         if out.len() < 64 && !have.contains_key(key.as_ref()) && !out.iter().any(|(k, _)| k == key.as_ref()) {
-            if let Some(request) = ImageRequest::css(source, mask) {
+            if let Some(request) = ImageRequest::css(source, mask).filter(|r| sources.ask("img-src", &r.url)) {
                 out.push((key.into_owned(), request));
             }
         }
@@ -1136,7 +1141,7 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
         b.style.content.for_each_source(&mut |url| add(url, false));
     }
     for c in &b.children {
-        collect_backgrounds(c, view, have, out);
+        collect_backgrounds(c, view, have, sources, out);
     }
 }
 
@@ -1768,11 +1773,21 @@ impl Engine {
         // cap, or added later by scripts / dynamic classes): load the ones
         // on boxes near the viewport.
         if self.loader.load_images {
-            let mut bg = Vec::new();
-            let everywhere = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
-            collect_backgrounds(&page.layout.root, if page.image_state.defer_off { &everywhere } else { &view }, &page.background_images, &mut bg);
-            if let Some(region) = page.image_state.force_rect {
-                collect_backgrounds(&page.layout.root, &region, &page.background_images, &mut bg);
+            let collect = |sources: &Sources| {
+                let mut bg = Vec::new();
+                let everywhere = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
+                collect_backgrounds(&page.layout.root, if page.image_state.defer_off { &everywhere } else { &view }, &page.background_images, sources, &mut bg);
+                if let Some(region) = page.image_state.force_rect {
+                    collect_backgrounds(&page.layout.root, &region, &page.background_images, sources, &mut bg);
+                }
+                bg
+            };
+            let mut bg = collect(&Sources::new(&[]));
+            // (The policies are looked at only when there is something to ask for.)
+            let policies: &[rabbithole_net::csp::Policy] = if bg.is_empty() { &[] } else { csp.get_or_insert_with(|| crate::page_csp(page)).as_slice() };
+            let sources = Sources::new(policies);
+            if !policies.is_empty() {
+                bg = collect(&sources);
             }
             for (key, request) in bg {
                 if page.image_state.bg_pending.contains_key(&key) || !may_use(&request.url) {
@@ -1793,20 +1808,21 @@ impl Engine {
                 }
                 let image_key = request.key(&cors_loader);
                 match self.loader.cached_image(&image_key) {
-                    Some(Some(img)) => {
+                    Some(Some(img)) if sources.accept("img-src", &request.url, origins(&img)) => {
                         page.background_images.insert(key, img);
                         changed = true;
                     }
-                    Some(None) => {}
+                    Some(_) => {}
                     None => {
+                        page.image_state.bg_pending.insert(key, (image_key.clone(), request.url.clone()));
                         // A pending <img> can share this request with CSS.
-                        if page.image_state.in_flight.insert(image_key.clone()) {
+                        if page.image_state.in_flight.insert(image_key) {
                             to_fetch.push(request);
                         }
-                        page.image_state.bg_pending.insert(key, image_key);
                     }
                 }
             }
+            page.report_found(sources.take());
         }
         let mut icon = None;
         if page.image_state.favicon_url.is_none() && self.loader.load_images {
@@ -1954,17 +1970,20 @@ impl Engine {
         }
         let loader = self.loader.bound_to_frames_of(page);
         let mut bg_changed = false;
-        let finished: Vec<(String, String)> = page.image_state.bg_pending.iter()
-            .filter(|(_, key)| done.contains_key(*key))
-            .map(|(key, image_key)| (key.clone(), image_key.clone()))
+        let finished: Vec<_> = page.image_state.bg_pending.iter()
+            .filter(|(_, (image_key, _))| done.contains_key(image_key))
+            .map(|(key, (image_key, url))| (key.clone(), image_key.clone(), url.clone()))
             .collect();
-        for (key, image_key) in finished {
+        let policies = if finished.is_empty() { Vec::new() } else { crate::page_csp(page) };
+        let sources = Sources::new(&policies);
+        for (key, image_key, url) in finished {
             page.image_state.bg_pending.remove(&key);
-            if let Some(Some(img)) = self.loader.cached_image(&image_key) {
+            if let Some(Some(img)) = self.loader.cached_image(&image_key).filter(|img| img.as_ref().is_none_or(|img| sources.accept("img-src", &url, origins(img)))) {
                 page.background_images.insert(key, img);
                 bg_changed = true;
             }
         }
+        page.report_found(sources.take());
         let ready: Vec<_> = page
             .image_state
             .reqs

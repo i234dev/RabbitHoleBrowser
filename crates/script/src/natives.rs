@@ -1376,6 +1376,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "ttRequired", 0, crate::csp::tt_required_native);
     realm.define_method(o, "setAttributeValue", 3, crate::element::set_attribute_value_native);
     realm.define_method(o, "cspList", 0, crate::csp::csp_list_native);
+    realm.define_method(o, "fetchFont", 1, crate::fetch::fetch_font_native);
     realm.define_method(o, "cspReport", 5, crate::csp::csp_report_native);
     realm.define_method(o, "workletLoad", 1, crate::modules::worklet_load_native);
     realm.define_method(o, "workletFunction", 3, crate::modules::worklet_function_native);
