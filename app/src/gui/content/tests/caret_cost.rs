@@ -1,7 +1,7 @@
 //! What the caret of an editable element costs: nothing of a long document is
 //! looked through for it when a frame is painted, and a page nobody writes in
 //! pays nothing.
-use super::tiled_base::{present, stats, DEV1};
+use super::tiled_base::{diff, present, stats, Dev, DEV1};
 use super::*;
 
 const PARAGRAPHS: usize = 20_000;
@@ -61,9 +61,12 @@ fn caret_at(px: &[u32]) -> Option<(usize, usize, usize)> {
 }
 
 /// A list beside a text field, in a frame of the page.
-fn in_a_frame(field: &str) -> String {
-    let body = format!("<style>#i{{font:16px/20px monospace;color:red;outline:0;border:0;padding:0}}</style><body style='margin:20px;font:16px/20px monospace;color:red'>{field}<ul id=l style='margin:200px 0 0;height:200px'></ul>");
-    format!("<!doctype html><body style='margin:0'><iframe id=f style='border:0;width:700px;height:500px' srcdoc=\"{body}\"></iframe>")
+fn in_a_frame(field: &str) -> String { framed(field, "", "") }
+
+/// The same with more style for the page and for the frame, which shows the page under it.
+fn framed(field: &str, page: &str, frame: &str) -> String {
+    let body = format!("<style>#i{{font:16px/20px monospace;color:red;outline:0;border:0;padding:0;background:none}}</style><body style='margin:20px;font:16px/20px monospace;color:red'>{field}<ul id=l style='margin:200px 0 0;height:200px'></ul>");
+    format!("<!doctype html><body style='margin:0;{page}'><iframe id=f style='border:0;width:700px;height:500px;{frame}' srcdoc=\"{body}\"></iframe>")
 }
 
 /// A thousand items put in and taken out of the list, forty at a time.
@@ -156,4 +159,109 @@ fn the_caret_of_the_page_itself_follows_the_selection() {
     let third = after("getSelection().collapse(i.firstChild,3)").expect("a caret");
     assert!(third.0 > first.0 + 12, "{first:?} to {third:?}");
     assert_eq!(after("i.blur();getSelection().removeAllRanges()"), None);
+}
+
+/// The view of `html` after it loads and after each of `steps`, each with a frame of its own.
+fn seen(tab: u64, html: &str, dev: Dev, steps: &[String]) -> Vec<Vec<u32>> {
+    let (sink, rx) = sink();
+    let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(dev.0, dev.1, dev.2)), sink.clone());
+    h.send(ToContent::SetActive(true));
+    load(&h, html);
+    let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(60), is_frame) else { panic!("first frame") };
+    if let Some(f) = settle(&h, &rx, tab) { last = f; }
+    let mut shots = vec![present(&last, (0.0, 0.0), dev)];
+    for js in steps {
+        h.send(ToContent::Eval(format!("{{const w=f.contentWindow;{js}}}")));
+        if let Some(f) = settle(&h, &rx, tab) { last = f; }
+        shots.push(present(&last, (0.0, 0.0), dev));
+    }
+    shots
+}
+
+/// After each step the page shows what one just loaded shows that takes all
+/// the steps so far at once: nothing is left of a caret that was elsewhere.
+fn leaves_no_trace(tab: u64, name: &str, html: &str, dev: Dev, steps: &[&str]) -> Vec<Vec<u32>> {
+    let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    rabbithole_engine::tiles::set_test_override(Some(true));
+    super::super::tiled::set_transport_test_override(Some(true));
+    let each: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+    let shots = seen(tab, html, dev, &each);
+    for n in 1..=steps.len() {
+        let fresh = seen(tab + n as u64, html, dev, &[steps[..n].join(";")]).pop().unwrap();
+        assert!(shots[n] == fresh, "{name}: step {n}, {}: {}", steps[n - 1], diff(&shots[n], &fresh, dev.0));
+    }
+    rabbithole_engine::tiles::set_test_override(None);
+    super::super::tiled::set_transport_test_override(None);
+    shots
+}
+
+/// The box of the pixels `is` holds for: left, top, width, height, and how many they are.
+fn box_of(px: &[u32], width: u32, is: impl Fn(u32) -> bool) -> Option<(u32, u32, u32, u32, u32)> {
+    let at: Vec<(u32, u32)> = px.iter().enumerate().filter(|(_, p)| is(**p & 0xff_ffff)).map(|(n, _)| (n as u32 % width, n as u32 / width)).collect();
+    let (x0, x1) = (at.iter().map(|p| p.0).min()?, at.iter().map(|p| p.0).max()?);
+    let (y0, y1) = (at.first()?.1, at.last()?.1);
+    Some((x0, y0, x1 + 1 - x0, y1 + 1 - y0, at.len() as u32))
+}
+
+/// The caret in the picture of a frame drawn at its size: a whole box of its color.
+fn whole_caret(px: &[u32], dev: Dev, name: &str) -> (u32, u32, u32, u32) {
+    let (x, y, w, h, n) = box_of(px, dev.0, |p| p == 0x20_21_24).unwrap_or_else(|| panic!("{name}: no caret"));
+    assert_eq!(n, w * h, "{name}: the caret is not whole");
+    assert_eq!(w, dev.2.round() as u32, "{name}: its width");
+    assert!(h as f32 >= 10.0 * dev.2 && h as f32 <= 24.0 * dev.2, "{name}: {h} px high");
+    (x, y, w, h)
+}
+
+/// (The first letter, the third, what is under it changes, a translucent color over that, and away.)
+const WALK: [&str; 6] = ["w.i.focus();w.i.setSelectionRange(1,1)", "w.i.setSelectionRange(3,3)", "w.i.style.background='rgba(0,200,0,.3)'",
+    "w.i.setSelectionRange(1,1)", "w.i.style.background='none'", "w.i.blur()"];
+
+#[test]
+fn a_caret_over_the_page_under_a_frame_leaves_it_as_it_was() {
+    const UNDER: &str = "background:repeating-linear-gradient(45deg,#fd4 0 7px,#4cf 7px 19px,#8e6 19px 24px)";
+    for (tab, frame) in [(37_400, ""), (37_410, "background:#ffe"), (37_420, "background:#ffe;border-radius:12px"), (37_430, "opacity:.99")] {
+        let name = format!("a frame with {frame:?}");
+        let shots = leaves_no_trace(tab, &name, &framed("<input id=i value=abcd>", UNDER, frame), DEV1, &WALK);
+        if frame != "opacity:.99" {
+            let (first, third) = (whole_caret(&shots[1], DEV1, &name), whole_caret(&shots[2], DEV1, &name));
+            assert!(third.0 > first.0 + 12 && third.1 == first.1, "{name}: {first:?} to {third:?}");
+        }
+        assert!(shots[0] != shots[1]);
+        assert!(shots[0] == shots[6], "{name}: {}", diff(&shots[0], &shots[6], DEV1.0));
+    }
+}
+
+#[test]
+fn the_caret_in_a_frame_is_whole_at_a_fractional_scale() {
+    for (tab, dev) in [(37_440, (1000, 750, 1.25)), (37_450, (1080, 1800, 2.625))] {
+        let name = format!("scale {}", dev.2);
+        let shots = leaves_no_trace(tab, &name, &in_a_frame("<input id=i value=abcd>"), dev, &WALK);
+        let (first, third) = (whole_caret(&shots[1], dev, &name), whole_caret(&shots[2], dev, &name));
+        assert!(third.0 as f32 > first.0 as f32 + 12.0 * dev.2 && (third.1, third.3) == (first.1, first.3), "{name}: {first:?} to {third:?}");
+        assert_eq!(whole_caret(&shots[3], dev, &name), third);
+        assert_eq!(whole_caret(&shots[5], dev, &name), first);
+        assert!(shots[0] == shots[6], "{name}: {}", diff(&shots[0], &shots[6], dev.0));
+    }
+}
+
+#[test]
+fn the_caret_goes_where_its_frame_is_drawn() {
+    // (The text is red and the page white: only the caret has less red.)
+    let caret = |px: &[u32], name: &str| box_of(px, DEV1.0, |p| p >> 16 < 0xc0).unwrap_or_else(|| panic!("{name}: no caret"));
+    let near = |a: u32, b: f32| (a as f32 - b).abs() <= 2.0;
+    let html = |frame: &str| framed("<input id=i value=abcd>", "", &format!("transform-origin:0 0;{frame}"));
+    let plain = leaves_no_trace(37_460, "plain", &html(""), DEV1, &WALK);
+    let zoomed = leaves_no_trace(37_470, "scaled", &html("transform:translate(30px,40px) scale(1.5)"), DEV1, &WALK);
+    for n in [1, 2] {
+        let (a, b) = (caret(&plain[n], "plain"), caret(&zoomed[n], "scaled"));
+        assert!(near(b.0, 30.0 + 1.5 * a.0 as f32) && near(b.1, 40.0 + 1.5 * a.1 as f32) && near(b.3, 1.5 * a.3 as f32) && b.2 <= 4, "step {n}: {a:?} to {b:?}");
+    }
+    assert!(zoomed[0] == zoomed[6], "scaled: {}", diff(&zoomed[0], &zoomed[6], DEV1.0));
+    // The frame moves with the caret in it.
+    let moved = leaves_no_trace(37_480, "moving", &html(""), DEV1, &["w.i.focus();w.i.setSelectionRange(3,3)", "f.style.transform='translate(60px,30px)'",
+        "f.style.transform='translate(20px,70px)'", "f.style.transform='none';f.style.marginLeft='40px'", "w.i.blur()"]);
+    let at: Vec<_> = moved[1..5].iter().map(|px| caret(px, "moving")).collect();
+    for (n, by) in [(1, (60, 30)), (2, (20, 70)), (3, (40, 0))] {
+        assert_eq!((at[n].0, at[n].1, at[n].3), (at[0].0 + by.0, at[0].1 + by.1, at[0].3), "move {n}: {at:?}");
+    }
 }
