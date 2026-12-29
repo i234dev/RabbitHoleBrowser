@@ -3656,19 +3656,30 @@ impl Engine {
         shared || self.active_focus_node(page).filter(|&node| page.doc.is_connected(node)).and_then(|node| Self::child_index(page, node)).is_some()
     }
 
-    pub fn frame_key_event_with_paste(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> Option<ScriptOutcome> {
+    /// The frame of `page` whose document has the keyboard.
+    pub(crate) fn keyboard_frame(&self, page: &Page) -> Option<NodeId> {
         let shared_owner = {
             let registry = self.frames.borrow();
             registry.shared_focused_child(page.frame_id).and_then(|frame| registry.frame_owner(frame))
         };
         let node = shared_owner.or_else(|| self.active_focus_node(page)).filter(|&node| page.doc.is_connected(node))?;
-        let i = Self::child_index(page, node)?;
-        let id = page.frames.children[i].id;
-        page.frames.children[i].page.as_ref()?;
-        let mut o = self.with_child(page, i, |child| match self.frame_key_event_with_paste(child, key, code, pressed, m, paste) {
+        page.frames.children[Self::child_index(page, node)?].page.as_ref().map(|_| node)
+    }
+
+    pub fn frame_key_event_with_paste(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> Option<ScriptOutcome> {
+        let node = self.keyboard_frame(page)?;
+        self.in_child(page, node, |child| match self.frame_key_event_with_paste(child, key, code, pressed, m, paste) {
             Some(o) => o,
             None => key_into_page(self, child, key, code, pressed, m, paste),
-        })?;
+        })
+    }
+
+    /// Let the user act in the document of the frame `node` with `f`, and
+    /// take over what comes of it.
+    pub(crate) fn in_child(&self, page: &mut Page, node: NodeId, f: impl FnOnce(&mut Page) -> ScriptOutcome) -> Option<ScriptOutcome> {
+        let i = Self::child_index(page, node)?;
+        let id = page.frames.children[i].id;
+        let mut o = self.with_child(page, i, f)?;
         let mut out = ScriptOutcome { default_prevented: o.default_prevented, ..Default::default() };
         out.new_windows = std::mem::take(&mut o.new_windows);
         out.dialogs = std::mem::take(&mut o.dialogs);

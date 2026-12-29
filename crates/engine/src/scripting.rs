@@ -1312,7 +1312,7 @@ impl HostEnv for EngineEnv<'_> {
         }
         LinkedSheet::Text(sheet.applicable(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into()))
     }
-    fn imported_sheet(&mut self, frame: Option<u64>, node: NodeId, url: &str) -> rabbithole_script::LinkedSheet {
+    fn imported_sheet(&mut self, frame: Option<u64>, node: NodeId, url: &str, modifiers: &rabbithole_css::UrlModifiers, source: &str) -> rabbithole_script::LinkedSheet {
         use rabbithole_script::LinkedSheet;
         let loader = &self.engine.loader;
         let (load_stylesheets, caches) = (loader.load_stylesheets, loader.caches.clone());
@@ -1325,10 +1325,12 @@ impl HostEnv for EngineEnv<'_> {
         };
         let Some(url) = Url::parse_absolute(url) else { return LinkedSheet::NotLoaded };
         let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
-        // Imports are requested without CORS, so no answer opens the sheet of
-        // another origin. That is told without a look at the cache, which
-        // would tell what other pages have loaded.
-        if !matches!(url.scheme.as_str(), "data" | "file") && url.origin() != origin {
+        let source = Url::parse_absolute(source);
+        let document = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
+        let request = crate::CssRequest::import(url.clone(), source.as_ref().unwrap_or(document), Some(modifiers), false);
+        // Keep opaque imports closed without probing another document's cache.
+        let foreign = !matches!(url.scheme.as_str(), "data" | "file") && url.origin() != origin;
+        if foreign && request.cors.is_none() {
             return LinkedSheet::NotReadable;
         }
         if page.doc.blocked_sheets.contains(&node) || url.scheme == "file" && !page.local_files {
@@ -1337,12 +1339,12 @@ impl HostEnv for EngineEnv<'_> {
         if !load_stylesheets {
             return LinkedSheet::Text("".into());
         }
-        let sheet = caches.lock().unwrap().css.get(&crate::page_css_key(page, &url, None)).cloned();
+        let sheet = caches.lock().unwrap().css.get(&request.key(&origin)).cloned();
         match sheet {
             None => LinkedSheet::NotLoaded,
+            Some(sheet) if sheet.failed && foreign => LinkedSheet::NotReadable,
             Some(sheet) if sheet.failed => LinkedSheet::Text("".into()),
-            // (A redirect may have left the origin.)
-            Some(sheet) if !sheet.readable_by(&url, None, &origin, page.local_files) => LinkedSheet::NotReadable,
+            Some(sheet) if !sheet.readable_by(&url, request.cors, &origin, page.local_files) => LinkedSheet::NotReadable,
             Some(sheet) => LinkedSheet::Text(sheet.applicable(page.doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into())),
         }
     }
@@ -2951,6 +2953,8 @@ impl HostEnv for EngineEnv<'_> {
     fn focused_context(&self, frame: Option<u64>) -> Option<u64> {
         self.engine.frames.borrow().focused_context(frame.unwrap_or(self.page.frame_id))
     }
+
+    fn take_composition(&mut self, node: NodeId) -> Option<String> { self.page.take_composition(node) }
 
     fn local_focused_node(&mut self) -> Option<NodeId> {
         self.engine.frames.borrow().local_focused_node(self.page.frame_id)

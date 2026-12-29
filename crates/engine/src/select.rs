@@ -445,6 +445,23 @@ impl Page {
         out
     }
 
+    /// The caret at `point`, next to a character of its text that shows.
+    pub(crate) fn point_box(&self, point: BoundaryPoint) -> Option<Rect> {
+        let runs: Vec<TextRun> = self.text_runs().into_iter().filter(|r| r.src == Some(point.node)).collect();
+        if runs.is_empty() {
+            return None;
+        }
+        let sources = rabbithole_layout::selection::fragment_sources(&self.layout.root, &self.doc, &|n| n == point.node);
+        let at = point.offset as u32;
+        let side = |from: u32, to: u32, end: bool| runs.iter().find_map(|run| {
+            let (a, b) = rabbithole_layout::selection::selected_bytes(&run.text, sources.get(&run.frag)?, from, to)?;
+            Some(Rect::new(run.rect.x + x_at(&self.fonts, run, if end { b } else { a }), run.rect.y, 1.0, run.rect.h))
+        });
+        // (Behind the character before it, so that it stays on the line typed on.)
+        let last = |run: &TextRun| Rect::new(run.rect.right(), run.rect.y, 1.0, run.rect.h);
+        at.checked_sub(1).and_then(|before| side(before, at, true)).or_else(|| side(at, at + 1, false)).or_else(|| runs.last().map(last))
+    }
+
     /// The selection as text (what a copy puts on the clipboard): selected
     /// text in rendering order, lines joined with newlines.
     pub fn selection_text(&self, fonts: &FontContext) -> String {

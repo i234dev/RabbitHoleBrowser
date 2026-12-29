@@ -51,10 +51,9 @@ pub struct FontSource {
     pub url: String,
     /// `format("woff2")` hint, lower-cased.
     pub format: Option<String>,
-    /// `cross-origin(use-credentials)` request modifier (CSS Values 5).
-    pub credentials: bool,
-    /// `integrity("…")` request modifier.
-    pub integrity: Option<String>,
+    /// Request modifiers of this particular source, including its sheet
+    /// when a referrer policy was specified.
+    pub options: Option<std::sync::Arc<rabbithole_css::urls::UrlRequest>>,
 }
 
 /// A collected `@font-face` rule.

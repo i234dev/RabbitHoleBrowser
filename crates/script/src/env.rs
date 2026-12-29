@@ -113,7 +113,9 @@ pub trait HostEnv {
     /// The sheet at `url` that the sheet of element `node` imports. Asked on
     /// every access: rules read before stay closed once the sheet was fetched
     /// again and a redirect took it to another origin.
-    fn imported_sheet(&mut self, _frame: Option<u64>, _node: NodeId, _url: &str) -> LinkedSheet { LinkedSheet::NotLoaded }
+    fn imported_sheet(&mut self, _frame: Option<u64>, _node: NodeId, _url: &str, _modifiers: &rabbithole_css::UrlModifiers, _source: &str) -> LinkedSheet {
+        LinkedSheet::NotLoaded
+    }
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }
@@ -622,6 +624,8 @@ pub trait HostEnv {
     }
     fn focus_node(&mut self, node: Option<NodeId>);
     fn focused_context(&self, _frame: Option<u64>) -> Option<u64> { None }
+    /// The focus leaves `node`: the word composed there, if any.
+    fn take_composition(&mut self, _node: NodeId) -> Option<String> { None }
     fn local_focused_node(&mut self) -> Option<NodeId> {
         self.focused_node(None).flatten()
     }

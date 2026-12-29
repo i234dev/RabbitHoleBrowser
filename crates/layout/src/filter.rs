@@ -93,19 +93,19 @@ pub(crate) fn resolve_urls(b: &crate::tree::LayoutBox, ops: &[FilterOp], ctx: &c
     let mut defs: Vec<(String, Arc<FilterDef>, Arc<rabbithole_svg::SvgTree>)> = Vec::new();
     for o in ops {
         let FilterOp::Url(id) = o else { continue };
-        if defs.iter().any(|d| &d.0 == id) {
+        if defs.iter().any(|d| &d.0 == id.key()) {
             continue;
         }
         let found = (|| {
             if id.starts_with("data:") {
-                let (def, tree) = rabbithole_svg::SvgTree::data_url_filter(id)?;
-                return Some((id.clone(), def, tree));
+                let (def, tree) = rabbithole_svg::SvgTree::data_filter(id, resources)?;
+                return Some((id.key().clone(), def, tree));
             }
             let local;
-            let target = if id.contains('#') {
+            let target: &str = if id.contains('#') {
                 let resources = resources?;
                 if let Some((def, tree)) = resources.filter(id) {
-                    return Some((id.clone(), def, tree));
+                    return Some((id.key().clone(), def, tree));
                 }
                 local = resources.local_filter_id(id)?;
                 &local
@@ -119,7 +119,7 @@ pub(crate) fn resolve_urls(b: &crate::tree::LayoutBox, ops: &[FilterOp], ctx: &c
             let svg = doc.ancestor_or_self(node, |a| doc.is_element(a, "svg"))?;
             let tree = Arc::new(rabbithole_svg::SvgTree::from_dom_with_resources(doc, svg, &style_of, None, resources)?);
             let def = tree.filter(target)?;
-            Some((id.clone(), def, tree))
+            Some((id.key().clone(), def, tree))
         })();
         match found {
             Some(d) => defs.push(d),

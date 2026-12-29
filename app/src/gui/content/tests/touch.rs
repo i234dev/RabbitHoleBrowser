@@ -266,3 +266,16 @@ fn the_start_answer_says_whether_a_pull_moves_the_page() {
     eval(&h, &rx, "document.documentElement.style.overscrollBehaviorY = 'none'");
     assert!(!pulls(300.0));
 }
+
+#[test]
+fn a_native_slider_follows_the_finger() {
+    let (h, rx) = ready("<!doctype html><body style='margin:0'><input id=r type=range style='display:block;margin:0;width:216px;height:20px'>\
+        <script>var log=[];for(const t of ['input','change','click'])r.addEventListener(t,()=>log.push(t+':'+r.value))</script>");
+    touch(&h, 1, TouchPhase::Start, 108.0, 10.0, true);
+    assert_eq!(ack(&rx, 1), (false, crate::gui::touch::TOUCH_ACTION_PAN_Y | crate::gui::touch::TOUCH_ACTION_PINCH));
+    touch(&h, 2, TouchPhase::Move, 158.0, 12.0, true);
+    assert!(!ack(&rx, 2).0);
+    touch(&h, 3, TouchPhase::Move, 58.0, 40.0, true);
+    touch(&h, 4, TouchPhase::End, 58.0, 40.0, false);
+    assert_eq!(eval(&h, &rx, "log.join(',')"), "'input:75,input:25,change:25'");
+}

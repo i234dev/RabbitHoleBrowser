@@ -19,6 +19,7 @@ mod consent;
 mod controls;
 mod vertical_scroll;
 mod editing;
+mod field_menu;
 pub(in crate::gui) mod far;
 mod feeds;
 mod fixed_reuse;
@@ -83,7 +84,12 @@ fn make_sink(flatten: bool) -> (Sink, Received) {
     let tx = Mutex::new(tx);
     let sink: Sink = Arc::new(move |tab, _epoch, msg| {
         let msg = match msg {
-            FromContent::Frame(f) if flatten && f.tiles.is_some() => FromContent::Frame(f.flattened()),
+            FromContent::Frame(f) if flatten && f.tiles.is_some() => {
+                // As the process of a page does when it sends one canvas: that
+                // picture of a blurred box is good at one scroll only.
+                if !f.filters_nothing() { note_still(tab, true); }
+                FromContent::Frame(f.flattened())
+            }
             other => other,
         };
         let _ = tx.lock().unwrap().send((Instant::now(), tab, msg));
@@ -1348,6 +1354,36 @@ fn partial_fixed_backdrop_stays_in_place_and_lets_the_page_scroll_around_it() {
     // Outside the overlay and the header, the page moved exactly.
     let outside = |px: &[u32]| -> Vec<u32> { (40..600).flat_map(|y| px[y * 800..y * 800 + 190].to_vec()).collect() };
     assert!(outside(&speculative) == outside(&repainted));
+}
+
+/// A page read for a while and then scrolled by one step: the margins are
+/// painted by then, so the scroll alone asks for nothing. The blurred box shows
+/// what is below it now, whether the browser filters it or gets one canvas.
+#[test]
+fn a_blurred_box_follows_the_first_scroll_after_a_rest() {
+    let page = BACKDROP_PAGE.replace("#cmp{position:fixed;inset:0;background:rgba(33,41,52,.75)", "#cmp{position:fixed;left:200px;top:150px;width:400px;height:300px;background:rgba(255,255,255,.2)")
+        .replace("#fff 0 13px,#36c 13px 17px", "#fff 0 60px,#36c 60px 120px");
+    // What a page at rest shows after each scroll. Without a new frame, the
+    // browser moves the last one.
+    let pictures = |tab: u64, (sink, rx): (Sink, Received), scrolls: &[f32]| -> Vec<Vec<u32>> {
+        let h = spawn(tab, &sink);
+        load(&h, &page);
+        let (_, FromContent::Frame(mut frame)) = wait_for(&rx, tab, Duration::from_secs(30), is_frame).unwrap() else { unreachable!() };
+        scrolls.iter().map(|&y| {
+            h.send(ToContent::Scroll { x: 0.0, y });
+            if let Some(f) = frames_until(&h, &rx, tab, true).pop() { frame = f; }
+            shown(&frame, y, 800, 600, 1.0)
+        }).collect()
+    };
+    let far = |a: &[u32], b: &[u32]| a.iter().zip(b).flat_map(|(a, b)| [0, 8, 16].map(|s| (a >> s & 255).abs_diff(b >> s & 255))).max().unwrap();
+    let inside = |px: &[u32]| -> Vec<u32> { (160..190).flat_map(|y| px[y * 800 + 210..y * 800 + 390].to_vec()).collect() };
+    for (tab, name, sink) in [(1702, "filtered by the browser", sink_raw as fn() -> (Sink, Received)), (1704, "one canvas", sink)] {
+        let rested = pictures(tab, sink(), &[0.0, 33.0]);
+        // Far away and back: painted at that scroll.
+        let fresh = &pictures(tab + 1, sink(), &[2300.0, 33.0])[1];
+        assert!(far(&inside(&rested[0]), &inside(fresh)) > 8, "{name}: the box looks the same at both scrolls");
+        assert!(far(&rested[1], fresh) <= 1, "{name}: {} levels from a fresh paint", far(&rested[1], fresh));
+    }
 }
 
 #[test]

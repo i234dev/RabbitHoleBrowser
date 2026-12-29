@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
+use rabbithole_engine::field_menu::{FieldEdit, FieldMenu, MenuField};
+use rabbithole_engine::ime::ImeEdit;
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
@@ -27,7 +29,7 @@ use super::tiled_layers;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 use rabbithole_engine::{UnderCanvas, UnderItems, UnderRun};
-use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
+use super::{now_ms, ContentConfig, ContentSettings, DomRow, FieldText, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
 use crate::gui::loader::{self, DownloadPrefs, LoadJob, LoadOutcome, LoadResult};
@@ -122,9 +124,9 @@ pub(super) fn ahead_target_vh(v: f32, vh: f32, max_ahead: f32) -> f32 {
 /// Load-time scripts run in slices of about this long; the frame is
 /// painted and input handled between slices.
 const SCRIPT_SLICE: Duration = Duration::from_millis(50);
-/// Check for new input between collector slices, even in a long idle window.
-const IDLE_GC_STEP: Duration = Duration::from_millis(1);
-const IDLE_TEARDOWN_STEP: Duration = Duration::from_millis(4);
+/// Longest garbage collector step taken from idle time: input waits at
+/// most this long.
+const IDLE_GC_STEP: Duration = Duration::from_millis(4);
 /// Longest slice of the old page's teardown taken in a turn that has other
 /// work (scripts running, messages handled): small, but every turn takes
 /// one, so the teardown always finishes.
@@ -201,6 +203,8 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::BlockAt { .. }
             | ToContent::Key(_)
             | ToContent::Text(_)
+            | ToContent::EditField(_)
+            | ToContent::Ime { .. }
     )
 }
 /// Pointer travel (device px) that turns a press into a drag.
@@ -707,6 +711,13 @@ struct Worker {
     frame_seq: u64,
     /// Play buttons of blocked videos listed in the last frame: (video, touch target in document px).
     blocked_buttons: Vec<(NodeId, Rect)>,
+    /// The field whose menu the UI shows.
+    menu_field: Option<MenuField>,
+    /// The field the on-screen keyboard was told of, and what of it.
+    text_field: Option<(MenuField, Box<FieldText>)>,
+    text_fields: u64,
+    /// The last edit it sent: its session and number.
+    ime_seen: (u64, u32),
     painted: Option<Painted>,
     last_sent: Option<LastSent>,
     /// Set with `last_sent` when that frame showed the page alone (no highlight, caret or
@@ -926,6 +937,10 @@ impl Worker {
             dirty: false,
             frame_seq: 0,
             blocked_buttons: Vec::new(),
+            menu_field: None,
+            text_field: None,
+            text_fields: 0,
+            ime_seen: (0, 0),
             painted: None,
             last_sent: None,
             shown_from: None,
@@ -1009,16 +1024,10 @@ impl Worker {
                 self.send(FromContent::RasterQuiet);
             }
             let wake = self.sleep_time();
-            // Teardown, GC and the eventual wait share the same deadline.
-            let started_idle = Instant::now();
-            let remaining = || wake.map(|d| d.saturating_sub(started_idle.elapsed()));
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
             let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });
-            let first = if let Ok(m) = rx.try_recv() {
-                if matches!(m, Inbox::Network) { continue; }
-                Some(m)
-            } else if !overdue && (self.idle_teardown(remaining()) || self.idle_gc(remaining())) {
+            let first = if !overdue && (self.idle_teardown(wake) || self.idle_gc(wake)) {
                 match rx.try_recv() {
                     Ok(m) => Some(m),
                     Err(TryRecvError::Empty) => continue,
@@ -1034,7 +1043,6 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => return,
                 }
             } else {
-                let wake = remaining();
                 #[cfg(test)]
                 let _asleep = Asleep::new(self.tab_id, wake);
                 match wake {
@@ -1086,7 +1094,7 @@ impl Worker {
                     #[cfg(test)]
                     Inbox::Ui(ToContent::TestIdle { reply, timers }) => self.idle_waiters.push((reply, timers)),
                     Inbox::Ui(msg) => {
-                        if matches!(msg, ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::SelectOption { .. } | ToContent::Touch { .. }) {
+                        if matches!(msg, ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Ime { .. } | ToContent::Touch { .. }) {
                             self.forms.input = true;
                         }
                         if is_user_input(&msg) {
@@ -1211,14 +1219,14 @@ impl Worker {
     }
 
     /// Teardown of replaced pages while nothing is due for at least a
-    /// millisecond, in slices of at most [`IDLE_TEARDOWN_STEP`]; returns whether
+    /// millisecond, in slices of at most [`IDLE_GC_STEP`]; returns whether
     /// it did some and more remains. Also runs what waits for the teardown
     /// to be done.
     fn idle_teardown(&mut self, wake: Option<Duration>) -> bool {
         let step = match wake {
             Some(d) if d < Duration::from_millis(1) => return false,
-            Some(d) => d.min(IDLE_TEARDOWN_STEP),
-            None => IDLE_TEARDOWN_STEP,
+            Some(d) => d.min(IDLE_GC_STEP),
+            None => IDLE_GC_STEP,
         };
         if self.teardown_more {
             self.teardown_slice(step);
@@ -1335,9 +1343,9 @@ impl Worker {
         }
     }
 
-    /// The deferred half of `Settle` gives the allocator's free memory back
-    /// after the collector finishes. The reclaim must run
-    /// on this thread (it uses the thread's allocator cache). The purge is
+    /// The deferred half of `Settle`: give the allocator's free memory back
+    /// (after a synchronous collection when `forced`). The reclaim must run
+    /// on this thread (it uses the thread's allocator cache); the purge is
     /// process-wide and runs on a short-lived thread.
     fn finish_settle(&mut self, forced: bool) {
         let Some(p) = self.settle_pending.take() else { return };
@@ -1638,6 +1646,7 @@ impl Worker {
             self.sent_state = state;
             self.send(FromContent::State(state));
         }
+        self.report_text_field();
         let fav = favicon.as_ref().map(|f| Arc::as_ptr(f) as usize).unwrap_or(0);
         if fav != self.sent_favicon {
             self.sent_favicon = fav;
@@ -1717,7 +1726,7 @@ impl Worker {
         if matches!(msg, ToContent::Scroll { .. } | ToContent::PointerMove { .. } | ToContent::PointerLeave { .. } | ToContent::PointerDown { .. }
             | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Touch { .. }
             | ToContent::TouchPointerCancel { .. } | ToContent::Key(_) | ToContent::Text(_)
-            | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::Resize(_) | ToContent::SetActive(_)
+            | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Ime { .. } | ToContent::Resize(_) | ToContent::SetActive(_)
             | ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::TraverseSameDocument(_) | ToContent::Eval(_)) {
             self.quiet_paints = 0;
             if let Some(page) = self.page.as_mut() { page.anim.throttle_ms = 0.0; }
@@ -1936,6 +1945,12 @@ impl Worker {
                 self.mutate_page(|p| p.select_option(node, index));
                 self.dispatch_to(node, "input", input_init(None));
                 self.dispatch_to(node, "change", plain_init(false));
+            }
+            ToContent::EditField(edit) => self.field_edit(edit),
+            ToContent::Ime { field, session, n, edit } => {
+                self.ime_seen = (session, n);
+                // (Meant for a field that lost the focus since: for nobody.)
+                if self.text_field.as_ref().is_some_and(|(_, known)| known.field == field) { self.ime_edit(&edit); }
             }
             ToContent::CopySelection => {
                 let serial = self.engine.clipboard_serial();
@@ -2939,6 +2954,10 @@ impl Worker {
         #[cfg(target_os = "android")]
         if let Some(node) = field.filter(|&n| self.edit.as_ref().is_some_and(|e| e.node == n)) {
             self.reveal_edit_after_resize(node);
+        } else if self.edit.is_none() && self.active && keyboard_shrink(before, view) {
+            // An editable element or a field in a frame: its caret, if it was in view.
+            let caret = self.page.as_ref().and_then(|p| self.engine.text_caret(p));
+            if caret.is_some_and(|(_, c)| c.y >= self.scroll.1 && c.y < self.scroll.1 + before.viewport.height) { self.reveal_caret(); }
         }
         if !self.find.query.is_empty() {
             self.refresh_find(false);
@@ -3265,7 +3284,7 @@ impl Worker {
         let Some(page) = self.page.as_mut() else { return Self::follow_refused(self.tab_id, 99) };
         let same_view = self.scroll == fol.scroll && (self.view.scale - fol.scale).abs() < 1e-4 && (self.view.width, self.view.height) == (fol.size.0, fol.size.1)
             && self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty();
-        if !same_view || Self::ring_node(self.focus, None, page).is_some() {
+        if !same_view || Self::ring_node(self.focus, None, page).is_some() || self.engine.text_caret(page).is_some() {
             return Self::follow_refused(self.tab_id, 2);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -3338,6 +3357,7 @@ impl Worker {
             return false;
         }
         let Some(page) = self.page.as_mut() else { return false };
+        if self.engine.text_caret(page).is_some() { return false; }
         let Some(was) = self.shown_from.as_mut() else { return false };
         let vp = self.view.viewport;
         if was.size != (self.view.width, self.view.height) || was.viewport != (vp.width, vp.height) || was.scale != self.view.scale
@@ -3799,7 +3819,7 @@ impl Worker {
         // highlights, rings and carets are layers with a plan; without one,
         // only an idle overlay set leaves the pixels alone).
         let overlays_idle = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
-            && Self::ring_node(self.focus, None, page).is_none();
+            && Self::ring_node(self.focus, None, page).is_none() && self.engine.text_caret(page).is_none();
         // The base goes out as tiles, not composited into a canvas: nothing
         // below draws over them, and a backdrop layer takes only its own rows from them.
         // Android merges the rows of content above sticky boxes into the base's pixels, which
@@ -4778,6 +4798,9 @@ impl Worker {
         };
         add(self.inspect, self.inspect.and_then(|n| page.rect_of(n)));
         add(self.edit.as_ref().map(|e| e.node), self.edit.as_ref().and_then(|e| page.rect_of(e.node)));
+        if self.edit.is_none() {
+            if let Some((node, caret)) = self.engine.text_caret(page) { add(Some(node), Some(caret)); }
+        }
         let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page);
         add(ring, ring.and_then(|n| page.rect_of(n)));
         if !self.find.query.is_empty() {
@@ -4849,6 +4872,12 @@ impl Worker {
         if let Some(n) = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page) {
             if let Some(r) = page.rect_of(n).and_then(|r| place(Some(n), r)) {
                 canvas.stroke_rect(Rect::new(r.x - 2.0 * line, r.y - 2.0 * line, r.w + 4.0 * line, r.h + 4.0 * line), [2.0 * line; 4], [ACCENT; 4], [0; 4], 3.0 * line);
+            }
+        }
+        // The caret of an editable element, or of a field in a frame.
+        if self.edit.is_none() {
+            if let Some(c) = self.engine.text_caret(page).and_then(|(node, c)| place(Some(node), c)) {
+                canvas.fill_rect(Rect { w: s.max(1.0), ..c }, TEXT);
             }
         }
         if let Some(edit) = &self.edit {
@@ -5079,6 +5108,11 @@ impl Worker {
         // Leaving a text control being edited: commit it (change + blur)
         // before the press moves focus elsewhere.
         let pre_control = page.node_at_viewport(x, y).and_then(|n| page.control_of(n));
+        // The word being composed ends where it is.
+        let composing = self.engine.is_composing(page);
+        if composing {
+            self.ime_edit(&ImeEdit::Finish);
+        }
         let editing = self.edit.as_ref().map(|e| e.node);
         if editing.is_some() && editing != pre_control {
             self.end_edit();
@@ -5103,7 +5137,10 @@ impl Worker {
                 }
                 let image = node.and_then(|n| self.page.as_ref().and_then(|p| image_of(p, n)));
                 let has_selection = self.has_selection();
-                self.send(FromContent::ContextMenu { link, image, has_selection });
+                // A long press of a finger on a text field: its own menu.
+                let touch = self.page.as_ref().is_some_and(|p| p.pointer.touch_compat);
+                let field = if touch { self.press_field(x, y) } else { None };
+                self.send(FromContent::ContextMenu { link, image, has_selection, field });
             }
             return;
         }
@@ -5160,6 +5197,104 @@ impl Worker {
             self.dirty = true;
         }
         self.press = Some(Press { button, start: (x, y), control: None, dragged: false, click_count });
+    }
+
+    /// Tell the browser of the text field that has the keyboard, when it or
+    /// its text changed. Only where a finger writes: with an on-screen keyboard.
+    fn report_text_field(&mut self) {
+        let Some(page) = self.page.as_ref().filter(|p| p.pointer.touch_compat) else { return };
+        let now = self.engine.text_field(page);
+        let field = match (&now, &self.text_field) {
+            (Some((field, _)), Some((old, known))) if field.is(old) => known.field,
+            (None, None) => return,
+            _ => { self.text_fields += 1; self.text_fields }
+        };
+        let (session, n) = self.ime_seen;
+        let now = now.map(|(at, input)| (at, Box::new(FieldText { field, session, n, input })));
+        if now.as_ref().map(|t| &t.1) != self.text_field.as_ref().map(|t| &t.1) {
+            self.send(FromContent::TextField(now.as_ref().map(|t| t.1.clone())));
+            self.dirty = true;
+        }
+        self.text_field = now;
+    }
+
+    fn ime_edit(&mut self, edit: &ImeEdit) {
+        let _ = self.page_op(|engine, page| ((), engine.ime_edit(page, edit)));
+        self.sync_edit_from_page();
+        self.dirty = true;
+        if *edit == ImeEdit::Finish { return; }
+        self.reveal_caret();
+    }
+
+    fn reveal_caret(&mut self) {
+        let Some(page) = self.page.as_ref() else { return };
+        let Some((node, caret)) = self.engine.text_caret(page) else { return };
+        if !in_fixed(page, node) { self.scroll_into_view(caret); }
+    }
+
+    /// Focus the text field under a long press, and say what its menu offers.
+    fn press_field(&mut self, x: f32, y: f32) -> Option<FieldMenu> {
+        self.menu_field = None;
+        if let Some(control) = self.page.as_ref()?.text_control_at(x, y) {
+            let had_focus = self.edit.as_ref().map(|e| e.node) == Some(control);
+            if !had_focus {
+                self.begin_edit(control);
+            }
+            self.sync_edit_from_page();
+            let edit = self.edit.as_ref().filter(|e| e.node == control)?;
+            if !had_focus || edit.buf.selected_text().is_none() {
+                self.place_caret_from_click(control, (x + self.scroll.0, y + self.scroll.1), false);
+            }
+        } else {
+            let out = self.engine.press_field(self.page.as_mut()?, x, y)?;
+            self.apply_outcome(out);
+        }
+        self.dirty = true;
+        self.offer_field_menu()
+    }
+
+    fn offer_field_menu(&mut self) -> Option<FieldMenu> {
+        let (field, menu) = self.engine.field_menu(self.page.as_ref()?)?;
+        self.menu_field = Some(field);
+        Some(menu)
+    }
+
+    /// The user chose `edit` in the menu of a field. Another field, which a
+    /// script may have focused since, does not get it.
+    fn field_edit(&mut self, edit: FieldEdit) {
+        let Some(meant) = self.menu_field.take() else { return };
+        let now = self.page.as_ref().and_then(|p| self.engine.field_menu(p));
+        if !now.is_some_and(|(field, _)| field.is(&meant)) {
+            return;
+        }
+        let all = edit == FieldEdit::SelectAll;
+        if self.edit.is_some() {
+            let (key, clipboard) = match edit {
+                FieldEdit::Cut => ("x", None),
+                FieldEdit::Copy => ("c", None),
+                FieldEdit::Paste(text) => ("v", Some(text)),
+                FieldEdit::SelectAll => ("a", None),
+            };
+            let k = KeyInput { key: key.into(), mods: Modifiers { ctrl: true, ..Default::default() }, pressed: true, clipboard, ..Default::default() };
+            if all || !self.clipboard_default(&k) {
+                self.control_key(&k);
+            }
+        } else {
+            let serial = self.engine.clipboard_serial();
+            let Some(page) = self.page.as_mut() else { return };
+            let out = self.engine.field_edit(page, &edit);
+            if matches!(edit, FieldEdit::Cut | FieldEdit::Copy) {
+                if let Some(text) = self.engine.copied_text_since(serial) { self.send(FromContent::Clipboard(text)); }
+            }
+            self.apply_outcome(out);
+        }
+        self.dirty = true;
+        // The menu stays for what was selected.
+        if all {
+            if let Some(field) = self.offer_field_menu() {
+                self.send(FromContent::ContextMenu { link: None, image: None, has_selection: false, field: Some(field) });
+            }
+        }
     }
 
     fn pointer_up(&mut self, x: f32, y: f32, button: u8, mods: Modifiers, inside: bool) {
@@ -5514,24 +5649,8 @@ impl Worker {
 
     fn place_caret_from_click(&mut self, control: NodeId, doc: (f32, f32), extend: bool) {
         let Some(page) = self.page.as_ref() else { return };
-        let Some(rect) = page.rect_of(control) else { return };
-        let text = page.control_text(control);
-        let rel_x = doc.0 - rect.x;
-        let mut best = text.len();
-        let mut best_d = f32::MAX;
-        let area = page.control_kind(control) == ControlKind::TextArea;
-        if area {
-            best = page.textarea_index_at(&page.fonts, control, doc.0, doc.1);
-        }
-        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))).filter(|_| !area) {
-            if let Some(cx) = page.caret_x(&page.fonts, control, i) {
-                let d = (cx - rel_x).abs();
-                if d < best_d {
-                    best_d = d;
-                    best = i;
-                }
-            }
-        }
+        if page.rect_of(control).is_none() { return; }
+        let best = page.control_index_at(control, doc.0, doc.1);
         if let Some(edit) = self.edit.as_mut() {
             edit.buf.set_caret(best, extend);
         }
@@ -5634,17 +5753,8 @@ impl Worker {
         if self.page_key_event(k) {
             return;
         }
-        if (k.mods.ctrl || k.mods.meta) && !k.mods.alt && matches!(k.key.as_str(), "c" | "C" | "x" | "X" | "v" | "V") {
-            let serial = self.engine.clipboard_serial();
-            if let Some(out) = self.page.as_mut().and_then(|p| self.engine.clipboard_key_default(p, &k.key, k.mods, Some(k.clipboard.as_deref().unwrap_or("")))) {
-                if matches!(k.key.as_str(), "c" | "C" | "x" | "X") {
-                    if let Some(text) = self.engine.copied_text_since(serial) { self.send(FromContent::Clipboard(text)); }
-                }
-                self.apply_outcome(out);
-                self.sync_edit_from_page();
-                self.dirty = true;
-                return;
-            }
+        if (k.mods.ctrl || k.mods.meta) && !k.mods.alt && matches!(k.key.as_str(), "c" | "C" | "x" | "X" | "v" | "V") && self.clipboard_default(k) {
+            return;
         }
         if let Some(edit) = self.page.as_mut().and_then(|p| self.engine.editable_key_default(p, &k.key, k.mods)) {
             self.apply_outcome(edit);
@@ -5672,6 +5782,20 @@ impl Worker {
         } else {
             self.page_key(k);
         }
+    }
+
+    /// Copy, cut or paste as the document does it. False: it does not, and
+    /// a field edited here may.
+    fn clipboard_default(&mut self, k: &KeyInput) -> bool {
+        let serial = self.engine.clipboard_serial();
+        let Some(out) = self.page.as_mut().and_then(|p| self.engine.clipboard_key_default(p, &k.key, k.mods, Some(k.clipboard.as_deref().unwrap_or("")))) else { return false };
+        if matches!(k.key.as_str(), "c" | "C" | "x" | "X") {
+            if let Some(text) = self.engine.copied_text_since(serial) { self.send(FromContent::Clipboard(text)); }
+        }
+        self.apply_outcome(out);
+        self.sync_edit_from_page();
+        self.dirty = true;
+        true
     }
 
     fn control_key(&mut self, k: &KeyInput) {

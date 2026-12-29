@@ -118,8 +118,8 @@ fn item(value: &ContentItem, node: Option<NodeRef>) -> String {
         ContentItem::CloseQuote => "close-quote".into(),
         ContentItem::NoOpenQuote => "no-open-quote".into(),
         ContentItem::NoCloseQuote => "no-close-quote".into(),
-        ContentItem::Url(u) => format!("url({})", css_string(u)),
-        ContentItem::ScaledUrl(u, r) => format!("image-set(url({}) {}dppx)", css_string(u), effects::num(*r)),
+        ContentItem::Url(u) => u.css(css_string),
+        ContentItem::ScaledUrl(u, r) => format!("image-set({} {}dppx)", u.css(css_string), effects::num(*r)),
         ContentItem::Image(image) => images::image(image),
     }
 }

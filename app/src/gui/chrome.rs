@@ -3,6 +3,7 @@
 //! dropdowns. Everything is drawn on the canvas with the engine's own
 //! rasterizer.
 
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rabbithole_engine::dom::NodeId;
@@ -162,16 +163,52 @@ pub fn unpainted_page_bg(p: &Palette, android: bool) -> Color {
     }
 }
 
-static DARK_THEME: AtomicBool = AtomicBool::new(false);
+static DARK_THEME: Theme = Theme::new();
+
+/// Is the dark theme on? One answer for the process; in the unit tests one for
+/// each thread, as every window a test makes sets its own theme.
+pub(super) struct Theme(#[cfg(not(test))] AtomicBool, #[cfg(test)] std::sync::Mutex<Vec<std::thread::ThreadId>>);
+
+#[cfg(not(test))]
+impl Theme {
+    pub(super) const fn new() -> Theme {
+        Theme(AtomicBool::new(false))
+    }
+
+    pub(super) fn set(&self, dark: bool) {
+        self.0.store(dark, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_dark(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+impl Theme {
+    pub(super) const fn new() -> Theme {
+        Theme(std::sync::Mutex::new(Vec::new()))
+    }
+
+    pub(super) fn set(&self, dark: bool) {
+        let (mut threads, own) = (self.0.lock().unwrap(), std::thread::current().id());
+        threads.retain(|&t| t != own);
+        if dark { threads.push(own); }
+    }
+
+    pub(super) fn is_dark(&self) -> bool {
+        self.0.lock().unwrap().contains(&std::thread::current().id())
+    }
+}
 
 /// Use the dark chrome palette.
 pub fn set_dark(dark: bool) {
-    DARK_THEME.store(dark, Ordering::Relaxed);
+    DARK_THEME.set(dark);
 }
 
 /// The current chrome palette.
 pub fn pal() -> &'static Palette {
-    if DARK_THEME.load(Ordering::Relaxed) {
+    if DARK_THEME.is_dark() {
         &DARK
     } else {
         &LIGHT
@@ -290,6 +327,8 @@ pub enum Action {
     SelectOption(NodeId, usize),
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     EmbeddedOption(super::embedded::Select, usize),
+    /// The menu of a text field of a page.
+    EditField(super::field_menu::FieldOwner, super::field_menu::FieldAction),
     ToggleBookmark,
     ToggleBookmarksBar,
     About,

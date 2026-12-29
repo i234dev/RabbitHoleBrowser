@@ -121,7 +121,7 @@ impl DocumentState {
                 self.input = Some(Instant::now());
                 self.tab_input = self.input;
             }
-            ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
+            ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Ime { .. } => {
                 self.input = Some(Instant::now());
             }
             _ => {}

@@ -34,8 +34,14 @@ pub(super) fn filters(list: &[FilterOp], current: Option<rabbithole_gfx::Color>)
         FilterOp::Invert(v) => format!("invert({})", num(*v)),
         FilterOp::Opacity(v) => format!("opacity({})", num(*v)),
         FilterOp::DropShadow { x, y, blur, color, current: follows } => format!("drop-shadow({} {} {} {})", color_css(current.filter(|_| *follows).unwrap_or(*color)), px(*x), px(*y), px(*blur)),
-        FilterOp::Url(id) if id.contains(':') => format!("url(\"{id}\")"),
-        FilterOp::Url(id) => format!("url(\"#{id}\")"),
+        FilterOp::Url(id) if id.contains('#') => id.css(super::css_string),
+        FilterOp::Url(id) => {
+            let local = format!("#{}", &**id);
+            match id.options() {
+                Some(options) => options.modifiers.serialize("url", &local, super::css_string),
+                None => format!("url({})", super::css_string(&local)),
+            }
+        }
     }).collect::<Vec<_>>().join(" ")
 }
 

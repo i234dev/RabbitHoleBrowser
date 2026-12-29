@@ -171,6 +171,11 @@ impl SignIns {
 }
 
 impl Dialog {
+    #[cfg(any(test, target_os = "android"))]
+    pub(super) fn text(&self) -> &TextBuffer {
+        if self.on_password { &self.password } else { &self.user }
+    }
+
     pub(super) fn field(&mut self) -> &mut TextBuffer {
         if self.on_password { &mut self.password } else { &mut self.user }
     }

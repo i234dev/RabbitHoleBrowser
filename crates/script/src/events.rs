@@ -190,6 +190,21 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             }
             realm.define_method(id, "getModifierState", 1, key_get_modifier_state);
         }
+        Some(EventDetail::ImeKey { composing }) => {
+            for (k, v) in [
+                ("key", Value::str("Unidentified")), ("code", Value::str("")), ("keyCode", Value::Number(229.0)), ("which", Value::Number(229.0)),
+                ("charCode", Value::Number(0.0)), ("ctrlKey", Value::Bool(false)), ("shiftKey", Value::Bool(false)), ("altKey", Value::Bool(false)),
+                ("metaKey", Value::Bool(false)), ("repeat", Value::Bool(false)), ("isComposing", Value::Bool(*composing)),
+                ("location", Value::Number(0.0)), ("detail", Value::Number(0.0)),
+            ] {
+                realm.define_property(id, k, v, ACC);
+            }
+            realm.define_method(id, "getModifierState", 1, key_get_modifier_state);
+        }
+        Some(EventDetail::Composition { data }) => {
+            realm.define_property(id, "data", Value::str(data), ACC);
+            realm.define_property(id, "detail", Value::Number(0.0), ACC);
+        }
         Some(EventDetail::Input { data, input_type, is_composing, target_range }) => {
             realm.define_property(id, "data", data.as_deref().map(Value::str).unwrap_or(Value::Null), ACC);
             realm.define_property(id, "inputType", Value::str(input_type), ACC);
@@ -1512,7 +1527,8 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
         Some(EventDetail::Snap { .. }) => "SnapEvent",
         Some(EventDetail::Touch(_)) => "TouchEvent",
         Some(EventDetail::Wheel { .. }) => "WheelEvent",
-        Some(EventDetail::Key { .. }) => "KeyboardEvent",
+        Some(EventDetail::Key { .. } | EventDetail::ImeKey { .. }) => "KeyboardEvent",
+        Some(EventDetail::Composition { .. }) => "CompositionEvent",
         Some(EventDetail::Input { .. }) => "InputEvent",
         Some(EventDetail::Animation { transition: true, .. }) => "TransitionEvent",
         Some(EventDetail::Animation { transition: false, .. }) => "AnimationEvent",

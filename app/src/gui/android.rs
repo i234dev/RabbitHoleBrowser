@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{KeyEvent, MouseButton, Touch, TouchPhase};
 use winit::keyboard::{Key, NamedKey};
+
+use rabbithole_engine::ime::ImeEdit;
+use super::ime::Order;
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::android::activity::AndroidApp;
 
@@ -853,25 +856,14 @@ impl App {
                 }
             }
         }
-        let editing = self.tab().map(|t| t.state.editing).unwrap_or(false);
-        let wants = self.ui_focus != UiFocus::Page || editing;
         // The field's focus may arrive from the content thread a little
-        // after the tap.
-        let tapped = self.touch.tapped.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
-        if wants && tapped {
-            // Show it again even if we think it is up: the user may have
-            // dismissed it with the back key, which never reaches us.
-            self.touch.tapped = None;
-            self.touch.keyboard = true;
-            if let Some(w) = self.window.as_ref() {
-                w.set_ime_allowed(true);
-            }
-        } else if !wants && self.touch.keyboard {
-            self.touch.keyboard = false;
-            if let Some(w) = self.window.as_ref() {
-                w.set_ime_allowed(false);
-            }
+        // after the tap. (The keyboard is shown again even if we think it is
+        // up: the back key puts it away and never reaches us.)
+        let tapped = self.touch.tapped.filter(|&t| now.duration_since(t) < super::ime::PRESS_COUNTS);
+        for order in self.follow_text_field(tapped) {
+            tell_keyboard(order);
         }
+        self.touch.keyboard = self.ime.shown;
     }
 
     /// When the loop must wake up for touch work.
@@ -896,6 +888,60 @@ impl App {
             (a, b) => a.or(b),
         }
     }
+}
+
+// --------------------------------------------------------- on-screen keyboard
+
+fn tell_keyboard(order: Order) {
+    with_activity(|env, activity| {
+        match order {
+            Order::Start { session, keys, input } => {
+                let [before, selected, after]: [JObject; 3] = [env.new_string(input.before)?.into(), env.new_string(input.selected)?.into(), env.new_string(input.after)?.into()];
+                env.call_method(activity, jni_str!("textStart"), jni_sig!("(JIILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                    &[JValue::Long(session as i64), JValue::Int(keys.kind), JValue::Int(keys.options), JValue::from(&before), JValue::from(&selected), JValue::from(&after)])?;
+            }
+            Order::Text { session, n, input } => {
+                let [before, selected, after]: [JObject; 3] = [env.new_string(input.before)?.into(), env.new_string(input.selected)?.into(), env.new_string(input.after)?.into()];
+                env.call_method(activity, jni_str!("textNow"), jni_sig!("(JILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZ)V"),
+                    &[JValue::Long(session as i64), JValue::Int(n as i32), JValue::from(&before), JValue::from(&selected), JValue::from(&after),
+                      JValue::Bool(input.whole.0), JValue::Bool(input.whole.1), JValue::Bool(input.composing)])?;
+            }
+            Order::Stop => { env.call_method(activity, jni_str!("textStop"), jni_sig!("()V"), &[])?; }
+            Order::Show | Order::Hide => {
+                env.call_method(activity, jni_str!("showKeyboard"), jni_sig!("(Z)V"), &[JValue::Bool(order == Order::Show)])?;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// `MainActivity.nativeImeEdit`: see `TextInputView`.
+extern "system" fn native_ime_edit<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, session: i64, n: i32, what: i32, text: JString<'l>, a: i32, b: i32) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let text = text.try_to_string(env)?;
+        let edit = match what {
+            0 => ImeEdit::Compose { text, caret: a },
+            1 => ImeEdit::Commit { text, caret: a },
+            2 => ImeEdit::Finish,
+            3 => ImeEdit::Recompose { start: a, end: b },
+            4 => ImeEdit::Delete { before: a.max(0) as u32, after: b.max(0) as u32 },
+            5 => ImeEdit::Select { start: a, end: b },
+            _ => ImeEdit::NextField,
+        };
+        wake(UserEvent::Task(Box::new(move |app| app.ime_edit(session as u64, n as u32, edit))));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `MainActivity.nativeImeKey`: the keys that write nothing (`KeyEvent`'s codes).
+extern "system" fn native_ime_key<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, session: i64, key: i32, down: bool) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        let key = match key { 67 => "Backspace", 112 => "Delete", _ => "Enter" };
+        wake(UserEvent::Task(Box::new(move |app| app.ime_key(session as u64, key, down))));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 // ------------------------------------------------- activity callbacks (Java)
@@ -1125,6 +1171,8 @@ pub fn register_natives(app: &AndroidApp) -> bool {
                 NativeMethod::from_raw_parts(jni_str!("nativeNight"), jni_str!("(Z)V"), native_night as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativePrivateReady"), jni_str!("(JZ)V"), native_private_ready as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeImeEdit"), jni_str!("(JIILjava/lang/String;II)V"), native_ime_edit as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeImeKey"), jni_str!("(JIZ)V"), native_ime_key as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),
             ]
         };
@@ -1224,6 +1272,7 @@ fn reduced_motion() -> bool {
 /// the launch screen until then).
 pub fn reveal_content() {
     with_activity(|env, a| env.call_method(a, jni_str!("revealContent"), jni_sig!("()V"), &[]).map(|_| ()));
+    crash::recovery::presented();
 }
 
 pub(super) fn protect_private_window(ticket: i64) -> bool {
@@ -1286,10 +1335,16 @@ pub fn move_task_to_back() {
     with_activity(|env, a| env.call_method(a, jni_str!("sendToBackground"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
+/// Ask Android for a fresh launcher activity. If the alarm is unavailable
+/// the next manual launch follows the same startup path.
+pub(crate) fn schedule_restart() {
+    with_activity(|env, a| env.call_method(a, jni_str!("scheduleRestart"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
 /// Last resort when the event loop cannot be created again: schedule a
 /// relaunch of the launcher activity and end the process with status 0.
 pub fn restart_process() -> ! {
-    with_activity(|env, a| env.call_method(a, jni_str!("scheduleRestart"), jni_sig!("()V"), &[]).map(|_| ()));
+    schedule_restart();
     crash::mark_running(false);
     std::process::exit(0)
 }

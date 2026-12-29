@@ -271,8 +271,21 @@ Additional per-draw work budgets apply. See the
 
 ## Conformance record
 
-These are measurements, not a score of this document's feature list. The
-[0.2.61 compatibility record](benchmarks/compatibility-2026-12-03-v0.2.61.md#webgl-khronos-conformance-suite)
+These are measurements, not a score of this document's feature list. The last
+full run is in the
+[0.2.84 compatibility record](benchmarks/compatibility-2026-12-28-v0.2.84.md#webgl-khronos-conformance-suite):
+the same suite, revision and machine as the 0.2.61 one below, with the published
+0.2.83 beside it. A video now needs a press of the user to start, and the suite
+presses nothing, so it gives the result with that rule and with videos allowed:
+
+| | 0.2.84, as users have it | 0.2.84, videos allowed |
+| --- | ---: | ---: |
+| `conformance` subtests passing | 81,299 / 81,465 (99.8%) | 83,033 / 83,208 (99.8%) |
+| `conformance2` subtests passing | 251,601 / 251,757 (99.94%) | 267,575 / 267,666 (99.97%) |
+| Pages without failures (of 1,891) | 1,641 | 1,795 |
+| Pages not finishing in 30 s | 165 | 9 |
+
+The [0.2.61 compatibility record](benchmarks/compatibility-2026-12-03-v0.2.61.md#webgl-khronos-conformance-suite)
 gives the full conditions: KhronosGroup/WebGL `39443210` (5 November 2026),
 conformance version 2.0.0 (the `conformance` pages run in a WebGL 2 context),
 `deqp` excluded, MacBook Air M5, the `rabbithole` browser in agent mode with
@@ -288,7 +301,7 @@ replace the full-run ones.
 | Pages without failures (of 1,891) | 1,696 |
 | Pages not finishing in 30 s | 97 |
 
-Later changes are recorded separately and are partial, not a re-run: see
+The records between the two are partial, not a re-run: see
 [0.2.62](benchmarks/compatibility-2026-12-05-v0.2.62.md) (the pages that did not
 finish in 0.2.61, WebGL 2 framebuffer queries) and
 [0.2.64](benchmarks/compatibility-2026-12-06-v0.2.64.md) (instance limit). Features

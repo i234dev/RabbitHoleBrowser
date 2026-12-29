@@ -42,6 +42,8 @@ struct SelectionPress {
 #[derive(Debug, Clone, Default)]
 pub struct PointerState {
     pub(crate) controls: crate::control_input::ControlInput,
+    /// The word an on-screen keyboard is composing.
+    pub(crate) composition: Option<crate::ime::Composition>,
     /// Element under the pointer (target of the last move).
     pub hover: Option<NodeId>,
     /// Elements that received `mouseenter`/`pointerenter` for the current
@@ -787,6 +789,12 @@ impl rabbithole_script::focus::FocusContext for FocusInput<'_> {
     }
 
     fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
+        if event_type == "blur" {
+            if let Some(text) = self.page.take_composition(node) {
+                let init = EventInit { bubbles: true, cancelable: false, detail: Some(EventDetail::Composition { data: text }) };
+                self.outcome.merge(self.engine.dispatch_event(self.page, node, "compositionend", init));
+            }
+        }
         if self.document.is_for(&self.page.doc) {
             self.outcome.merge(self.engine.dispatch_event(
                 self.page, node, event_type, EventInit::focus(event_type, related),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::h2::{frame, hpack};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc;
@@ -250,4 +250,69 @@ fn a_request_takes_a_connection_that_is_free_before_its_own_is_made() {
         assert!(start.elapsed() < WAIT, "a slot was kept");
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Six requests to a host at once, and the most urgent one of the queue takes
+/// the first slot that is free, whoever asked before it.
+#[test]
+fn a_full_host_takes_the_most_urgent_request_of_its_queue_next() {
+    use crate::fetch::{Destination, Fetcher, Request};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (arrived_tx, arrived) = mpsc::channel();
+    // (One answer for each message, and all of them once the sender is gone.)
+    let (answer, answers) = mpsc::channel::<()>();
+    let answers = Arc::new(Mutex::new(answers));
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let (mut socket, arrived, answers) = (socket.unwrap(), arrived_tx.clone(), answers.clone());
+            thread::spawn(move || {
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                loop {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if !matches!(reader.read_line(&mut head), Ok(n) if n > 0) {
+                            return;
+                        }
+                    }
+                    let _ = arrived.send(head.split(' ').nth(1).unwrap().to_string());
+                    let _ = answers.lock().unwrap().recv();
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 1\r\n\r\nx");
+                }
+            });
+        }
+    });
+    let fetcher = Fetcher::isolated();
+    let url = |path: &str| Url::parse_absolute(&format!("http://{addr}{path}")).unwrap();
+    let key = origin_key(&url("/"));
+    let ask = |requests: Vec<Request>| {
+        let fetcher = fetcher.clone();
+        thread::spawn(move || fetcher.request_many(&requests, 1).into_iter().filter(Result::is_ok).count())
+    };
+    let images = |kind: &str| (0..6).map(|i| Request::get(url(&format!("/{kind}{i}"))).with_dest(Destination::Image)).collect::<Vec<_>>();
+    let queued = |active: usize, waiting: usize| {
+        let start = Instant::now();
+        loop {
+            let now = fetcher.net.client.limiter.st.lock().unwrap().0.get(&key).map_or((0, 0), |h| (h.active, h.waiters.len()));
+            if now == (active, waiting) {
+                return;
+            }
+            assert!(start.elapsed() < WAIT, "{now:?} active and waiting, not {:?}", (active, waiting));
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let first = ask(images("first"));
+    for _ in 0..6 {
+        assert!(arrived.recv_timeout(WAIT).unwrap().starts_with("/first"));
+    }
+    let more = ask(images("more"));
+    queued(6, 6);
+    let style = ask(vec![Request::get(url("/style")).with_dest(Destination::Style)]);
+    queued(6, 7);
+    assert!(arrived.try_recv().is_err(), "a seventh request at once");
+    answer.send(()).unwrap();
+    assert_eq!(arrived.recv_timeout(WAIT).unwrap(), "/style");
+    queued(6, 6);
+    drop(answer);
+    assert_eq!((first.join().unwrap(), more.join().unwrap(), style.join().unwrap()), (6, 6, 1));
 }

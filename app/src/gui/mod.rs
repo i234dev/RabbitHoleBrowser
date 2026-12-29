@@ -20,6 +20,9 @@ mod embedded;
 #[path = "embedded/surface.rs"]
 mod frame_surface;
 mod form_state;
+mod field_menu;
+#[cfg(any(test, target_os = "android"))]
+mod ime;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
@@ -420,6 +423,9 @@ pub struct App {
     pub(crate) last_click: Option<(Instant, PhysicalPosition<f64>)>,
     /// Where the next page context menu opens (physical px).
     pub(crate) context_pos: (f32, f32),
+    /// The on-screen keyboard and the field it writes in.
+    #[cfg(any(test, target_os = "android"))]
+    ime: ime::Ime,
     #[cfg(not(target_os = "android"))]
     pub(crate) clipboard: Option<arboard::Clipboard>,
     /// No system clipboard on Android yet: copy and paste stay in the app.
@@ -710,6 +716,8 @@ impl App {
             mouse_down: None,
             last_click: None,
             context_pos: (0.0, 0.0),
+            #[cfg(any(test, target_os = "android"))]
+            ime: Default::default(),
             clipboard: None,
             #[cfg(target_os = "android")]
             touch: android::TouchState::default(),
@@ -3423,6 +3431,7 @@ impl App {
                     self.request_redraw();
                 }
             }
+            FromContent::TextField(field) => self.tabs[idx].text_field = field,
             FromContent::State(mut s) => {
                 if !self.viewport_meta {
                     s.leave_zoom();
@@ -3553,7 +3562,10 @@ impl App {
                 }
             }
             // (Neither menu comes over the browser's own question.)
-            FromContent::ContextMenu { link, image, has_selection } => {
+            FromContent::ContextMenu { field: Some(menu), .. } => {
+                if active { self.open_field_menu(menu, None); }
+            }
+            FromContent::ContextMenu { link, image, has_selection, field: None } => {
                 if active && self.network_prompt.is_none() && self.sign_in().is_none() {
                     #[cfg(target_os = "android")]
                     if !self.accepts_page_popup() { return; }
@@ -4228,7 +4240,7 @@ impl App {
             // The in-process copy serves paste; the system clipboard
             // serves every other app.
             self.clipboard = Some(text.to_string());
-            android::app().is_some_and(|app| crash_native::clipboard_set(app, text))
+            android::app().is_some_and(|app| crash_native::clipboard_set(app, text, self.options.private))
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -4240,6 +4252,10 @@ impl App {
     }
 
     pub(crate) fn clipboard_get(&mut self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(sink) = &self.clipboard_test {
+            return sink.as_ref().ok().and_then(|writes| writes.last().cloned());
+        }
         #[cfg(target_os = "android")]
         {
             // The system clipboard (text copied in other apps), then the
@@ -4376,7 +4392,50 @@ impl App {
         }
     }
 
+    fn restore_sleeping_tabs(&mut self, session: &Session) {
+        for st in &session.tabs {
+            let idx = self.insert_discarded_tab(self.tabs.len());
+            self.restore_tab_state_opt(idx, st, false);
+        }
+    }
+
+    /// The retry itself panicked before the window was usable. Offer a
+    /// built-in page and keep every saved entry, even with restore disabled.
+    /// No web document runs until the user actually chooses its tab.
+    #[cfg(any(test, target_os = "android"))]
+    fn park_recovered_session(&mut self, pending: Vec<String>) {
+        let mut session = Session::load(&self.profile.session_path());
+        for url in self.launch_url.take().into_iter().chain(pending) {
+            if let Some(mut url) = Url::parse_absolute(&url).filter(Url::is_http) {
+                // A sleeping tab skips navigate_request, which normally
+                // removes credentials before putting an address in history.
+                url.username.clear();
+                url.password.clear();
+                session.tabs.push(SessionTab { history: vec![url.to_string()], ..Default::default() });
+            }
+        }
+        self.restore_sleeping_tabs(&session);
+        if let Some(home) = self.tabs.iter().position(|tab| tab.display_url() == "about:home") {
+            self.activate_tab(home);
+            self.focus_url_field();
+        } else {
+            self.new_tab(None, false);
+        }
+    }
+
     fn open_initial_tabs(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.is_main_window() && self.start_urls.is_empty() {
+            use crash::recovery::Start;
+            match crash::recovery::start() {
+                Start::Ordinary => {}
+                Start::Restore => self.recovered_crash = true,
+                Start::Park => {
+                    self.park_recovered_session(android::take_pending_urls());
+                    return;
+                }
+            }
+        }
         let explicit: Vec<String> = std::mem::take(&mut self.start_urls).into_iter().map(|u| self.resolve_input(&u)).collect();
         if !explicit.is_empty() {
             for (i, u) in explicit.iter().enumerate() {
@@ -4387,11 +4446,7 @@ impl App {
             }
         } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash || self.restore_after_background) {
             let session = Session::load(&self.profile.session_path());
-            for st in &session.tabs {
-                let at = self.tabs.len();
-                let idx = self.insert_discarded_tab(at);
-                self.restore_tab_state_opt(idx, st, false);
-            }
+            self.restore_sleeping_tabs(&session);
             // Only the active tab loads; the others wait to be shown.
             if !self.tabs.is_empty() {
                 let a = session.active.min(self.tabs.len() - 1);
@@ -4758,6 +4813,16 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let t = Instant::now();
+        #[cfg(target_os = "android")]
+        if self.is_main_window() && !self.is_backgrounded() && matches!(&event,
+            WindowEvent::Touch(winit::event::Touch { phase: winit::event::TouchPhase::Started, .. })
+            | WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. }
+            | WindowEvent::KeyboardInput { is_synthetic: false, event: winit::event::KeyEvent {
+                state: winit::event::ElementState::Pressed, repeat: false, ..
+            }, .. })
+        {
+            crash::recovery::user_input();
+        }
         // Redraws and touch moves (a drag scrolling the page) leave the chrome as it was.
         if !matches!(&event, WindowEvent::RedrawRequested | WindowEvent::Touch(winit::event::Touch { phase: winit::event::TouchPhase::Moved, .. })) {
             self.toolbar_cache.invalidate();

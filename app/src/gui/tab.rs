@@ -249,6 +249,8 @@ pub struct Tab {
     pub favicon: Option<Arc<Image>>,
     /// Input routing hints from the page.
     pub state: PageState,
+    /// The text field of the page that has the keyboard.
+    pub text_field: Option<Box<super::content::FieldText>>,
     /// Cursor over the page ("default", "pointer", "text").
     pub cursor: &'static str,
     pub hover_link: Option<Url>,
@@ -360,6 +362,7 @@ impl Tab {
             console_expanded: BTreeSet::new(),
             favicon: None,
             state: PageState::default(),
+            text_field: None,
             cursor: "default",
             hover_link: None,
             view: None,
@@ -800,6 +803,7 @@ impl Tab {
         self.clear_console();
         self.favicon = None;
         self.state = PageState::default();
+        self.text_field = None;
         self.cursor = "default";
         self.hover_link = None;
         self.inspector.dom.clear();

@@ -306,7 +306,7 @@ impl<'a> Builder<'a> {
                 ContentItem::Url(url) | ContentItem::ScaledUrl(url, _) => {
                     flush_text(&mut text, &mut children);
                     let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };
-                    if let Some(img) = self.ctx.background_images.get(url).and_then(|i| at_resolution(i, res)) {
+                    if let Some(img) = self.ctx.background_images.get(url.key()).and_then(|i| at_resolution(i, res)) {
                         // An image of the content list is an anonymous inline
                         // replaced box: the pseudo-element's own outer display
                         // (block when floated or positioned) must not make it
@@ -757,7 +757,7 @@ impl<'a> Builder<'a> {
             if let Content::Items(items) = &style.content {
                 if let [item @ (ContentItem::Url(url) | ContentItem::ScaledUrl(url, _))] = items.as_slice() {
                     let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };
-                    b.image = self.ctx.background_images.get(url).and_then(|i| at_resolution(i, res)).map(|i| crate::background::oriented(&i, &style));
+                    b.image = self.ctx.background_images.get(url.key()).and_then(|i| at_resolution(i, res)).map(|i| crate::background::oriented(&i, &style));
                 }
             }
             b.bfc_root = true;

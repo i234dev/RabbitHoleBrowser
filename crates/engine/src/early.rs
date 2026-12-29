@@ -361,7 +361,8 @@ impl Arriving {
                         Some((loader.script_request(url, &self.url, &crate::ScriptSource::preload(n, cors)), MAX_SCRIPT_BYTES))
                     }
                     "font" if loader.load_fonts && mime.is_none_or(|t| t.contains("font") || t == "application/octet-stream") && allowed(csp::check_url(policies, "font-src", &url, false)) => {
-                        Some((loader.font_request(&url), MAX_FONT_BYTES))
+                        let credentials = el.attr("crossorigin").is_some_and(|s| s.eq_ignore_ascii_case("use-credentials"));
+                        Some((loader.font_request(&url, credentials), MAX_FONT_BYTES))
                     }
                     _ => None,
                 }

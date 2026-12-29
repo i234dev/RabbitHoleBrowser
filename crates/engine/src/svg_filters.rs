@@ -1,7 +1,9 @@
-//! Document-scoped loading of same-origin resources used by SVG filters,
-//! and of the documents `<use>` elements take their content from.
+//! Document-scoped SVG resources. Only an explicit CSS filter CORS
+//! request can use an external origin. References made by the SVG
+//! itself and documents loaded by `<use>` keep their same-origin rule.
 
 use super::{Engine, Loader, Page};
+use rabbithole_css::urls::UrlRequest;
 use rabbithole_gfx::Image;
 use rabbithole_net::{decode_text, CredentialsMode, Destination, ReferrerPolicy, Request, RequestMode, Response, Url};
 use rabbithole_svg::{filter::{FilterDef, FilterImage, ImageRef}, FilterResources, SvgTree};
@@ -9,6 +11,7 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub(crate) struct Cache {
+    pub(crate) policies: Vec<rabbithole_net::csp::Policy>,
     images: RefCell<HashMap<String, Option<FilterImage>>>,
     documents: RefCell<HashMap<String, Option<Arc<SvgTree>>>>,
     used: RefCell<HashMap<String, UsedDocument>>,
@@ -48,7 +51,7 @@ pub(crate) struct Resolver<'a> {
     pub restrictions: rabbithole_net::local_network::Restrictions,
 }
 
-/// A checked same-origin request.
+/// A same-origin request or a CSS filter with explicit CORS.
 struct Prepared {
     fetcher: rabbithole_net::Fetcher,
     request: Request,
@@ -58,7 +61,8 @@ struct Prepared {
 impl Prepared {
     fn run(&self) -> Option<Response> {
         let response = self.fetcher.request(&self.request).ok()?;
-        ((200..300).contains(&response.status) && response.url.origin() == self.origin).then_some(response)
+        let cors = self.request.mode == Some(RequestMode::Cors) && rabbithole_net::cors_enforced();
+        ((200..300).contains(&response.status) && (cors || response.url.origin() == self.origin)).then_some(response)
     }
 }
 
@@ -77,11 +81,17 @@ impl<'a> Resolver<'a> {
     }
 
     fn prepare(&self, url: &Url, max_body: usize) -> Option<Prepared> {
+        self.prepare_with(url, max_body, None)
+    }
+
+    fn prepare_with(&self, url: &Url, max_body: usize, options: Option<&UrlRequest>) -> Option<Prepared> {
         if !self.loader.load_images || !url.is_http() {
             return None;
         }
         let origin = self.inherited_origin.map(str::to_string).unwrap_or_else(|| self.page_url.origin());
-        if url.origin() != origin {
+        let cors = options.and_then(|o| o.modifiers.cross_origin)
+            .filter(|_| self.document == self.page_url && rabbithole_net::cors_enforced());
+        if cors.is_none() && url.origin() != origin {
             return None;
         }
         let mut request = Request::get(url.without_fragment())
@@ -90,6 +100,10 @@ impl<'a> Resolver<'a> {
             .with_referrer_policy(self.referrer_policy)
             .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
         request.set_client(rabbithole_net::Initiator::page(&origin)?);
+        if let Some(credentials) = cors {
+            request.cors_from(credentials);
+        }
+        crate::apply_css_referrer(&mut request, options);
         let mut fetcher = self.loader.fetcher.clone();
         crate::report_timings_to(&mut fetcher, self.timings);
         fetcher.restrict_local_network(self.restrictions);
@@ -101,8 +115,13 @@ impl<'a> Resolver<'a> {
         Resolver { document: url, base: url, ..*self }
     }
 
-    fn load_document(&self, url: &Url) -> Option<Arc<SvgTree>> {
+    fn load_document(&self, url: &Url, options: Option<&UrlRequest>) -> Option<Arc<SvgTree>> {
+        if !self.cache.policies.is_empty()
+            && rabbithole_net::csp::check_url(&self.cache.policies, "img-src", url, false).iter().any(|v| !v.report_only) {
+            return None;
+        }
         let key = url.without_fragment().to_string();
+        let key = match options { Some(o) => o.key(&key), None => key };
         if let Some(cached) = self.cache.documents.borrow().get(&key).cloned() {
             return cached;
         }
@@ -112,13 +131,18 @@ impl<'a> Resolver<'a> {
         // Mark this document before parsing it. Nested references may
         // otherwise load the same document again through a resource cycle.
         self.cache.documents.borrow_mut().insert(key.clone(), None);
-        let loaded = self.fetch(url).and_then(|response| {
-            if response.content_type != "image/svg+xml" {
+        let loaded = self.prepare_with(url, 32 * 1024 * 1024, options).and_then(|prepared| {
+            let response = prepared.run()?;
+            if response.content_type != "image/svg+xml" || !crate::css_integrity(options, &response, || true) {
                 return None;
             }
             let source = decode_text(&response.body, response.charset.as_deref());
+            // A foreign document granted as a filter cannot load further
+            // resources using the embedding document's privileges.
             let resolver = self.at_document(&response.url);
-            SvgTree::parse_view_with_resources(&source, None, None, Some(&resolver)).map(Arc::new)
+            let local = url.origin() == prepared.origin && response.url.origin() == prepared.origin;
+            let resources = local.then_some(&resolver as &dyn FilterResources);
+            SvgTree::parse_view_with_resources(&source, None, None, resources).map(Arc::new)
         });
         self.cache.documents.borrow_mut().insert(key, loaded.clone());
         loaded
@@ -149,13 +173,17 @@ impl FilterResources for Resolver<'_> {
         loaded
     }
 
-    fn filter(&self, url: &str) -> Option<(Arc<FilterDef>, Arc<SvgTree>)> {
-        let url = self.base.join(url)?;
+    fn integrity_matches(&self, metadata: &str, body: &[u8]) -> bool {
+        crate::sri_allows(metadata, true, body)
+    }
+
+    fn filter(&self, source: &rabbithole_style::ImageUrl) -> Option<(Arc<FilterDef>, Arc<SvgTree>)> {
+        let url = self.base.join(source)?;
         let id = url.fragment.as_deref().filter(|id| !id.is_empty())?;
         if url.without_fragment() == self.document.without_fragment() {
             return None;
         }
-        let document = self.load_document(&url)?;
+        let document = self.load_document(&url, source.options().map(Arc::as_ref))?;
         Some((document.imported_filter(id)?, document))
     }
 

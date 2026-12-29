@@ -324,6 +324,11 @@ impl DocumentWeak {
         self.0.as_ptr() == std::sync::Arc::as_ptr(&document.identity.0)
     }
 
+    /// The same document as `other`'s?
+    pub fn ptr_eq(&self, other: &DocumentWeak) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+
     pub fn is_for_live_points(&self, document: &Document) -> bool {
         document.live_point_identity.as_ref().is_some_and(|id| self.0.as_ptr() == std::sync::Arc::as_ptr(&id.0))
     }

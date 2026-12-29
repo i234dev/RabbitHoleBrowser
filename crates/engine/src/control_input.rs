@@ -48,6 +48,42 @@ fn bounds(doc: &Document, node: NodeId) -> (f64, f64) {
     (min, number("max", 100.0).max(min))
 }
 
+/// (One laid out lying down is upright on the screen.)
+fn is_tall(mode: WritingMode, w: f32, h: f32) -> bool {
+    mode != WritingMode::HorizontalTb || h > w * 1.5
+}
+
+/// A finger on a slider. It takes the thumb along once it moves along the
+/// track; one that moves across it is the browser's, to scroll.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Slide {
+    node: NodeId,
+    from: (f32, f32),
+    tall: bool,
+}
+
+/// How far (CSS px) the finger goes before that is decided.
+const SLIDE_SLOP: f32 = 8.0;
+
+impl Slide {
+    /// For a finger that goes down on `node` at viewport point `from`.
+    pub(crate) fn begin(page: &Page, node: NodeId, from: (f32, f32)) -> Option<Slide> {
+        page.upright_slider(node).map(|tall| Slide { node, from, tall })
+    }
+
+    /// Is the thumb this finger's?
+    pub(crate) fn holds(&self, page: &Page) -> bool {
+        page.pointer.controls.slider.as_ref().is_some_and(|s| s.0 == self.node)
+    }
+
+    /// Whether the finger, now at `at`, moved along the track. `None`: not
+    /// far enough to say.
+    fn along(&self, at: (f32, f32)) -> Option<bool> {
+        let (dx, dy) = ((at.0 - self.from.0).abs(), (at.1 - self.from.1).abs());
+        (dx.hypot(dy) > SLIDE_SLOP).then_some(if self.tall { dy > dx } else { dx > dy })
+    }
+}
+
 impl Page {
     /// Is `node` a slider? It takes no typed text, unlike the other fields.
     pub fn is_slider(&self, node: NodeId) -> bool {
@@ -56,6 +92,16 @@ impl Page {
 
     pub fn slider_held(&self) -> bool {
         self.pointer.controls.slider.is_some()
+    }
+
+    /// Does the track of the slider at `node` run up and down the screen?
+    /// `None`: it is no slider, or none that can be used.
+    pub(crate) fn upright_slider(&self, node: NodeId) -> Option<bool> {
+        if !self.is_slider(node) || !usable(&self.doc, node) {
+            return None;
+        }
+        let b = self.layout.box_of(&self.doc, node)?;
+        Some(is_tall(b.style.writing_mode, b.content_rect.w, b.content_rect.h))
     }
 
     fn slider_now(&self, node: NodeId) -> String {
@@ -70,7 +116,7 @@ impl Page {
         let style = b.style.clone();
         let (w, h) = (b.content_rect.w, b.content_rect.h);
         let upright = style.writing_mode != WritingMode::HorizontalTb;
-        let tall = upright || h > w * 1.5;
+        let tall = is_tall(style.writing_mode, w, h);
         // (The box of a vertical one is laid out lying down: the track runs
         // along its width, while the pointer moves on the screen.)
         let (length, across, edge) = if tall && !upright { (h, w, b.rect.h - h) } else { (w, h, b.rect.w - w) };
@@ -112,6 +158,20 @@ impl Engine {
         }
         page.pointer.controls.slider = Some((node, page.slider_now(node)));
         self.slider_move(page, out, x, y);
+    }
+
+    /// The finger of `slide` moved to viewport `(x, y)`. Returns what is left
+    /// of the slide: nothing when the finger goes another way.
+    pub(crate) fn slide(&self, page: &mut Page, out: &mut ScriptOutcome, slide: Slide, x: f32, y: f32) -> Option<Slide> {
+        if self.held_slider(page) != Some(slide.node) {
+            let Some(along) = slide.along((x, y)) else { return Some(slide) };
+            if !along || page.slider_held() || !usable(&page.doc, slide.node) {
+                return None;
+            }
+            page.pointer.controls.slider = Some((slide.node, page.slider_now(slide.node)));
+        }
+        self.slider_move(page, out, x, y);
+        Some(slide)
     }
 
     pub(crate) fn slider_move(&self, page: &mut Page, out: &mut ScriptOutcome, x: f32, y: f32) {

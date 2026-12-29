@@ -2861,6 +2861,14 @@ pub(crate) fn cssom_registered_syntax(realm: &mut Realm, _: Value, args: &[Value
     })
 }
 
+/// An @import URL and its canonical modifier suffix. The rule and the
+/// loader must interpret quotes, escapes and duplicates identically.
+pub(crate) fn cssom_import_url(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let tokens = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 0)?);
+    let Some((href, modifiers, [])) = rabbithole_css::urls::import_url(&tokens) else { return Ok(Value::Null) };
+    Ok(realm.new_array_value(vec![Value::str(href), Value::str(&modifiers.suffix(css_string))]))
+}
+
 /// A CSS string literal.
 fn css_string(s: &str) -> String {
     let mut out = String::from("\"");
@@ -4619,7 +4627,20 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         }
         .to_string(),
         "pointer-events" => s.pointer_events.as_str().into(),
-        "cursor" => s.cursor.into(),
+        "cursor" => {
+            let mut text = String::new();
+            if let Some(candidates) = s.cursor_images() {
+                for candidate in candidates.iter() {
+                    text.push_str(&images::image(&candidate.image));
+                    if let Some((x, y)) = candidate.hotspot {
+                        text.push_str(&format!(" {} {}", effects::num(x), effects::num(y)));
+                    }
+                    text.push_str(", ");
+                }
+            }
+            text.push_str(s.cursor);
+            text
+        }
         "transform" => {
             if s.transform.is_empty() {
                 "none".into()

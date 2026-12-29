@@ -53,23 +53,17 @@ pub const ROOT_SHAPE_ID: u32 = 1;
 /// Id of the shape of plain functions whose `prototype` object is not
 /// created yet (see [`lazy_fn_shape`]).
 pub const LAZY_FN_SHAPE_ID: u32 = 2;
+/// Arrays and boxed strings already have an own `length` outside the map.
+const LENGTH_ROOT_ID: u32 = 3;
 /// First id handed out by [`fresh_id`].
-const FIRST_FRESH_ID: u32 = 3;
+const FIRST_FRESH_ID: u32 = 4;
 /// Shapes up to this size are searched linearly (larger ones use an index).
 const LINEAR_LOOKUP: usize = 8;
 
 rabbithole_tls::thread_local! {
     static NEXT_ID: Cell<u32> = const { Cell::new(FIRST_FRESH_ID) };
-    static ROOT: Rc<Shape> = Rc::new(Shape {
-        id: ROOT_SHAPE_ID,
-        len: 0,
-        ids: [0; LINEAR_LOOKUP],
-        all_interned: true,
-        keys: Rc::new(RefCell::new(Vec::new())),
-        parent: None,
-        transitions: RefCell::new(Transitions::default()),
-        index: Rc::default(),
-    });
+    static ROOT: Rc<Shape> = Shape::empty_root(ROOT_SHAPE_ID);
+    static LENGTH_ROOT: Rc<Shape> = Shape::empty_root(LENGTH_ROOT_ID);
 }
 
 /// A fresh id for a shape or a dictionary key set (0 is reserved as "no
@@ -220,6 +214,19 @@ pub fn is_prototype_key(key: &PropertyKey) -> bool {
 }
 
 impl Shape {
+    fn empty_root(id: u32) -> Rc<Shape> {
+        Rc::new(Shape {
+            id,
+            len: 0,
+            ids: [0; LINEAR_LOOKUP],
+            all_interned: true,
+            keys: Rc::new(RefCell::new(Vec::new())),
+            parent: None,
+            transitions: RefCell::new(Transitions::default()),
+            index: Rc::default(),
+        })
+    }
+
     pub fn root() -> Rc<Shape> {
         ROOT.with(|r| r.clone())
     }
@@ -509,7 +516,7 @@ pub struct ShapeCensus {
     pub max_len: usize,
 }
 
-/// Walk this thread's shape tree from the root, once per shape. Key
+/// Walk both shape trees of this thread, once per shape. Key
 /// vectors and key indexes are shared along transition chains and counted
 /// once by pointer. `on_key` sees every key string of every distinct key
 /// vector (so the caller can count the strings).
@@ -518,7 +525,7 @@ pub fn shape_census(on_key: &mut dyn FnMut(&JsStr)) -> ShapeCensus {
     let mut c = ShapeCensus::default();
     let mut seen_keys: HashSet<usize> = HashSet::new();
     let mut seen_idx: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<Rc<Shape>> = vec![Shape::root()];
+    let mut stack = vec![Shape::root(), LENGTH_ROOT.with(Rc::clone)];
     while let Some(sh) = stack.pop() {
         c.shapes += 1;
         c.shape_bytes += std::mem::size_of::<Shape>() + 2 * std::mem::size_of::<usize>();
@@ -774,7 +781,16 @@ impl PropertyMap {
     }
 
     pub fn new() -> PropertyMap {
-        let shape = Shape::root();
+        Self::for_object(false)
+    }
+
+    /// The same prototype and named slots need not mean the same lookup:
+    /// an array can have the prototype of an ordinary object whose `length`
+    /// is inherited. Separate transition trees keep that distinction even
+    /// after adding identical keys, without another guard on each cache hit.
+    #[inline]
+    pub(crate) fn for_object(virtual_length: bool) -> PropertyMap {
+        let shape = if virtual_length { LENGTH_ROOT.with(Rc::clone) } else { Shape::root() };
         let sid = shape.id;
         PropertyMap { repr: ReprPtr { shaped: ManuallyDrop::new(shape) }, values: Vec::new(), sid, bits: Cell::new(BIT_EXTENSIBLE), htmldda: false, class_tag: 0 }
     }
@@ -1034,22 +1050,6 @@ impl PropertyMap {
         }
     }
 
-    /// Drop backing keys and values of a dead dictionary together. A
-    /// sparse hash index must also be empty before a large table drops.
-    #[inline]
-    pub(crate) fn release_part(&mut self, count: usize) -> bool {
-        let ReprMut::Dict(d) = self.repr.get_mut(dict!(self)) else { return false };
-        if d.entries.is_empty() || (d.entries.len() <= count && d.index.capacity() <= count * 2) {
-            return false;
-        }
-        let Dict { entries, index, .. } = &mut **d;
-        let keep = entries.len().saturating_sub(count);
-        for (key, _) in entries.drain(keep..).flatten() {
-            index.remove(&key);
-        }
-        true
-    }
-
     /// Give the storage of a dead object back for reuse (the map is left
     /// empty).
     pub fn recycle(&mut self) {
@@ -1189,28 +1189,13 @@ impl PropertyMap {
         }
     }
 
-    /// Number of backing slots, including deleted dictionary entries. The
-    /// collector budgets these even when they have no value left to visit.
-    #[inline]
-    pub(crate) fn value_slots(&self) -> usize {
-        match self.repr.get(dict!(self)) {
-            Repr::Shaped(_) => self.values.len(),
-            Repr::Dict(d) => d.entries.len(),
-        }
-    }
-
     /// Visit every property value (insertion order).
     #[inline]
-    pub fn for_each_value(&self, f: impl FnMut(&Property)) {
-        self.visit_values(0..self.value_slots(), f);
-    }
-
-    #[inline]
-    pub(crate) fn visit_values(&self, range: std::ops::Range<usize>, mut f: impl FnMut(&Property)) {
+    pub fn for_each_value(&self, mut f: impl FnMut(&Property)) {
         match self.repr.get(dict!(self)) {
-            Repr::Shaped(_) => self.values[range].iter().for_each(f),
+            Repr::Shaped(_) => self.values.iter().for_each(f),
             Repr::Dict(d) => {
-                for (_, p) in d.entries[range].iter().flatten() {
+                for (_, p) in d.entries.iter().flatten() {
                     f(p);
                 }
             }
@@ -1230,13 +1215,13 @@ impl PropertyMap {
         }
     }
 
-    /// Visit one range of backing slots. Accessor getter and setter
-    /// references are objects, so string sharing leaves them alone.
-    pub(crate) fn compact_values(&mut self, range: std::ops::Range<usize>, f: &mut dyn FnMut(&mut crate::value::Value)) {
+    /// Idle compaction: visit every stored property value mutably (the
+    /// values of accessors are not visited).
+    pub(crate) fn compact_values(&mut self, f: &mut dyn FnMut(&mut crate::value::Value)) {
         match self.repr.get_mut(dict!(self)) {
-            ReprMut::Shaped(_) => self.values[range].iter_mut().for_each(|p| f(&mut p.value)),
+            ReprMut::Shaped(_) => self.values.iter_mut().for_each(|p| f(&mut p.value)),
             ReprMut::Dict(d) => {
-                for (_, p) in d.entries[range].iter_mut().flatten() {
+                for (_, p) in d.entries.iter_mut().flatten() {
                     f(&mut p.value);
                 }
             }

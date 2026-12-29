@@ -17,6 +17,8 @@ mod cosmetic;
 pub mod diff;
 mod editing;
 mod control_input;
+pub mod field_menu;
+pub mod ime;
 mod permissions_policy;
 pub mod forms;
 mod form_state;
@@ -64,7 +66,7 @@ pub use control_input::ControlKey;
 pub use touch::{TouchAction, TouchArea, TouchAreas, TouchPhase, TouchResult, MAX_TOUCH_AREAS};
 pub use rabbithole_net::{Body, Request, StreamedResponse};
 
-use rabbithole_css::{parse_media_query, MatchState, MediaQuery, PseudoElement, Rule};
+use rabbithole_css::{parse_media_query, MatchState, PseudoElement, Rule};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, ImageAccess, Rect};
 use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
@@ -191,24 +193,27 @@ pub(crate) struct CssSheet {
 #[derive(Default)]
 struct SheetRequests {
     /// The sheets it imports.
-    imports: Vec<Url>,
+    imports: Vec<CssRequest>,
     /// Every URL it names (each string and `url()`), imports included.
     named: Vec<Url>,
 }
 
-fn sheet_requests(text: &str, base: &Url) -> SheetRequests {
+fn sheet_requests(text: &str, base: &Url, source: &Url) -> SheetRequests {
     let mut requests = SheetRequests::default();
-    let mut importing = false;
-    for token in rabbithole_css::Tokenizer::tokenize(text) {
+    let tokens = css::Tokenizer::tokenize(text);
+    for (i, token) in tokens.iter().enumerate() {
         match token {
-            rabbithole_css::Token::AtKeyword(name) => importing = name.eq_ignore_ascii_case("import"),
-            rabbithole_css::Token::Semicolon => importing = false,
-            rabbithole_css::Token::Url(reference) | rabbithole_css::Token::String(reference) => {
-                let Some(target) = css_import_url(base, &reference).filter(|u| u.scheme != "data") else { continue };
-                if std::mem::take(&mut importing) {
-                    requests.imports.push(target.clone());
+            css::Token::AtKeyword(name) if name.eq_ignore_ascii_case("import") => {
+                if let Some((href, modifiers, _)) = css::urls::import_url(&tokens[i + 1..]) {
+                    if let Some(url) = css_import_url(base, href).filter(|u| u.scheme != "data") {
+                        requests.imports.push(CssRequest::import(url, source, Some(&modifiers), false));
+                    }
                 }
-                requests.named.push(target);
+            }
+            css::Token::Url(reference) | css::Token::String(reference) => {
+                if let Some(target) = css_import_url(base, reference).filter(|u| u.scheme != "data") {
+                    requests.named.push(target);
+                }
             }
             _ => {}
         }
@@ -730,32 +735,31 @@ pub struct LoadedFont {
 
 /// A face's descriptors (what tells its registration apart).
 fn face_key(f: &FontFace) -> String {
-    format!("{:?}", (f.family.to_ascii_lowercase(), f.weight, f.italic, f.stretch, &f.unicode_range, f.sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>()))
+    format!("{:?}", (f.family.to_ascii_lowercase(), f.weight, f.italic, f.stretch, &f.unicode_range, &f.sources))
 }
 
-/// Faces picked for loading with their font URLs, and the CORS /
-/// integrity requirements of those URLs.
-struct FontPick {
-    picked: Vec<(FontFace, Url)>,
-    credentialed: HashSet<String>,
-    integrity: HashMap<String, String>,
+/// Credentials, referrer and integrity belong to the selected source.
+#[derive(Clone)]
+struct FontRequest {
+    url: Url,
+    key: String,
+    options: Option<Arc<css::urls::UrlRequest>>,
 }
 
-/// Fonts to fetch: their URLs, the faces waiting for them and the CORS /
-/// integrity requirements.
-#[derive(Default, Clone)]
+type FontPick = Vec<(FontFace, FontRequest)>;
+
+#[derive(Default)]
 pub(crate) struct FontFetch {
-    pub(crate) urls: Vec<Url>,
-    pub(crate) faces: Vec<(FontFace, Url)>,
-    credentialed: HashSet<String>,
-    integrity: HashMap<String, String>,
+    requests: Vec<FontRequest>,
+    /// Faces waiting for a particular cache key.
+    faces: Vec<(FontFace, String)>,
 }
 
 /// The document's `@font-face` rules as CSS-connected `FontFace`s for
 /// `document.fonts`: loaded when the face was fetched and decoded, loading
 /// when the first paint did not wait for it (`pending`) and it has not
 /// ended, else unloaded (faces no text uses are not fetched).
-fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSet<String>, pending: &[(FontFace, Url)]) -> Vec<rabbithole_dom::CssFontFace> {
+fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSet<String>, pending: &[(FontFace, String)]) -> Vec<rabbithole_dom::CssFontFace> {
     let percent = |(lo, hi): (u16, u16)| if lo == hi { format!("{lo}%") } else { format!("{lo}% {hi}%") };
     faces
         .iter()
@@ -882,7 +886,7 @@ impl Loader {
         if !hidden && !may_import(&sheet.text) {
             return true;
         }
-        let requests = sheet.requests.get_or_init(|| sheet_requests(&sheet.text, url));
+        let requests = sheet.requests.get_or_init(|| sheet_requests(&sheet.text, url, url));
         if hidden {
             timings.lock().unwrap().unreadable.extend(requests.named.iter().map(|u| u.without_fragment().to_string()));
         }
@@ -894,21 +898,21 @@ impl Loader {
     }
 
     /// Note each of the imported sheets `imports` that is cached.
-    fn note_cached_imports(&self, imports: &[Url], depth: usize) -> bool {
+    fn note_cached_imports(&self, imports: &[CssRequest], depth: usize) -> bool {
         if depth >= MAX_IMPORT_DEPTH {
             return true;
         }
         let mut complete = true;
-        for url in imports {
-            let child = self.caches.lock().unwrap().css.get(&css_key(url, None, &self.css_origin())).cloned();
-            complete &= child.is_some_and(|child| self.note_sheet_requests(url, None, &child, depth + 1));
+        for request in imports {
+            let child = self.caches.lock().unwrap().css.get(&self.css_request_key(request)).cloned();
+            complete &= child.is_some_and(|child| self.note_sheet_requests(&request.url, request.cors, &child, depth + 1));
         }
         complete
     }
 
     /// [`Loader::note_sheet_requests`] for the sheets a `<style>` element's
     /// text imports.
-    fn note_inline_imports(&self, text: &str, base: &Url) {
+    fn note_inline_imports(&self, text: &str, base: &Url, document: &Url) {
         let Some(timings) = &self.timings else { return };
         if !may_import(text) {
             return;
@@ -917,7 +921,7 @@ impl Loader {
         if timings.lock().unwrap().noted_inline.contains(&key) {
             return;
         }
-        if self.note_cached_imports(&sheet_requests(text, base).imports, 0) {
+        if self.note_cached_imports(&sheet_requests(text, base, document).imports, 0) {
             timings.lock().unwrap().noted_inline.insert(key);
         }
     }
@@ -991,8 +995,74 @@ pub(crate) fn sheet_applies(doc: &Document, n: NodeId, env: &MediaEnv, dpr: f32)
 pub(crate) struct CssRequest {
     url: Url,
     render_blocking: bool,
-    /// See [`link_cors`]; None for `@import`.
+    /// Credentials for a CORS request, or None for a default style fetch.
     cors: Option<bool>,
+    options: Option<Arc<css::urls::UrlRequest>>,
+}
+
+impl CssRequest {
+    fn import(url: Url, source: &Url, modifiers: Option<&css::UrlModifiers>, render_blocking: bool) -> Self {
+        let cors = modifiers.and_then(|m| m.cross_origin).filter(|_| url.is_http());
+        let options = modifiers.filter(|m| !m.is_empty()).and_then(|m| {
+            let source = m.referrer_policy.map(|_| source.to_string());
+            css::urls::UrlRequest::new(m.clone(), source.as_deref())
+        });
+        Self { url, render_blocking, cors, options }
+    }
+
+    fn key(&self, origin: &str) -> String {
+        let key = css_key(&self.url, self.cors, origin);
+        match &self.options {
+            Some(options) => options.key(&key),
+            None => key,
+        }
+    }
+}
+
+/// Keep the document as client for cookies, CORS and network policy. Only
+/// the referrer of this request comes from the declaring sheet.
+fn apply_css_referrer(request: &mut Request, options: Option<&css::urls::UrlRequest>) {
+    let Some(options) = options else { return };
+    if let Some(policy) = options.modifiers.referrer_policy.and_then(net::ReferrerPolicy::parse) {
+        request.referrer_policy = policy;
+        if let Some(source) = &options.source {
+            request.referer = Url::parse_absolute(source).filter(Url::is_http);
+        }
+    }
+}
+
+/// Check integrity before decoding or exposing any bytes. An opaque
+/// response cannot be tested for a matching digest.
+fn css_integrity(options: Option<&css::urls::UrlRequest>, response: &Response, readable: impl FnOnce() -> bool) -> bool {
+    options.and_then(|o| o.modifiers.integrity.as_deref()).is_none_or(|meta| {
+        sri_allows(meta, response.status != 0 && readable(), &response.body)
+    })
+}
+
+/// Keep request options with an image through discovery, deferral and
+/// decoding. A layout key is never parsed back into a network address.
+struct ImageRequest {
+    url: Url,
+    cors: Option<bool>,
+    options: Option<Arc<css::urls::UrlRequest>>,
+}
+
+impl ImageRequest {
+    fn new(url: Url, cors: Option<bool>) -> Self {
+        Self { url, cors, options: None }
+    }
+
+    fn css(source: &rabbithole_style::ImageUrl, mask: bool) -> Option<Self> {
+        let url = Url::parse_absolute(source)?;
+        if url.scheme == "javascript" { return None; }
+        let options = source.options().cloned();
+        let cors = options.as_ref().and_then(|o| o.modifiers.cross_origin).or(mask.then_some(false));
+        Some(Self { url, cors, options })
+    }
+
+    fn key(&self, loader: &Loader) -> String {
+        loader.css_variant_key(loader.image_key(&self.url.to_string(), self.cors), self.options.as_deref())
+    }
 }
 
 /// One document's subresource fetches not yet reported to its Resource
@@ -1889,7 +1959,7 @@ impl Loader {
                         in_use.insert(key.clone());
                     }
                     if missing && !to_fetch.iter().any(|x| css_key(&x.url, x.cors, &css_origin) == key) {
-                        to_fetch.push(CssRequest { url: u.clone(), render_blocking: blocking(*elem), cors: *cors });
+                        to_fetch.push(CssRequest { url: u.clone(), render_blocking: blocking(*elem), cors: *cors, options: None });
                     }
                 }
             }
@@ -1911,8 +1981,10 @@ impl Loader {
         self.fetch_css_into_cache(&to_fetch);
 
         let mut sheets: Vec<Stylesheet> = Vec::new();
-        // What decides which `@import`ed sheets apply.
-        let import_key = format!("{}{} {css_origin} ", self.load_stylesheets as u8, quirks as u8);
+        // A <base> can change how a URL resolves, but an inline sheet
+        // still refers from the document, including on a later restyle.
+        let document = origin.or(self.initiator.as_ref()).unwrap_or(base);
+        let import_key = format!("{} ", quirks as u8);
         let inline_key = format!("{import_key}{base}");
         // A constructed sheet of a quirks document must not share the parse
         // of a `<style>` with the same text.
@@ -1935,16 +2007,29 @@ impl Loader {
                 }
             }
             if let Src::Inline(text, ..) = &s {
-                self.note_inline_imports(text, base);
+                self.note_inline_imports(text, base, document);
             }
+            // The thread's parse cache outlives the loader. Never put
+            // resolved @imports there: their bytes and permissions belong
+            // to this document's resource cache, even on a text hit.
+            let parse = |text: &str, media: Option<&str>, key: &str, quirk: bool, external: Option<&Url>| {
+                let url = external.unwrap_or(base);
+                let imports = may_import(text);
+                let mut sheet = parsed_sheet_cached(text, media, key, || {
+                    let mut sheet = rabbithole_css::parse_stylesheet_in(text, quirk);
+                    sheet.base_url = Some(url.to_string());
+                    if imports { sheet } else { wrap_media(sheet, media) }
+                });
+                if !imports { return sheet; }
+                self.resolve_imports(&mut sheet, url, external.unwrap_or(document), 0, env, blocking(elem), quirks);
+                wrap_media(sheet, media)
+            };
             let parsed = match &s {
-                Src::ScriptFaces(text) => Some(parsed_sheet_cached(text, None, &inline_key, || rabbithole_css::parse_stylesheet(text))),
-                Src::Inline(text, media, quirk) => Some(parsed_sheet_cached(text, media.as_deref(), constructed_key.as_deref().filter(|_| !*quirk).unwrap_or(&inline_key), || {
-                    let mut sheet = rabbithole_css::parse_stylesheet_in(text, *quirk);
-                    sheet.base_url = Some(base.to_string());
-                    self.resolve_imports(&mut sheet, base, 0, env, blocking(elem), quirks);
-                    wrap_media(sheet, media.as_deref())
-                })),
+                Src::ScriptFaces(text) => Some(parsed_sheet_cached(text, None, "script-faces", || rabbithole_css::parse_stylesheet(text))),
+                Src::Inline(text, media, quirk) => {
+                    let key = constructed_key.as_deref().filter(|_| !*quirk).unwrap_or(&inline_key);
+                    Some(parse(text, media.as_deref(), key, *quirk, None))
+                }
                 Src::Link(url, media, cors) => {
                     let key = css_key(url, *cors, &css_origin);
                     let entry = self.caches.lock().unwrap().css.get(&key).cloned();
@@ -1963,14 +2048,7 @@ impl Loader {
                             text = None;
                         }
                     }
-                    text.map(|text| {
-                        parsed_sheet_cached(&text, media.as_deref(), &format!("{import_key}{url}"), || {
-                            let mut sheet = rabbithole_css::parse_stylesheet_in(&text, quirks);
-                            sheet.base_url = Some(url.to_string());
-                            self.resolve_imports(&mut sheet, url, 0, env, blocking(elem), quirks);
-                            wrap_media(sheet, media.as_deref())
-                        })
-                    })
+                    text.map(|text| parse(&text, media.as_deref(), &format!("link {import_key}{url}"), quirks, Some(url)))
                 }
             };
             if let Some(mut sheet) = parsed {
@@ -2018,32 +2096,35 @@ impl Loader {
             let origin = self.css_origin();
             let texts: Vec<_> = {
                 let caches = self.caches.lock().unwrap();
-                level.into_iter().filter_map(|r| caches.css.get(&css_key(&r.url, r.cors, &origin)).map(|sheet| (r, sheet.text.clone()))).collect()
+                level.into_iter().filter_map(|r| caches.css.get(&r.key(&origin)).map(|sheet| (r, sheet.text.clone()))).collect()
             };
             let mut next = Vec::new();
             for (parent, text) in texts {
-                if !text.contains("@import") {
+                if !may_import(&text) {
                     continue;
                 }
                 for r in rabbithole_css::parse_stylesheet(&text).rules.iter() {
-                    if let Rule::Import { href, query, supported: true, .. } = r {
-                        if let Some(url) = css_import_url(&parent.url, href) {
+                    if let Rule::Import { href, modifiers, query, supported: true, .. } = r {
+                        if let Some(url) = css_import_url(&parent.url, href).filter(|u| self.may_use(u)) {
                             let render_blocking = parent.render_blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
-                            next.push(CssRequest { url, render_blocking, cors: None });
+                            next.push(CssRequest::import(url, &parent.url, modifiers.as_deref(), render_blocking));
                         }
                     }
                 }
             }
             let caches = self.caches.lock().unwrap();
-            next.retain(|r| !caches.css.contains_key(&css_key(&r.url, None, &origin)));
+            let mut seen = HashSet::new();
+            next.retain(|r| {
+                let key = r.key(&origin);
+                !caches.css.contains_key(&key) && seen.insert(key)
+            });
             drop(caches);
-            next.dedup_by(|a, b| a.url == b.url);
             level = next;
         }
     }
 
     pub(crate) fn css_request_key(&self, request: &CssRequest) -> String {
-        css_key(&request.url, request.cors, &self.css_origin())
+        request.key(&self.css_origin())
     }
 
     /// The client origin of this loader's stylesheet requests.
@@ -2071,21 +2152,26 @@ impl Loader {
         let origin = self.css_origin();
         // Duplicate requests share the one started by the first element.
         let mut seen = HashSet::new();
-        let (keys, requests): (Vec<_>, Vec<_>) = urls.iter().filter_map(|r| {
-            let key = css_key(&r.url, r.cors, &origin);
+        let (items, requests): (Vec<_>, Vec<_>) = urls.iter().filter_map(|r| {
+            let key = r.key(&origin);
             if !seen.insert(key.clone()) {
                 return None;
             }
-            Some((key, (self.css_request(&r.url, r.render_blocking, r.cors), r.cors)))
+            let mut request = self.css_request(&r.url, r.render_blocking, r.cors);
+            apply_css_referrer(&mut request, r.options.as_deref());
+            Some(((key, r), request))
         }).unzip();
-        let (requests, cors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
         let results = self.request_many(&self.fetcher, &requests, 6);
         let mut arrived = Vec::new();
-        for (((key, req), cors), r) in keys.into_iter().zip(&requests).zip(cors).zip(results) {
-            let u = &req.url;
+        for ((key, item), r) in items.into_iter().zip(results) {
+            let (u, cors) = (&item.url, item.cors);
             let sheet = match r {
-                // (Status 0 is an opaque answer, which no CORS request accepts.)
-                Ok((resp, urls)) if resp.status < 400 && (cors.is_none() || resp.status != 0) => {
+                // Status 0 is an opaque answer, which no CORS request accepts.
+                Ok((resp, urls)) if resp.status < 400 && (cors.is_none() || resp.status != 0)
+                    && css_integrity(item.options.as_deref(), &resp, || {
+                        let grant = cors.map(|c| (origin.clone(), c, net::cors_enforced()));
+                        image_access(&resp, &urls, grant).readable_by(&origin, cors)
+                    }) => {
                     let mime = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
                     let raw = self.caches.lock().unwrap().css_want_integrity.contains(&key).then(|| Arc::from(resp.body.as_slice()));
                     CssSheet {
@@ -2093,7 +2179,7 @@ impl Loader {
                         failed: false,
                         wrong_type: u.is_http() && !mime.is_empty() && mime != "text/css",
                         // A CORS request that succeeded was allowed by every hop.
-                        access: ImageAccess { origins: response_origins(&resp, &urls), cors: cors.map(|credentials| (origin.clone(), credentials, true)) },
+                        access: ImageAccess { origins: response_origins(&resp, &urls), cors: cors.map(|credentials| (origin.clone(), credentials, net::cors_enforced())) },
                         raw,
                         requests: Default::default(),
                     }
@@ -2120,62 +2206,52 @@ impl Loader {
 
     /// Replace `@import` rules with the imported sheet's rules (wrapped in
     /// their media query), fetching as needed, up to a fixed depth.
-    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, depth: usize, env: MediaEnv, blocking: bool, quirks: bool) {
+    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, source: &Url, depth: usize, env: MediaEnv, blocking: bool, quirks: bool) {
         if depth >= MAX_IMPORT_DEPTH || !self.load_stylesheets {
             Arc::make_mut(&mut sheet.rules).retain(|r| !matches!(r, Rule::Import { .. }));
             return;
         }
-        let imports: Vec<(usize, Url, MediaQuery, Option<String>, bool)> = sheet
-            .rules
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| match r {
-                Rule::Import { href, query, layer, supported } => css_import_url(sheet_url, href).filter(|u| self.may_use(u)).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
-                _ => None,
-            })
-            .collect();
+        let imports: Vec<_> = sheet.rules.iter().enumerate().filter_map(|(i, rule)| {
+            let Rule::Import { href, modifiers, query, layer, supported: true } = rule else { return None };
+            let url = css_import_url(sheet_url, href).filter(|u| self.may_use(u))?;
+            let blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
+            let request = CssRequest::import(url, source, modifiers.as_deref(), blocking);
+            Some((i, request, query.clone(), layer.clone()))
+        }).collect();
         if imports.is_empty() {
             return;
         }
         let to_fetch: Vec<_> = {
             let origin = self.css_origin();
             let caches = self.caches.lock().unwrap();
-            imports
-                .iter()
-                .filter(|(_, u, _, _, supported)| *supported && !caches.css.contains_key(&css_key(u, None, &origin)))
-                .map(|(_, u, query, ..)| CssRequest {
-                    url: u.clone(), render_blocking: blocking && query.evaluate_dpr(&env, self.device_pixel_ratio), cors: None,
-                })
-                .collect()
+            imports.iter().filter(|(_, r, ..)| !caches.css.contains_key(&r.key(&origin)))
+                .map(|(_, r, ..)| r.clone()).collect()
         };
         self.fetch_css_into_cache(&to_fetch);
 
         let mut new_rules = Vec::with_capacity(sheet.rules.len());
         let mut import_iter = imports.into_iter().peekable();
         for (i, rule) in Arc::unwrap_or_clone(std::mem::take(&mut sheet.rules)).into_iter().enumerate() {
-            if let Some((idx, url, query, layer, supported)) = import_iter.peek().cloned() {
-                if idx == i {
-                    import_iter.next();
-                    let entry = if supported { self.caches.lock().unwrap().css.get(&css_key(&url, None, &self.css_origin())).cloned() } else { None };
-                    let text = entry.and_then(|sheet| sheet.applicable(quirks, &self.css_origin()));
-                    if let Some(text) = text {
-                        let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
-                        imported.base_url = Some(url.to_string());
-                        let child_blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
-                        self.resolve_imports(&mut imported, &url, depth + 1, env, child_blocking, quirks);
-                        // Nested sheets keep their own base URL through a
-                        // wrapper sheet: flatten rules but url() values were
-                        // not rewritten, so remember the base per rule group.
-                        let mut imported_rules = rebase_rules(Arc::unwrap_or_clone(imported.rules), &url.to_string());
-                        if let Some(name) = &layer {
-                            let (declaration, rules) = rabbithole_css::import_into_layer(imported_rules, name);
-                            new_rules.push(declaration);
-                            imported_rules = rules;
-                        }
-                        new_rules.push(Rule::Media { query, rules: imported_rules });
+            if let Some((_, request, query, layer)) = import_iter.next_if(|(idx, ..)| *idx == i) {
+                let entry = self.caches.lock().unwrap().css.get(&self.css_request_key(&request)).cloned();
+                let text = entry.filter(|s| !s.failed).and_then(|s| s.applicable(quirks, &self.css_origin()));
+                if let Some(text) = text {
+                    let url = request.url;
+                    let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
+                    imported.base_url = Some(url.to_string());
+                    self.resolve_imports(&mut imported, &url, &url, depth + 1, env, request.render_blocking, quirks);
+                    // Preserve the declaring sheet, not just resolved URL
+                    // strings: the source of a referrer is this sheet.
+                    let import_base = imported.base_url.map(String::into_boxed_str);
+                    let mut imported_rules = Arc::unwrap_or_clone(imported.rules);
+                    if let Some(name) = &layer {
+                        let (declaration, rules) = rabbithole_css::import_into_layer(imported_rules, name);
+                        new_rules.push(declaration);
+                        imported_rules = rules;
                     }
-                    continue;
+                    new_rules.push(Rule::Media { query, import_base, rules: imported_rules });
                 }
+                continue;
             }
             if !matches!(rule, Rule::Import { .. }) {
                 new_rules.push(rule);
@@ -2216,12 +2292,12 @@ impl Loader {
                 break;
             }
         }
-        let requests: Vec<(Url, Option<bool>)> = wanted.iter().map(|(n, u, _)| (u.clone(), images::cors_credentials(doc, *n))).collect();
+        let requests: Vec<_> = wanted.iter().map(|(n, u, _)| ImageRequest::new(u.clone(), images::cors_credentials(doc, *n))).collect();
         let caches = self.fetch_images_with_hints(&requests, None);
         wanted
             .into_iter()
             .zip(requests)
-            .filter_map(|((n, u, d), (_, cors))| caches.images.get(&self.image_key(&u.to_string(), cors)).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
+            .filter_map(|((n, _, d), request)| caches.images.get(&request.key(self)).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
             .collect()
     }
 
@@ -2344,41 +2420,42 @@ impl Loader {
         self.caches.lock().unwrap().documents.contains(url)
     }
 
+    fn css_variant_key(&self, key: String, options: Option<&css::urls::UrlRequest>) -> String {
+        let Some(options) = options else { return key };
+        let document = self.initiator.as_ref()
+            .filter(|_| options.source.is_none() && options.modifiers.referrer_policy.is_some())
+            .map(ToString::to_string);
+        options.key_with_document(&key, document.as_deref())
+    }
+
     fn load_background_images(&self, styles: &StyledTree) -> Vec<(String, Arc<Image>)> {
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys = Vec::new();
+        let mut requests = Vec::new();
         let mut seen = HashSet::new();
-        images::for_each_css_image(styles, |_, u| {
-            if seen.insert(u.clone()) {
-                keys.push(u.clone());
+        let cap = if self.defer_offscreen_images { self.max_background_images.min(images::PREFETCH_DEFER_BACKGROUNDS) } else { self.max_background_images };
+        images::for_each_css_image(styles, |_, source, mask| {
+            if keys.len() >= cap { return; }
+            let key = images::layout_key(source, mask);
+            if seen.contains(key.as_ref()) { return; }
+            let key = key.into_owned();
+            seen.insert(key.clone());
+            if let Some(request) = ImageRequest::css(source, mask).filter(|r| self.may_use(&r.url)) {
+                keys.push(key);
+                requests.push(request);
             }
         });
-        // With deferral, only the first ones are fetched before layout; the
-        // engine loads those whose boxes are near the viewport afterwards.
-        let cap = if self.defer_offscreen_images { self.max_background_images.min(images::PREFETCH_DEFER_BACKGROUNDS) } else { self.max_background_images };
-        keys.truncate(cap);
-        let pairs: Vec<(String, Url, Option<bool>)> = keys
-            .into_iter()
-            .filter_map(|k| {
-                let (url, cors) = images::css_request(&k);
-                let url = Url::parse_absolute(url)?;
-                Some((k, url, cors))
-            })
-            .filter(|(_, u, _)| u.scheme != "javascript" && self.may_use(u))
-            .collect();
-        let requests: Vec<(Url, Option<bool>)> = pairs.iter().map(|(_, u, cors)| (u.clone(), *cors)).collect();
         let caches = self.fetch_images_with_hints(&requests, None);
-        pairs
-            .into_iter()
-            .filter_map(|(k, u, cors)| caches.images.get(&self.image_key(&u.to_string(), cors)).cloned().flatten().map(|img| (k, img)))
+        keys.into_iter().zip(requests)
+            .filter_map(|(key, request)| caches.images.get(&request.key(self)).cloned().flatten().map(|image| (key, image)))
             .collect()
     }
 
     /// The page queue has already scheduled this URL on a background worker.
     /// Use the same thread for the request and its decode, including any
     /// size hint that reduces the decoded image before it reaches the cache.
-    fn fetch_image_on_worker(&self, url: &Url, cors: Option<bool>, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
-        let key = self.image_key(&url.to_string(), cors);
-        let caches = self.fetch_images_with_hints(&[(url.clone(), cors)], Some(hints));
+    fn fetch_image_on_worker(&self, request: &ImageRequest, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
+        let key = request.key(self);
+        let caches = self.fetch_images_with_hints(std::slice::from_ref(request), Some(hints));
         let image = caches.images.get(&key).cloned().flatten();
         (key, image)
     }
@@ -2405,19 +2482,18 @@ impl Loader {
 
     /// Hand off the locked cache on both hits and insertion so a forced trim
     /// cannot evict an image before the caller takes its reference.
-    fn fetch_images_with_hints(&self, urls: &[(Url, Option<bool>)], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
-        // (Cache key, URL, CORS setting.)
-        let mut to_fetch: Vec<(String, Url, Option<bool>)> = Vec::new();
+    fn fetch_images_with_hints(&self, urls: &[ImageRequest], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
+        let mut to_fetch: Vec<(String, &ImageRequest)> = Vec::new();
         let mut hits = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
             // Make room first: the images this call adds must stay until
             // its callers have picked them up.
             caches.enforce_image_budget();
-            for (u, cors) in urls {
-                let key = self.image_key(&u.to_string(), *cors);
+            for image in urls {
+                let key = image.key(self);
                 if !caches.images.contains_key(&key) && !to_fetch.iter().any(|x| x.0 == key) {
-                    to_fetch.push((key, u.clone(), *cors));
+                    to_fetch.push((key, image));
                 }
             }
             if to_fetch.is_empty() {
@@ -2426,7 +2502,7 @@ impl Loader {
             // A mixed batch still needs its hits while the lock is released
             // for the misses. Never reinsert them after an explicit clear.
             if to_fetch.len() < urls.len() {
-                hits.extend(urls.iter().filter_map(|(u, cors)| caches.images.get(&self.image_key(&u.to_string(), *cors))?.clone()));
+                hits.extend(urls.iter().filter_map(|image| caches.images.get(&image.key(self))?.clone()));
             }
         }
         let mut fetcher = self.fetcher.clone();
@@ -2434,7 +2510,11 @@ impl Loader {
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t0 = std::time::Instant::now();
         let on_worker = worker_hints.is_some() && to_fetch.len() == 1;
-        let requests: Vec<(Request, Option<(String, bool)>)> = to_fetch.iter().map(|(_, url, cors)| self.image_request(url, *cors)).collect();
+        let requests: Vec<_> = to_fetch.iter().map(|(_, image)| {
+            let (mut request, cors) = self.image_request(&image.url, image.cors);
+            apply_css_referrer(&mut request, image.options.as_deref());
+            (request, cors)
+        }).collect();
         let (requests, cors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
         let results = if on_worker {
             vec![self.request_one(&fetcher, &requests[0])]
@@ -2443,7 +2523,7 @@ impl Loader {
             // `crossorigin`) go one after the other: the second can then be
             // answered by what the first left in the HTTP cache.
             let mut seen = HashSet::new();
-            let first: Vec<bool> = to_fetch.iter().map(|(_, u, _)| seen.insert(u.to_string())).collect();
+            let first: Vec<bool> = to_fetch.iter().map(|(_, image)| seen.insert(image.url.to_string())).collect();
             if first.iter().all(|&f| f) {
                 self.request_many(&fetcher, &requests, 8)
             } else {
@@ -2468,7 +2548,8 @@ impl Loader {
         }).unzip();
         if debug {
             eprintln!("[fetch] {} images in {:?}", to_fetch.len(), t0.elapsed());
-            for ((_, u, _), r) in to_fetch.iter().zip(results.iter()) {
+            for ((_, image), r) in to_fetch.iter().zip(results.iter()) {
+                let u = &image.url;
                 match r {
                     Ok(resp) => eprintln!("[fetch]   {} -> {} {} {}B", u, resp.status, resp.content_type, resp.body.len()),
                     Err(e) => eprintln!("[fetch]   {} -> ERROR {}", u, e),
@@ -2478,7 +2559,16 @@ impl Loader {
         // Decode without holding the cache lock (the UI thread
         // polls the cache while background loads run).
         type Job = (String, Url, Option<Response>, Option<Arc<ImageAccess>>);
-        let jobs: Vec<Job> = to_fetch.into_iter().zip(results).zip(access).map(|(((key, u, _), r), access)| (key, u, r.ok().filter(|resp| resp.status < 400 || shown_error_image(resp)), access)).collect();
+        let jobs: Vec<Job> = to_fetch.into_iter().zip(results).zip(access).map(|(((key, image), r), access)| {
+            let response = r.ok().filter(|resp| {
+                (resp.status < 400 || shown_error_image(resp))
+                    && !(resp.status == 0 && image.cors.is_some() && image.url.is_http())
+                    && css_integrity(image.options.as_deref(), resp, || {
+                        access.as_ref().is_some_and(|a| a.readable_by(&self.cors_origin(), image.cors))
+                    })
+            });
+            (key, image.url.clone(), response, access)
+        }).collect();
         let decode = |(key, u, resp, access): &Job| {
             let td = std::time::Instant::now();
             let key = key.clone();
@@ -2600,15 +2690,47 @@ impl Loader {
         if styles.font_faces.is_empty() {
             return Vec::new();
         }
-        let pick = self.pick_fonts(doc, styles, also, skip);
-        let picked = pick.picked.clone();
-        let (_, fetch) = self.cached_fonts(pick);
+        let picked = self.pick_fonts(doc, styles, also, skip);
+        let (_, fetch) = self.cached_fonts(&picked);
         self.fetch_fonts_into_cache(&fetch);
         let caches = self.caches.lock().unwrap();
         picked
             .into_iter()
-            .filter_map(|(face, u)| caches.fonts.get(&self.client_key(&u.to_string())).cloned().flatten().map(|data| LoadedFont { face, data }))
+            .filter_map(|(face, request)| caches.fonts.get(&request.key).cloned().flatten().map(|data| LoadedFont { face, data }))
             .collect()
+    }
+
+    fn font_source(&self, face: &FontFace) -> Option<FontRequest> {
+        // Prefer woff2, then woff, then ttf/otf; skip eot/svg.
+        let mut best: Option<(u8, &style::FontSource)> = None;
+        for src in &face.sources {
+            let fmt = src.format.as_deref().map(|f| f.to_ascii_lowercase()).unwrap_or_else(|| {
+                let lower = src.url.to_ascii_lowercase();
+                let path = lower.split('?').next().unwrap_or("");
+                if path.ends_with(".woff2") {
+                    "woff2".into()
+                } else if path.ends_with(".woff") {
+                    "woff".into()
+                } else if path.ends_with(".ttf") || path.ends_with(".otf") {
+                    "truetype".into()
+                } else {
+                    String::new()
+                }
+            });
+            let rank = match fmt.as_str() {
+                "woff2" | "woff2-variations" => 3,
+                "woff" => 2,
+                "truetype" | "opentype" | "truetype-variations" => 1,
+                _ => 0,
+            };
+            if rank > 0 && best.map(|(r, _)| rank > r).unwrap_or(true) {
+                best = Some((rank, src));
+            }
+        }
+        let (_, source) = best?;
+        let url = Url::parse_absolute(&source.url).filter(|u| u.scheme != "javascript" && self.may_use(u))?;
+        let key = self.css_variant_key(self.client_key(&url.to_string()), source.options.as_deref());
+        Some(FontRequest { url, key, options: source.options.clone() })
     }
 
     /// The faces of the `@font-face` rules to load for the page (see
@@ -2706,9 +2828,7 @@ impl Loader {
                 (lo..=hi).any(|c| used_chars[(c / 64) as usize] & (1 << (c % 64)) != 0)
             })
         };
-        let mut picked: Vec<(FontFace, Url)> = Vec::new();
-        let mut credentialed: HashSet<String> = HashSet::new();
-        let mut integrity: HashMap<String, String> = HashMap::new();
+        let mut picked = Vec::new();
         // Font services declare every weight of a family (a dozen or more
         // faces per family). When the faces in use do not fit the budget,
         // fetch only those that match a weight and style the page asks for,
@@ -2779,66 +2899,31 @@ impl Loader {
             if skip(face) {
                 continue;
             }
-            // Prefer woff2, then woff, then ttf/otf; skip eot/svg.
-            let mut best: Option<(u8, &str)> = None;
-            for src in &face.sources {
-                let fmt = src.format.as_deref().map(|f| f.to_ascii_lowercase()).unwrap_or_else(|| {
-                    let lower = src.url.to_ascii_lowercase();
-                    let path = lower.split('?').next().unwrap_or("");
-                    if path.ends_with(".woff2") {
-                        "woff2".into()
-                    } else if path.ends_with(".woff") {
-                        "woff".into()
-                    } else if path.ends_with(".ttf") || path.ends_with(".otf") {
-                        "truetype".into()
-                    } else {
-                        String::new()
-                    }
-                });
-                let rank = match fmt.as_str() {
-                    "woff2" | "woff2-variations" => 3,
-                    "woff" => 2,
-                    "truetype" | "opentype" | "truetype-variations" => 1,
-                    _ => 0,
-                };
-                if rank > 0 && best.map(|(r, _)| rank > r).unwrap_or(true) {
-                    best = Some((rank, src.url.as_str()));
-                }
-            }
-            if let Some((_, url)) = best {
-                if let Some(u) = Url::parse_absolute(url) {
-                    if face.sources.iter().any(|s| s.url == url && s.credentials) {
-                        credentialed.insert(u.to_string());
-                    }
-                    if let Some(meta) = face.sources.iter().find(|s| s.url == url).and_then(|s| s.integrity.clone()) {
-                        integrity.insert(u.to_string(), meta);
-                    }
-                    picked.push((face.clone(), u));
-                }
+            if let Some(request) = self.font_source(face) {
+                picked.push((face.clone(), request));
             }
             if picked.len() >= self.max_fonts {
                 break;
             }
         }
-        picked.retain(|(_, url)| self.may_use(url));
-        FontPick { picked, credentialed, integrity }
+        picked
     }
 
     /// The faces of `pick` whose fonts are in the cache, and the fetch of
     /// the others.
-    fn cached_fonts(&self, pick: FontPick) -> (Vec<LoadedFont>, FontFetch) {
+    fn cached_fonts(&self, pick: &FontPick) -> (Vec<LoadedFont>, FontFetch) {
         let caches = self.caches.lock().unwrap();
         let mut loaded = Vec::new();
-        let mut fetch = FontFetch { urls: Vec::new(), faces: Vec::new(), credentialed: pick.credentialed, integrity: pick.integrity };
-        for (face, u) in pick.picked {
-            match caches.fonts.get(&self.client_key(&u.to_string())) {
-                Some(Some(data)) => loaded.push(LoadedFont { face, data: data.clone() }),
+        let mut fetch = FontFetch::default();
+        for (face, request) in pick {
+            match caches.fonts.get(&request.key) {
+                Some(Some(data)) => loaded.push(LoadedFont { face: face.clone(), data: data.clone() }),
                 Some(None) => {}
                 None => {
-                    if !fetch.urls.iter().any(|x| x.to_string() == u.to_string()) {
-                        fetch.urls.push(u.clone());
+                    if !fetch.requests.iter().any(|r| r.key == request.key) {
+                        fetch.requests.push(request.clone());
                     }
-                    fetch.faces.push((face, u));
+                    fetch.faces.push((face.clone(), request.key.clone()));
                 }
             }
         }
@@ -2852,50 +2937,42 @@ impl Loader {
         if styles.font_faces.is_empty() {
             return (Vec::new(), FontFetch::default());
         }
-        self.cached_fonts(self.pick_fonts(doc, styles, also, skip))
+        self.cached_fonts(&self.pick_fonts(doc, styles, also, skip))
     }
 
-    fn font_request(&self, url: &Url) -> Request {
+    fn font_request(&self, url: &Url, credentials: bool) -> Request {
         let mut request = Request::get(url.clone()).with_dest(Destination::Font).with_referrer_policy(self.subresource_policy(url));
         request.set_client(self.font_client());
         request.referer = self.initiator.clone();
+        // Validate each hop and send credentials according to the source.
+        // Ordinary CSS fonts use anonymous CORS.
+        request.cors_from(credentials);
         request
     }
 
     /// Fetch fonts into the cache (CORS and integrity checked).
     pub(crate) fn fetch_fonts_into_cache(&self, fetch: &FontFetch) {
-        let FontFetch { urls: to_fetch, credentialed, integrity, .. } = fetch;
-        if !to_fetch.is_empty() {
-            let mut fetcher = self.fetcher.clone();
-            fetcher.max_body = MAX_FONT_BYTES;
-            let requests: Vec<Request> = to_fetch.iter().map(|u| self.font_request(u)).collect();
-            let results = self.request_many(&fetcher, &requests, 6).into_iter().map(|r| r.map(|(resp, _)| resp));
-            let mut caches = self.caches.lock().unwrap();
-            // Fonts are fetched in CORS mode (CSS Fonts 4 §4.9): a
-            // cross-origin font needs the server's permission.
-            let origin = self.client_origin();
-            let cors_ok = |u: &Url, resp: &rabbithole_net::Response| -> bool {
-                let Some(origin) = &origin else { return true };
-                // A redirect may have left the origin the URL names.
-                if u.scheme == "data" || u.origin() == *origin && resp.url.origin() == *origin {
-                    return true;
-                }
-                let header = |name: &str| resp.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_string());
-                let allowed = header("access-control-allow-origin");
-                if credentialed.contains(&u.to_string()) {
-                    allowed.as_deref() == Some(origin.as_str()) && header("access-control-allow-credentials").as_deref() == Some("true")
-                } else {
-                    matches!(allowed.as_deref(), Some(a) if a == "*" || a == origin)
-                }
+        if fetch.requests.is_empty() { return; }
+        let mut fetcher = self.fetcher.clone();
+        fetcher.max_body = MAX_FONT_BYTES;
+        let requests: Vec<Request> = fetch.requests.iter().map(|font| {
+            let options = font.options.as_deref();
+            let credentials = options.and_then(|o| o.modifiers.cross_origin).unwrap_or(false);
+            let mut request = self.font_request(&font.url, credentials);
+            apply_css_referrer(&mut request, options);
+            request
+        }).collect();
+        let results = self.request_many(&fetcher, &requests, 6);
+        for (font, result) in fetch.requests.iter().zip(results) {
+            let data = match result {
+                Ok((resp, urls)) if resp.status != 0 && resp.status < 400 && !resp.body.is_empty()
+                    && css_integrity(font.options.as_deref(), &resp, || {
+                        !font.url.is_http() || net::cors_enforced()
+                            || image_access(&resp, &urls, None).readable_by(&self.cors_origin(), None)
+                    }) => Some(Arc::new(resp.body)),
+                _ => None,
             };
-            for (u, r) in to_fetch.iter().zip(results) {
-                let data = match r {
-                    Ok(resp) if resp.status < 400 && !resp.body.is_empty() && cors_ok(u, &resp)
-                        && integrity.get(&u.to_string()).is_none_or(|meta| rabbithole_script::integrity_matches(meta, &resp.body)) => Some(Arc::new(resp.body)),
-                    _ => None,
-                };
-                caches.fonts.insert(self.client_key(&u.to_string()), data);
-            }
+            self.caches.lock().unwrap().fonts.insert(font.key.clone(), data);
         }
     }
 
@@ -3679,6 +3756,8 @@ impl Engine {
                 f.family.hash(&mut h);
                 for s in &f.sources {
                     s.url.hash(&mut h);
+                    s.format.hash(&mut h);
+                    s.options.hash(&mut h);
                 }
                 f.weight.hash(&mut h);
                 f.italic.hash(&mut h);
@@ -3707,7 +3786,7 @@ impl Engine {
             let registered = page.incr.registered_faces();
             // (One already on its way is neither asked for again nor waited
             // for here: it delays `load` itself.)
-            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)) || page.resources.is_fetching(f))
+            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)) || page.resources.is_fetching(f, &bound))
         } else {
             // Families still waiting for their fonts stay picked (their
             // faces register once the fonts arrive).
@@ -3716,11 +3795,11 @@ impl Engine {
             also.extend(page.resources.requested.iter().cloned());
             let registered = page.incr.registered_faces();
             // (The cache is shared with other documents: see `may_use`.)
-            let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.for_files_of(page) };
+            let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.bound_to_frames_of(page) };
             let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
-            if !fetch.urls.is_empty() {
+            if !fetch.requests.is_empty() {
                 self.start_font_loads(page, fetch);
             }
             loaded
@@ -4062,6 +4141,7 @@ impl Engine {
                 page.csp_style_violations.push((n, "script-src-attr", None, String::new()));
             }
         }
+        page.svg_filters.policies = csp;
         if !refusals.is_empty() {
             page.apply_style_refusals(refusals);
             if !page.doc.blocked_sheets.is_empty() {
@@ -5022,6 +5102,7 @@ enum DiscoveryGroup {
     BorderImage,
     /// `list-style*`, for `list-style-image`.
     ListStyle,
+    Cursor,
 }
 
 fn discovery_group(name: &str) -> Option<DiscoveryGroup> {
@@ -5031,6 +5112,8 @@ fn discovery_group(name: &str) -> Option<DiscoveryGroup> {
         "content" => DiscoveryGroup::Content,
         "font" | "font-family" => DiscoveryGroup::Font,
         "list-style" | "list-style-image" => DiscoveryGroup::ListStyle,
+        "cursor" => DiscoveryGroup::Cursor,
+        "shape-outside" => DiscoveryGroup::Mask,
         _ if name.starts_with("background") => DiscoveryGroup::Background,
         _ if name.starts_with("mask") => DiscoveryGroup::Mask,
         _ if name.starts_with("border-image") || name == "border" => DiscoveryGroup::BorderImage,
@@ -5076,8 +5159,8 @@ fn may_reference_resource(value: &[rabbithole_css::Token]) -> bool {
 /// and `display` / `content` matter only when something they decide on
 /// is looked at. `None`: keep every group (a `style` attribute uses a
 /// function, so the sheets alone do not say which groups reference what).
-fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 7]> {
-    fn scan(rules: &[Rule], res: &mut [bool; 7], font_faces: &mut bool) {
+fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 8]> {
+    fn scan(rules: &[Rule], res: &mut [bool; 8], font_faces: &mut bool) {
         for r in rules {
             match r {
                 Rule::Style(sr) => {
@@ -5103,24 +5186,25 @@ fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 7]> 
         }
         images |= images::is_image_element(doc, n);
     }
-    let mut res = [false; 7];
+    let mut res = [false; 8];
     let mut font_faces = false;
     for s in sheets {
         scan(&s.rules, &mut res, &mut font_faces);
     }
     let background_attr = (0..doc.node_count()).any(|n| doc.attr(n, "background").is_some());
     use DiscoveryGroup as G;
-    let mut keep = [false; 7];
+    let mut keep = [false; 8];
     keep[G::Font as usize] = font_faces;
     keep[G::Background as usize] = res[G::Background as usize] || background_attr;
     keep[G::Mask as usize] = res[G::Mask as usize];
     keep[G::BorderImage as usize] = res[G::BorderImage as usize];
+    keep[G::Cursor as usize] = res[G::Cursor as usize];
     // (`list-style-image` markers.)
     keep[G::ListStyle as usize] = res[G::ListStyle as usize];
     // Generated content is looked at for its images and, with web fonts,
     // its characters; it decides whether `::before` / `::after` (and
     // their backgrounds) exist.
-    keep[G::Content as usize] = res[G::Content as usize] || keep[G::Font as usize] || keep[G::Background as usize] || keep[G::Mask as usize] || keep[G::BorderImage as usize];
+    keep[G::Content as usize] = res[G::Content as usize] || keep[G::Font as usize] || keep[G::Background as usize] || keep[G::Mask as usize] || keep[G::BorderImage as usize] || keep[G::Cursor as usize];
     keep[G::Rendered as usize] = images || keep.iter().any(|&k| k);
     Some(keep)
 }
@@ -5149,7 +5233,10 @@ fn discovered(doc: &Document, styles: &StyledTree) -> Vec<String> {
             let Some(s) = s else { continue };
             let border = s.border_image.as_deref().map(|b| &b.source);
             let list = s.list_style_image.as_deref().filter(|_| s.display == rabbithole_style::Display::ListItem);
-            let images: Vec<String> = s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list).filter(|i| i.has_url()).map(|i| format!("{i:?}")).collect();
+            let cursor = s.cursor_images().into_iter().flat_map(|images| images.iter().map(|c| &c.image));
+            let mask = s.mask_border.as_deref().map(|b| &b.image.source);
+            let images: Vec<String> = s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list).chain(mask).chain(cursor).chain(images::shape_image(s))
+                .filter(|i| i.has_url()).map(|i| format!("{i:?}")).collect();
             let mut image_content = false;
             s.content.for_each_url(&mut |_| image_content = true);
             let content = if fonts || image_content { format!("{:?}", s.content) } else { String::new() };
@@ -5196,7 +5283,9 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
                         out.push(Rule::Style(rabbithole_css::StyleRule { selectors: Default::default(), declarations: Default::default(), layer: sr.layer.clone(), container: None, scopes: None, flags: 0 }));
                     }
                 }
-                Rule::Media { query, rules } => out.push(Rule::Media { query: query.clone(), rules: filter(rules, vars, keep) }),
+                Rule::Media { query, rules, import_base } => out.push(Rule::Media {
+                    query: query.clone(), rules: filter(rules, vars, keep), import_base: import_base.clone(),
+                }),
                 Rule::Supports { matches, rules } => out.push(Rule::Supports { matches: *matches, rules: filter(rules, vars, keep) }),
                 Rule::Keyframes { .. } => {}
                 other => out.push(other.clone()),
@@ -5215,7 +5304,7 @@ fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
         None => sheet,
         Some(m) => Stylesheet {
             base_url: sheet.base_url.clone(),
-            rules: Arc::new(vec![Rule::Media { query: parse_media_query(m), rules: Arc::unwrap_or_clone(sheet.rules) }]),
+            rules: Arc::new(vec![Rule::Media { import_base: None, query: parse_media_query(m), rules: Arc::unwrap_or_clone(sheet.rules) }]),
             shadow_scopes: sheet.shadow_scopes,
             source_id: sheet.source_id,
             implicit_scope: sheet.implicit_scope,
@@ -5223,59 +5312,6 @@ fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
     }
 }
 
-/// Imported sheets live inside the importing sheet, but their `url()`
-/// values must resolve against their own location: rewrite relative URLs
-/// in declarations to absolute ones.
-fn rebase_rules(rules: Vec<Rule>, base: &str) -> Vec<Rule> {
-    use rabbithole_css::Token;
-    fn rewrite(decls: &mut [rabbithole_css::Declaration], base: &str) {
-        for d in decls {
-            let mut i = 0;
-            while i < d.value.len() {
-                match &d.value[i] {
-                    // (An empty or fragment-only URL stays as written,
-                    // local to the document: CSS Values 4 §4.5.1.1.)
-                    Token::Url(u) if !u.is_empty() && !u.starts_with('#') => {
-                        if let Some(abs) = resolve_url(base, u) {
-                            d.value[i] = Token::Url(abs);
-                        }
-                    }
-                    Token::Function(f) if f.eq_ignore_ascii_case("url") => {
-                        if let Some(Token::String(s)) = d.value.get(i + 1).filter(|t| !matches!(t, Token::String(s) if s.is_empty() || s.starts_with('#'))) {
-                            if let Some(abs) = resolve_url(base, s) {
-                                d.value[i + 1] = Token::String(abs);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
-    }
-    rules
-        .into_iter()
-        .map(|r| match r {
-            Rule::Style(mut s) => {
-                let mut declarations = s.declarations.to_vec();
-                rewrite(&mut declarations, base);
-                s.declarations = declarations.into();
-                Rule::Style(s)
-            }
-            Rule::Media { query, rules } => Rule::Media { query, rules: rebase_rules(rules, base) },
-            Rule::Supports { matches, rules } => Rule::Supports { matches, rules: rebase_rules(rules, base) },
-            Rule::FontFace(mut d) => {
-                rewrite(&mut d, base);
-                Rule::FontFace(d)
-            }
-            Rule::ColorProfile { name, mut declarations } => {
-                rewrite(&mut declarations, base);
-                Rule::ColorProfile { name, declarations }
-            }
-            other => other,
-        })
-        .collect()
-}
 
 /// Does any element carry an inline event handler (`onclick="..."`)?
 /// Such pages need a script host even without `<script>` elements.
@@ -6220,10 +6256,8 @@ impl Page {
     }
 }
 
-/// A parsed style sheet (with its imports resolved and media applied) for
-/// this source text, media and base URL: re-collecting the sheets after a
-/// script inserts or removes one (style-in-JS, Polymer / Shady CSS) parses
-/// only the new ones.
+/// Cache the parse for this text, media and base across sheet changes.
+/// Resolve imports separately, with the current document's request options.
 fn parsed_sheet_cached(text: &str, media: Option<&str>, base: &str, parse: impl FnOnce() -> Stylesheet) -> Stylesheet {
     type Key = (Box<str>, Option<Box<str>>, Box<str>);
     rabbithole_tls::thread_local! {
@@ -6288,12 +6322,13 @@ mod sheet_request_tests {
         for text in [
             "@import 'a.css';", "@IMPORT url(a.css);", "@Import \"a.css\";", "p{}@import url('a.css') print;", "@\\69mport 'a.css';", "@\\000049 mport 'a.css';",
             "@i\\6dport 'a.css';", "@charset 'x';\n@import/**/'a.css';", "@layer a, b;@import 'a.css' layer(b);",
+            "@import url('a.css' cross-origin(anonymous) integrity('x')) layer(a) screen;",
         ] {
-            assert_eq!(sheet_requests(text, &base).imports.len(), 1, "{text}");
+            assert_eq!(sheet_requests(text, &base, &base).imports.len(), 1, "{text}");
             assert!(may_import(text), "{text}");
         }
         for text in ["", "@", "p { color: red }", "@media print { p { background: url(a.png) } }", "@font-face { src: url(a.woff) }", "a::after { content: 'x@' }"] {
-            assert!(sheet_requests(text, &base).imports.is_empty(), "{text}");
+            assert!(sheet_requests(text, &base, &base).imports.is_empty(), "{text}");
             assert!(!may_import(text), "{text}");
         }
     }
@@ -6330,7 +6365,7 @@ mod unbound_cors_tests {
         let fetch = |path: &str, cors: Option<bool>| {
             let url = Url::parse_absolute(&format!("{base}{path}")).unwrap();
             let key = loader.image_key(&url.to_string(), cors);
-            let caches = loader.fetch_images_with_hints(&[(url, cors)], None);
+            let caches = loader.fetch_images_with_hints(&[ImageRequest::new(url, cors)], None);
             let loaded = caches.images.get(&key).cloned().flatten().is_some();
             (key.clone(), loaded)
         };
