@@ -913,6 +913,26 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
     true
 }
 
+/// As if a long reclaim ran until this is dropped (tests of what goes on
+/// meanwhile).
+#[doc(hidden)]
+#[cfg(not(windows))]
+pub struct HeldReclaim(());
+
+#[cfg(not(windows))]
+impl HeldReclaim {
+    pub fn new() -> Option<Self> {
+        bg::acquire(std::time::Duration::from_secs(60)).then_some(Self(()))
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for HeldReclaim {
+    fn drop(&mut self) {
+        bg::release();
+    }
+}
+
 /// Is a background reclaim running?
 pub fn background_reclaim_running() -> bool {
     #[cfg(windows)]

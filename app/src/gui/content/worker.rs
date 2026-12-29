@@ -211,6 +211,10 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::Ime { .. }
     )
 }
+/// How soon a tab whose turn to reclaim memory has not come looks again: the
+/// first time, and at most. Between them it waits as long as it has waited.
+const RECLAIM_LOOK: Duration = Duration::from_millis(100);
+const RECLAIM_LOOK_MOST: Duration = Duration::from_secs(3);
 /// Pointer travel (device px) that turns a press into a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
 /// Minimum interval between `scroll` events (one per frame).
@@ -503,6 +507,9 @@ fn release_hidden_raster_on(tab: u64) -> bool {
 /// held after it did: (tab, tile pool bytes before, tile pool bytes after, layer tile bytes after).
 #[cfg(test)]
 pub(crate) static TEST_RELEASE_HIDDEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// The reclaims done so far: tab, what for.
+#[cfg(test)]
+pub(super) static TEST_RECLAIMED: std::sync::Mutex<Vec<(u64, &str)>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static TEST_RETAINED: std::sync::Mutex<Vec<(u64, usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
@@ -1287,6 +1294,8 @@ impl Worker {
     fn start_reclaim(&mut self, what: &'static str, since: Instant) -> bool {
         let tab = self.tab_id;
         let done = move |st: rabbithole_js::alloc::ReclaimStats, took: Duration| {
+            #[cfg(test)]
+            TEST_RECLAIMED.lock().unwrap().push((tab, what));
             crate::gui::memlog::log_line(&format!("{what} tab={tab} reclaim={st:?} in {took:?} (background, {:?} after the request)", since.elapsed()));
             crate::gui::memlog::purge();
         };
@@ -1481,6 +1490,11 @@ impl Worker {
         }
         if let Some(at) = self.quiet_due {
             let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
+        if let Some((_, since)) = self.reclaim_retry {
+            // Another tab's reclaim is running, and does not wake this one.
+            let ms = since.elapsed().clamp(RECLAIM_LOOK, RECLAIM_LOOK_MOST).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
         if let Some(at) = self.rest_due {
@@ -2695,8 +2709,10 @@ impl Worker {
         let freed_objects = self.page.as_mut().map(|p| if compact { p.compact_garbage() } else { p.collect_garbage() }).unwrap_or(0);
         crate::gui::memlog::log_line(&format!("trim script heap collected (compacted={compact}) in {:?}", t0.elapsed()));
         rabbithole_js::trim_thread_caches();
-        let st = rabbithole_js::alloc::reclaim_stats();
-        crate::gui::memlog::log_line(&format!("trim reclaim={st:?}"));
+        // Never waited for: Android also asks for this as the app comes back,
+        // and with many tabs in one process the page in front then stood
+        // still for seconds behind the reclaims of the others.
+        self.start_reclaim("trim", t0);
         crate::gui::memlog::log_line(&format!("trim tab={} freed_images={} freed_js_objects={freed_objects} image_trim_us={image_trim_us}", self.tab_id, crate::gui::memlog::fmt_mb(freed_images)));
         crate::gui::memlog::purge();
         self.mem_report("after trim");

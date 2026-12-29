@@ -124,3 +124,51 @@ fn a_page_with_sticky_boxes_comes_back_as_it_was_and_scrolls_on() {
     }
     rabbithole_engine::tiles::set_test_override(None);
 }
+
+/// The app comes back with a memory warning while another tab of the process
+/// reclaims memory: the page in front answers and paints meanwhile, and its
+/// own reclaim follows without a further message.
+#[cfg(not(windows))]
+#[test]
+fn a_page_shown_again_does_not_wait_for_the_reclaim_of_another_tab() {
+    let tab = unique_tab();
+    let (sink, rx) = sink();
+    let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(DEV.0, DEV.1, DEV.2)), sink);
+    h.send(ToContent::SetActive(true));
+    load(&h, PAGE);
+    wait_for(&rx, tab, Duration::from_secs(60), is_frame).expect("first frame");
+    settle(&h, &rx, tab).expect("settled");
+    h.send(ToContent::SetActive(false));
+    h.send(ToContent::Eval("1".into()));
+    wait_for(&rx, tab, Duration::from_secs(30), |m| matches!(m, FromContent::EvalResult(_))).expect("hidden");
+
+    let reclaimed = || super::super::worker::TEST_RECLAIMED.lock().unwrap().iter().filter(|(t, what)| *t == tab && *what == "trim").count();
+    let other = rabbithole_js::alloc::HeldReclaim::new().expect("no reclaim runs");
+    // It waited three seconds each time. (On a busy machine one of these may
+    // take as long for other reasons.)
+    let quick = (0..5).any(|i| {
+        h.send(ToContent::SetActive(false));
+        // The order of Android: the warning, then the page is in front.
+        let start = std::time::Instant::now();
+        h.send(ToContent::TrimMemory);
+        h.send(ToContent::SetActive(true));
+        h.send(ToContent::Eval(format!("document.body.style.background = '#12345{i}'; {i}")));
+        wait_for(&rx, tab, Duration::from_secs(60), |m| matches!(m, FromContent::EvalResult(_))).expect("an answer");
+        wait_for(&rx, tab, Duration::from_secs(60), is_frame).expect("a frame");
+        start.elapsed() < Duration::from_millis(2500)
+    });
+    assert!(quick, "the page in front stood still");
+    // It looks for its turn less and less often: a page at rest stays so.
+    let turns = || super::super::worker::TEST_LOOP_TURNS.lock().unwrap().iter().find(|e| e.0 == tab).map_or(0, |e| e.1);
+    std::thread::sleep(Duration::from_secs(2));
+    let before = turns();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(turns() - before <= 8, "{} turns in four seconds", turns() - before);
+    assert_eq!(reclaimed(), 0, "the other one still runs");
+    drop(other);
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while reclaimed() == 0 {
+        assert!(std::time::Instant::now() < end, "its own never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
