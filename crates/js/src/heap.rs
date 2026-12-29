@@ -1383,6 +1383,11 @@ pub struct Heap {
     sweep_end: usize,
     /// Slots freed by the running sweep (reused once it finishes).
     swept: Vec<u32>,
+    /// Slots freed by a sweep whose numbers the host still knows (see
+    /// [`crate::Realm::set_host_keyed`]): not given again until it forgot them.
+    withheld: Vec<u32>,
+    /// How many of them are from before the running sweep.
+    withheld_before: usize,
     pub allocated_since_gc: usize,
     pub live_count: usize,
     /// Objects allocated since the heap was made (pacing).
@@ -1480,6 +1485,8 @@ impl Heap {
             sweep_at: 0,
             sweep_end: 0,
             swept: Vec::new(),
+            withheld: Vec::new(),
+            withheld_before: 0,
             allocated_since_gc: 0,
             live_count: 0,
             allocated_total: 0,
@@ -1651,7 +1658,7 @@ impl Heap {
     /// Objects in use. A sweep under way has emptied the slots it freed but
     /// only takes them off `live_count` when it ends, so they are not counted.
     pub fn live_objects(&self) -> usize {
-        self.live_count.saturating_sub(self.swept.len())
+        self.live_count.saturating_sub(self.swept.len() + if self.phase == GcPhase::Sweeping { self.withheld.len() - self.withheld_before } else { 0 })
     }
 
     pub fn len(&self) -> usize {
@@ -1678,6 +1685,7 @@ impl Heap {
         self.weak = Vec::new();
         self.ephemerons = Default::default();
         self.swept = Vec::new();
+        self.withheld = Vec::new();
         while !self.objects.is_empty() {
             let keep = self.objects.len().saturating_sub(DRAIN_CHUNK);
             self.objects.truncate(keep);
@@ -1704,7 +1712,7 @@ impl Heap {
     /// spare capacity back (call between collections, from the host's
     /// idle/trim path).
     pub fn shrink_slots(&mut self) {
-        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || !self.withheld.is_empty() || self.marking {
             self.trim_pending = true;
             return;
         }
@@ -1736,7 +1744,7 @@ impl Heap {
     /// Slot numbers never change, so object ids stay valid. Returns the
     /// bytes of table capacity released.
     pub fn trim_slots(&mut self) -> usize {
-        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || !self.withheld.is_empty() || self.marking {
             self.trim_pending = true;
             return 0;
         }
@@ -1922,6 +1930,7 @@ impl Heap {
         self.sweep_at = 0;
         self.sweep_end = self.objects.len();
         self.swept.clear();
+        self.withheld_before = self.withheld.len();
         true
     }
 
@@ -1993,11 +2002,13 @@ impl Heap {
                     let keys: Vec<String> = o.props.iter().take(6).map(|(k, _)| format!("{k:?}")).collect();
                     FREED_INFO.with(|m| m.borrow_mut().insert(i as u32, format!("{} {:?} props={:?}", o.kind.name(), o.class_name(), keys)));
                 }
+                let mut keyed = false;
                 if let Some(o) = slot.as_mut() {
+                    keyed = o.props.host_keyed();
                     o.props.recycle();
                 }
                 *slot = None;
-                self.swept.push(i as u32);
+                if keyed { self.withheld.push(i as u32); } else { self.swept.push(i as u32); }
             } else if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects[i].as_mut() {
                 // Entries whose key is unreachable go with it.
                 let marks = &self.marks;
@@ -2010,7 +2021,7 @@ impl Heap {
                 return false;
             }
         }
-        let freed = self.swept.len();
+        let freed = self.swept.len() + (self.withheld.len() - self.withheld_before);
         self.live_count -= freed;
         self.last_freed = freed;
         // Reuse low slots first: `free` is kept in descending order, so that
@@ -2022,6 +2033,19 @@ impl Heap {
         self.gc_cycles = self.gc_cycles.wrapping_add(1);
         self.phase = GcPhase::Idle;
         true
+    }
+
+    /// Dead objects whose numbers are held back for the host.
+    pub(crate) fn withheld(&self) -> Vec<ObjectId> {
+        self.withheld.iter().map(|&i| ObjectId(i)).collect()
+    }
+
+    /// The host forgot the numbers of [`Heap::withheld`]: they may be given again.
+    pub(crate) fn release_withheld(&mut self) {
+        // (Two sweeps may have left some.)
+        self.withheld.sort_unstable();
+        merge_free(&mut self.free, &mut self.withheld);
+        self.withheld_before = 0;
     }
 
     /// Run the cycle in progress to its end; returns the objects it freed.

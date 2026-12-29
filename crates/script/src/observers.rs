@@ -66,6 +66,8 @@ fn mo_observe(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
         *old = ObserverReg { target_object: old.target_object, ..reg };
     } else {
         st.observers.push(reg);
+        realm.set_host_keyed(o);
+        realm.set_host_keyed(target_object);
         update_node_links(realm, &mut st, target_object);
     }
     Ok(Value::Undefined)
@@ -105,10 +107,12 @@ fn mo_disconnect(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         false
     });
     for target in targets {
+        // (A node of a frame that is gone may be dead, not yet forgotten.)
+        if realm.heap.upgrade_weak(target).is_none() { continue; }
         update_node_links(realm, &mut st, target);
     }
     st.mutation_records.remove(&o);
-    st.pending_observers.retain(|&id| id != o);
+    st.pending_observers.retain(|r| r.object() != Some(o));
     Ok(Value::Undefined)
 }
 
@@ -162,8 +166,7 @@ pub(crate) fn notify_mutations(realm: &mut Realm, _: Value, _: &[Value]) -> JsRe
     };
     let slots = crate::shadow::take_slot_changes();
     // A callback may disconnect a later observer, then run the GC.
-    let notify: Vec<_> = pending.into_iter().map(|id| realm.root_object(id)).collect();
-    for root in notify {
+    for root in pending {
         let observer = root.object().expect("rooted observer");
         let list = {
             let st = state();

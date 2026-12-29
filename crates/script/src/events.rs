@@ -1125,6 +1125,7 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
     if ty == "slotchange" {
         crate::shadow::note_slotchange_listener();
     }
+    if let TargetKey::Object(o) = key { realm.set_host_keyed(o); }
     {
         let st = state();
         let mut st = st.borrow_mut();
@@ -2238,6 +2239,7 @@ fn handler_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
     realm.define_property(o, spec.key.clone(), v.clone(), rabbithole_js::HIDDEN);
     if v.is_object() {
         if let Some(key) = target_key(realm, &this) {
+            if let TargetKey::Object(o) = key { realm.set_host_keyed(o); }
             let st = state();
             let mut st = st.borrow_mut();
             if !st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.is_handler && l.ty == spec.ty)) {

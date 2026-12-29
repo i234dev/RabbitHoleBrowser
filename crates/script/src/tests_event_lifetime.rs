@@ -1,6 +1,6 @@
 //! An event that a page keeps goes on answering with the target it had.
 use crate::tests::{run, setup, MockEnv};
-use crate::{js::{ObjectId, Value}, ScriptHost};
+use crate::{host::TargetKey, js::{ObjectId, ObjectKind, Value}, ScriptHost};
 use std::time::{Duration, Instant};
 
 /// What takes the places that a collection left free.
@@ -146,5 +146,120 @@ fn event_lifetime_path_while_a_listener_runs() {
         }
         console.log(ran, wrong);
     "#), ["60 0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// Listeners of targets that are not nodes, and the values the host roots.
+fn kept(host: &ScriptHost) -> (usize, usize, usize) {
+    let (listeners, counts, root_array) = {
+        let st = host.state.borrow();
+        let object = |key: &TargetKey| matches!(key, TargetKey::Object(_));
+        (st.listeners.keys().filter(|k| object(k)).count(), st.listener_counts.keys().filter(|k| object(&k.0)).count(), st.root_array)
+    };
+    let realm = host.agent.realm_mut();
+    let ObjectKind::Array { elements, .. } = &realm.obj(root_array).kind else { panic!("root array") };
+    (listeners, counts, elements.len())
+}
+
+/// A listener belongs to the object it was added to, not to its number.
+#[test]
+fn event_lifetime_listeners_end_with_their_target() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, "var calls = 0, made = [];");
+    host.gc();
+    host.gc();
+    let before = kept(&host);
+    run(&mut env, &mut host, r#"
+        (() => { for (let i = 0; i < 500; i++) {
+            const t = new EventTarget(), f = () => { calls++; };
+            t.addEventListener('x', f); t.addEventListener('y', f); t.addEventListener('x', f, true);
+            new AbortController().signal.onabort = f;
+        } })();
+    "#);
+    host.gc();
+    host.gc();
+    assert_eq!(kept(&host), before);
+    assert_eq!(run(&mut env, &mut host, r#"
+        for (let i = 0; i < 4000; i++) { const t = new EventTarget(); made.push(t); t.dispatchEvent(new Event('x')); }
+        console.log(calls);
+    "#), ["0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// The same while the collector works in slices, with targets that stay.
+#[test]
+fn event_lifetime_listeners_of_many_targets() {
+    let (mut env, mut host) = setup("<body></body>");
+    assert_eq!(run(&mut env, &mut host, r#"
+        let wrong = 0, calls = 0;
+        const stay = [];
+        const make = (i) => { const t = new EventTarget(); t.n = i; t.addEventListener('x', (e) => { calls++; if (e.target.n !== i) wrong++; }); return t; };
+        for (let i = 0; i < 100; i++) stay.push(make(i));
+        for (let round = 0; round < 40; round++) {
+            for (let i = 0; i < 200; i++) {
+                make(1000 + i);
+                new EventTarget().dispatchEvent(new Event('x'));
+            }
+            for (const t of stay) t.dispatchEvent(new Event('x'));
+        }
+        console.log(calls, wrong);
+    "#), ["4000 0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// While the host cannot forget a dead object, no other gets its number.
+#[test]
+fn event_lifetime_numbers_wait_for_the_host() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, "(() => { for (let i = 0; i < 50; i++) new EventTarget().addEventListener('x', () => {}); })();");
+    let state = host.state.clone();
+    let numbers: Vec<ObjectId> = state.borrow().listeners.keys().filter_map(|k| match k { TargetKey::Object(o) => Some(*o), _ => None }).collect();
+    let realm = host.agent.realm_mut();
+    let busy = state.borrow();
+    realm.gc();
+    realm.gc();
+    let dead: Vec<ObjectId> = numbers.into_iter().filter(|&o| realm.heap.try_get(o).is_none()).collect();
+    assert!(dead.len() >= 49, "{}", dead.len());
+    realm.heap.trim_slots();
+    let made: Vec<_> = (0..20_000).map(|_| realm.new_object()).collect();
+    assert!(!made.iter().any(|o| dead.contains(o)));
+    drop(busy);
+    realm.gc();
+    assert!(!dead.iter().any(|&o| state.borrow().listeners.contains_key(&TargetKey::Object(o))));
+    let made: Vec<_> = (0..20_000).map(|_| realm.new_object()).collect();
+    assert!(made.iter().any(|o| dead.contains(o)));
+}
+
+/// A node of a frame that is gone, known only to an observer and to an ARIA
+/// reference of the page.
+#[test]
+fn event_lifetime_nodes_of_a_gone_realm() {
+    let (mut env, mut host) = setup("<body><p id=p></p></body>");
+    let mut frame_env = MockEnv::new("<body></body>");
+    let mut frame = ScriptHost::new_in_agent(&mut frame_env, &host.agent());
+    let element = frame.enter(&mut frame_env, |realm| realm.eval("document.implementation.createHTMLDocument('x').body", "f.js").map_err(|e| realm.error_to_string(&e))).unwrap();
+    let id = element.as_object().unwrap();
+    host.enter(&mut env, |realm| {
+        let global = realm.global();
+        realm.define_global("other", element.clone());
+        assert!(realm.obj(global).props.get(&"other".into()).is_some());
+        Ok(())
+    }).unwrap();
+    drop(element);
+    run(&mut env, &mut host, "var made = [], watch = new MutationObserver(() => {}); watch.observe(other, { childList: true }); p.ariaActiveDescendantElement = other; other = null;");
+    drop(frame);
+    for _ in 0..4 {
+        run(&mut env, &mut host, "void 0");
+        host.gc();
+    }
+    assert!(host.realm().heap.try_get(id).is_none(), "the node stays: nothing is tested");
+    assert_eq!(run(&mut env, &mut host, r#"
+        console.log(p.ariaActiveDescendantElement);
+        for (let i = 0; i < 6000; i++) made.push(document.createElement('b'));
+        console.log(p.ariaActiveDescendantElement);
+        watch.disconnect();
+        watch.observe(p, { childList: true });
+        watch.disconnect();
+    "#), ["null", "null"]);
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }

@@ -618,6 +618,10 @@ pub struct Realm {
     /// Called when a weak realm (see [`Realm::set_realm_weak`]) was
     /// collected: its index may be reused by the next realm.
     pub on_realm_collected: Option<fn(&mut Realm, u16)>,
+    /// Called when a sweep ended with the dead objects that were marked with
+    /// [`Realm::set_host_keyed`]. Returns whether the host forgot them all;
+    /// until then no new object gets their numbers.
+    pub on_keyed_collected: Option<fn(&mut Realm, &[ObjectId]) -> bool>,
     /// Weak realms, by index, with the host roots that live with them.
     pub(crate) weak_realms: Vec<Option<Vec<ObjectId>>>,
     /// Indices of collected realms, reused by [`Realm::create_realm`].
@@ -1061,6 +1065,7 @@ impl Realm {
             on_realm_switch: None,
             foreign_native: None,
             on_realm_collected: None,
+            on_keyed_collected: None,
             weak_realms: Vec::new(),
             free_realms: Vec::new(),
             current_realm: 0,
@@ -1321,6 +1326,12 @@ impl Realm {
         let o = self.obj_mut(obj);
         o.kind = ObjectKind::Host(data);
         o.props.set_traced_host();
+    }
+
+    /// The host keeps something under the number of `obj` that must go with
+    /// it (see [`Realm::on_keyed_collected`]).
+    pub fn set_host_keyed(&mut self, obj: ObjectId) {
+        self.obj_mut(obj).props.set_host_keyed();
     }
 
     pub fn host_data<T: 'static>(&self, obj: ObjectId) -> Option<&T> {
@@ -1768,6 +1779,10 @@ impl Realm {
     /// Thresholds for the next cycle, from the heap left by this one.
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
         self.flush_stress();
+        let keyed = self.heap.withheld();
+        if !keyed.is_empty() && self.on_keyed_collected.is_none_or(|forget| forget(self, &keyed)) {
+            self.heap.release_withheld();
+        }
         // Sites of sources that died are forgotten (their arrays are no longer roots).
         self.template_cache.retain(|_, (_, _, w)| w.alive());
         let freed = self.heap.last_freed;
