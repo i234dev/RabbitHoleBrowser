@@ -825,6 +825,47 @@ fn desktop_layout_is_used_for_discovery_css_the_first_script_and_pinch() {
     assert_eq!(loaded.title, "HTML");
 }
 
+/// A script ahead of the viewport tag used to lay the page out, and ask for
+/// its images, at the desktop width before it ran. Now the work is that of
+/// the same page with the tag first. The script still sees no tag.
+#[test]
+fn a_script_ahead_of_the_viewport_tag_costs_no_second_layout_and_no_more_images() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAKCAIAAAA7N+mxAAAAFUlEQVR4nGP4z8BANiJf56jmEaMZADFExzl02osRAAAAAElFTkSuQmCC";
+    let body: String = (0..90).map(|i| format!(
+        "<article><img src='data:image/png;base64,{PNG}#{i}' width=400 height=260 loading=lazy><p>Text</article>")).collect();
+    let style = "<style>body{margin:0}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
+        img{width:100%;height:auto;display:block}</style>";
+    let meta = "<meta name=viewport content='width=device-width'>";
+    let work = |head: String| {
+        let mut e = engine();
+        let loaded = phone_response(&mut e, "text/html", &format!("<!doctype html>{head}{style}<main>{body}</main>"));
+        e.loader.load_images = true;
+        let mut p = e.build_page_unscripted(loaded, PHONE_AREA);
+        let first = (p.viewport, p.wide_viewport());
+        e.finish_page_load(&mut p);
+        let s = &p.incr.stats;
+        let passes = (s.style_full, s.layout_full, s.layout_incremental);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while p.images_in_flight() > 0 {
+            assert!(std::time::Instant::now() < end, "images still on their way");
+            e.tick(&mut p);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        e.tick(&mut p);
+        assert_eq!(p.viewport, PHONE_AREA);
+        (first, p.images.len(), passes, eval(&e, &mut p, "window.seen"))
+    };
+    let tag_first = work(format!("{meta}<script>window.seen=0;addEventListener('load',()=>0)</script>"));
+    let script_first = work(format!("<script>window.seen=0;addEventListener('load',()=>0)</script>{meta}"));
+    assert_eq!(tag_first.0, (PHONE_AREA, false));
+    assert!((1..30).contains(&tag_first.1), "{tag_first:?}");
+    assert_eq!(script_first, tag_first);
+    // One that measures is answered as in a parser that has not come to the
+    // tag, and asks for no other images.
+    let measures = work(format!("<script>window.seen=innerWidth+','+document.documentElement.offsetWidth</script>{meta}"));
+    assert_eq!((measures.0, measures.1, measures.3.as_str()), (tag_first.0, tag_first.1, "980,980"));
+}
+
 #[test]
 fn parser_viewport_follows_blocking_scripts_and_their_own_insertions() {
     let mut e = engine();
