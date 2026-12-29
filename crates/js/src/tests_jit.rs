@@ -856,6 +856,39 @@ fn inline_builtins() {
 }
 
 #[test]
+fn virtual_length_does_not_inherit_cached_getters_setters_or_absences() {
+    check(r#"
+        var reads = 0, writes = 0;
+        var proto = { get length() { reads++; return 13; }, set length(n) { writes++; } };
+        var plain = Object.create(proto);
+        var array = Object.setPrototypeOf([1, 2], proto);
+        var box = Object.setPrototypeOf(Object('abc'), proto);
+        function read(o) { return o.length; }
+        function cold(o) { return o.length; }
+        function write(o, n) { o.length = n; }
+        var out = [read(plain), cold(array), read(array), read(box)];
+        plain.tag = array.tag = box.tag = 1;
+        out.push(read(plain), read(array), read(box));
+        write(plain, 8);
+        for (var n = 3; n <= 5; n++) write(array, n);
+        out.push(cold(array), reads, writes);
+        out.join()
+    "#, "13,2,2,3,13,2,3,5,2,1");
+    check(r#"
+        var holder = { length: 41 };
+        var proto = Object.create(Object.create(holder));
+        var plain = Object.create(proto), array = Object.setPrototypeOf([1, 2], proto);
+        function read(o, key) { return o[key]; }
+        var out = [];
+        for (var i = 0; i < 8; i++) {
+            if (i === 4) delete holder.length;
+            out.push(read(i % 2 ? array : plain, 'length'));
+        }
+        out.join()
+    "#, "41,2,41,2,,2,,2");
+}
+
+#[test]
 fn megamorphic_reads_and_named_stores() {
     // Receivers sharing a shape with different prototypes: absent and
     // inherited names, then a prototype gaining the name; named element
