@@ -242,15 +242,34 @@ fn an_empty_inline_element_moves_with_what_holds_it() {
          <div style='writing-mode:vertical-rl;width:90px;height:80px'><div>tx</div><div><span id=c></span></div></div>
          <div><span id=d></span><p>block</p>after</div>
          <div style='columns:2;column-gap:0;width:200px;height:60px;column-fill:auto'>a<br>b<br>c<br><span id=f></span></div>
-         <div style='display:flex;height:90px;align-items:center'><div><span id=g></span></div></div>",
+         <div style='display:flex;height:90px;align-items:center'><div><span id=g></span></div></div>
+         <div style='columns:2;column-gap:0;width:200px;height:60px;column-fill:auto'><div>a<br>b<br><span id=h></span></div></div>",
     );
-    let place = "[a, b, c, d, f, g].map(e => { const r = e.getBoundingClientRect(); return e.id + ':' + [r.x, r.y, r.width, r.height, e.getClientRects().length] }).join(' ')";
+    let place = "[a, b, c, d, f, g, h].map(e => { const r = e.getBoundingClientRect(); return e.id + ':' + [r.x, r.y, r.width, r.height, e.getClientRects().length] }).join(' ')";
     e.eval_in_page(&mut p, "s.scrollTop = 100; 0");
-    let at = |d: i32| format!("a:0,{},0,0,1 b:0,{},0,0,1 c:60,{},0,0,1 d:0,{},0,0,1 f:100,{},0,0,1 g:0,{},0,0,1", 50 + d, 200 + d, 160 + d, 240 + d, 330 + d, 405 + d);
+    let at = |d: i32| format!("a:0,{},0,0,1 b:0,{},0,0,1 c:60,{},0,0,1 d:0,{},0,0,1 f:100,{},0,0,1 g:0,{},0,0,1 h:0,{},0,0,1", 50 + d, 200 + d, 160 + d, 240 + d, 330 + d, 405 + d, 510 + d);
     assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(0));
     // All of it moves down, and the contents are not laid out again.
     e.eval_in_page(&mut p, "document.getElementById('top').style.height = '40px'; 0");
     assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(40));
+    e.eval_in_page(&mut p, "document.getElementById('top').style.height = '70px'; 0");
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(70));
+}
+
+#[test]
+fn an_empty_inline_element_stays_in_a_full_column() {
+    // The numbers are those of Chrome 157.
+    let (mut e, mut p) = load(
+        "<style>body, p { margin: 0; font: 16px/30px Arial } .m { columns: 2; column-gap: 0; width: 200px; height: 60px; column-fill: auto }</style>
+         <div class=m><p style='height:60px'>a</p><span id=a></span></div>
+         <div class=m><div><p style='height:60px'>a</p><span id=b></span></div></div>
+         <div class=m><p style='height:30px'>a</p><div style='break-before:column'><span id=c></span></div></div>
+         <div class=m><p style='height:60px'>a</p><div><span id=d></span></div></div>
+         <div class=m><p style='height:60px'>a</p><span id=e></span><p>b</p></div>
+         <div class=m><p style='height:30px'>a</p><div style='break-before:column'><span id=f></span><p>b</p></div></div>",
+    );
+    let at = e.eval_in_page(&mut p, "[a, b, c, d, e, f].map((e, i) => { const r = e.getBoundingClientRect(); return e.id + ':' + r.x + ',' + (r.y - 60 * i) }).join(' ')");
+    assert_eq!(at.trim_matches('\''), "a:0,60 b:0,60 c:100,0 d:0,60 e:0,60 f:100,0");
 }
 
 #[test]
