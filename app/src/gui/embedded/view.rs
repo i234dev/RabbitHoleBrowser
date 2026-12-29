@@ -630,7 +630,7 @@ impl Tree {
     fn collect_holes(&mut self, root: &Frame, area: Rect, scale: f32) {
         let display = &mut self.display;
         for node in &self.nodes {
-            let Some(stopped) = node.stopped.as_ref().filter(|_| node.document.is_none()) else { continue };
+            let Some(stopped) = node.placeholder() else { continue };
             if node.spec.clip.is_empty() { continue; }
             let (origin, pclip, pscroll, baked_at) = if node.owner.tab & CHILD != 0 {
                 let Some(layer) = display.layer(node.owner).filter(|p| p.warp.is_none()) else { continue };

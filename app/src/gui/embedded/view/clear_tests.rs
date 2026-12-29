@@ -93,7 +93,7 @@ fn node(tree: &mut Tree, owner: Route, at: (u32, u32, u32, u32), anchor: RemoteA
     };
     tree.nodes.push(Node {
         owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: Some(document), load: FrameLoad::new(Instant::now()),
-        stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false,
+        stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false, waiting: None,
     });
     route
 }

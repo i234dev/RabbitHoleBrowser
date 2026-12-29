@@ -1129,6 +1129,7 @@ impl Drop for ContentHandle {
             if let Some(registry) = binding.registry() { registry.detach(binding.id, self.tab_id, self.epoch); }
         }
         self.stop.stop_after(CLOSE_GRACE);
+        if self.renderer_pid.is_some() && super::embedded::child_id(self.tab_id) { super::ipc::sites::frame_left(self.tab_id, self.epoch); }
         let _ = self.tx.send(Inbox::Ui(ToContent::Shutdown));
     }
 }

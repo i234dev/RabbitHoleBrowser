@@ -11,6 +11,9 @@ pub(super) struct Slot<'a> {
     pub partition: Option<u64>,
     pub sole: Option<(u64, u64)>,
     pub retiring: bool,
+    /// The browser dropped the only document of this frame process, which is
+    /// about to go.
+    pub left: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,9 +49,9 @@ fn opaque_frame(slot: &Slot<'_>) -> bool {
     slot.partition.is_some() && slot.site.is_some_and(sites::is_opaque)
 }
 
-/// The process of a sandboxed frame that has gone or moved to another one.
+/// The process of a frame that has gone or moved to another one.
 pub(super) fn leaving(slot: &Slot<'_>) -> bool {
-    opaque_frame(slot) && (slot.retiring || slot.sole.is_none())
+    slot.partition.is_some() && (slot.retiring || slot.left) || opaque_frame(slot) && slot.sole.is_none()
 }
 
 /// Top-level pages and embedded documents have independent budgets. Entries
@@ -99,7 +102,7 @@ mod tests {
     const B: &str = "https://b.test";
 
     fn slot(site: &str, tab: u64) -> Slot<'_> {
-        Slot { site: Some(site), partition: None, sole: Some((tab, 1)), retiring: false }
+        Slot { site: Some(site), partition: None, sole: Some((tab, 1)), retiring: false, left: false }
     }
 
     #[test]
@@ -174,6 +177,12 @@ mod tests {
             assert_eq!(pick(&moving, sites::OPAQUE, limit, 11), Choice::Full);
             moving.retain(|s| !leaving(s));
             assert!(matches!(pick(&moving, sites::OPAQUE, limit, 11), Choice::Replace(_)));
+            // One the browser has dropped counts until it goes, and is known to go.
+            let mut going = slots.clone();
+            going[0].left = true;
+            assert_eq!(pick(&going, sites::OPAQUE, limit, 90), Choice::Full);
+            going.retain(|s| !leaving(s));
+            assert_eq!(pick(&going, sites::OPAQUE, limit, 90), Choice::New);
             // The rest of the places are for frames with a site.
             let sites: Vec<_> = (0..half).map(|n| format!("https://s{n}.test")).collect();
             for (n, site) in sites.iter().enumerate() {

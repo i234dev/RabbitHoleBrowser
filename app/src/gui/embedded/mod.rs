@@ -35,6 +35,10 @@ const MAX_TREE_PIXELS: u64 = 6 * 1024 * 1024;
 const MAX_HELD_MESSAGES: usize = 16;
 /// A document younger than this is never released.
 const MIN_FRAME_AGE: Duration = Duration::from_secs(5);
+/// How long a sandboxed frame waits for the processes that are leaving, and
+/// how often it looks.
+const PLACE_WAIT: Duration = Duration::from_secs(1);
+const PLACE_LOOK: Duration = Duration::from_millis(16);
 const FRAME_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an owner has to show the frame element fullscreen.
 const FULLSCREEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -230,6 +234,30 @@ struct Node {
     held: Vec<RemoteMessage>,
     /// Being restored after an eviction: messages wait for its load.
     restoring: bool,
+    /// A sandboxed frame's next document, until a process leaves its place.
+    /// The one it replaces has no say any more, as if it were gone.
+    waiting: Option<Waiting>,
+}
+
+struct Waiting {
+    request: Request,
+    handoffs: u8,
+    tab: u64,
+    until: Instant,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a sandboxed frame of this thread's browser had to wait.
+    pub(super) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where a sandboxed frame can go now.
+enum Place {
+    Free,
+    /// A process is leaving.
+    Soon,
+    Full,
 }
 
 impl Node {
@@ -367,6 +395,11 @@ impl Tree {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn waiting_frames(&self) -> usize {
+        self.nodes.iter().filter(|n| n.waiting.is_some()).count()
+    }
+
     /// Whether a sandboxed frame has a process of its own here.
     pub(super) fn has_opaque_frames(&self) -> bool {
         self.nodes.iter().any(|n| n.spec.origin_sandboxed && n.document.is_some())
@@ -427,6 +460,7 @@ impl Tree {
         self.nodes[pos].stopped = None;
         self.nodes[pos].evicted = None;
         self.nodes[pos].restoring = false;
+        self.nodes[pos].waiting = None;
         self.nodes[pos].held.clear();
         self.leave_fullscreen(app, idx, pos);
         self.complete(app, idx, pos);
@@ -532,7 +566,44 @@ impl Tree {
         frame_view(&self.nodes[pos].spec, root, left.min(MAX_VIEW_PIXELS))
     }
 
+    /// Never sleeps: an advertisement that changes every few seconds must not
+    /// hold the thread that draws the window.
+    fn place_for_opaque(&self, app: &mut App, idx: usize, tab: u64) -> Place {
+        let (epoch, partition) = (app.next_epoch, self.partition);
+        if sites::can_start_frame(tab, epoch, sites::OPAQUE, partition) { return Place::Free; }
+        if sites::opaque_place_is_coming(tab, epoch, partition) || idx == app.active && app.release_opaque_behind() {
+            Place::Soon
+        } else { Place::Full }
+    }
+
+    /// Start the sandboxed frames whose place is free. Those with none to
+    /// come, or after `PLACE_WAIT`, stay empty. True if one does.
+    fn start_waiting(&mut self, app: &mut App, idx: usize, now: Instant) -> bool {
+        let mut refused = false;
+        let waiting: Vec<_> = self.nodes.iter().filter(|n| n.waiting.is_some()).map(placeholder::Key::of).collect();
+        for key in waiting {
+            let Some(pos) = self.nodes.iter().position(|n| placeholder::Key::of(n) == key) else { continue };
+            let Some((tab, until)) = self.nodes[pos].waiting.as_ref().map(|w| (w.tab, w.until)) else { continue };
+            match self.place_for_opaque(app, idx, tab) {
+                Place::Soon if now < until => continue,
+                Place::Free => {
+                    let Some(Waiting { request, handoffs, .. }) = &self.nodes[pos].waiting else { continue };
+                    let (request, handoffs) = (request.clone(), *handoffs);
+                    self.launch(app, idx, pos, request, handoffs);
+                }
+                _ => {
+                    let request = self.nodes[pos].waiting.take().map(|w| w.request);
+                    self.fail(app, idx, pos, Kind::ProcessLimit, request.as_ref());
+                    refused = true;
+                }
+            }
+        }
+        refused
+    }
+
     fn launch(&mut self, app: &mut App, idx: usize, pos: usize, request: Request, handoffs: u8) {
+        // One attempt at a time for each frame: this one.
+        let waited = self.nodes[pos].waiting.take();
         // Whatever happens next, the document that asked for fullscreen goes.
         self.leave_fullscreen(app, idx, pos);
         let spec = &self.nodes[pos].spec;
@@ -560,12 +631,33 @@ impl Tree {
         // Both paths start a new epoch with a fresh browser-issued grant.
         let tab = if let Some(old) = self.nodes[pos].route() {
             old.tab
+        } else if let Some(waited) = &waited {
+            waited.tab
         } else if let Some(tab) = self.departures.tab_for(self.nodes[pos].owner, spec.id, spec.navigation, epoch) {
             tab
         } else {
             self.stop(app, idx, pos);
             return;
         };
+        if spec.origin_sandboxed {
+            match self.place_for_opaque(app, idx, tab) {
+                Place::Free => {}
+                Place::Soon => {
+                    let until = waited.map_or_else(|| Instant::now() + PLACE_WAIT, |w| w.until);
+                    self.nodes[pos].waiting = Some(Waiting { request, handoffs, tab, until });
+                    #[cfg(test)]
+                    WAITS.with(|n| n.set(n.get() + 1));
+                    return;
+                }
+                Place::Full => {
+                    #[cfg(target_os = "android")]
+                    log::info!("isolation embedded admission rejected tab={tab} epoch={epoch} site-limit");
+                    self.fail(app, idx, pos, Kind::ProcessLimit, Some(&request));
+                    return;
+                }
+            }
+        }
+        let spec = &self.nodes[pos].spec;
         let embedding = Embedding {
             name: spec.name.clone(),
             partition: self.partition,
@@ -582,13 +674,8 @@ impl Tree {
         // the farthest frames the user has not touched before starting this one.
         self.enforce_budget(app, idx, Some(pos), 1);
         // Match Host::start. Only ordinary documents can join a renderer.
-        let key = if embedding.origin_sandboxed { sites::OPAQUE } else { site.as_str() };
-        let partition = self.partition;
-        if embedding.origin_sandboxed && !sites::can_start_frame(tab, epoch, key, partition) && sites::opaque_place_is_coming(tab, epoch, partition) {
-            sites::wait_until(placeholder::RELEASE_WAIT, || sites::can_start_frame(tab, epoch, key, partition));
-        }
-        if idx == app.active && !sites::can_start_frame(tab, epoch, key, self.partition) {
-            app.make_room_for_frame(tab, epoch, key, self.partition);
+        if !embedding.origin_sandboxed && idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
+            app.make_room_for_frame(tab, epoch, &site, self.partition);
         }
         let mut config = if embedding.origin_sandboxed {
             // The one document owns the resources. Nothing is retained in
@@ -730,10 +817,11 @@ impl Tree {
             if node.owner != owner || snapshot.frames.iter().any(|f| node.matches(owner, f.id, f.navigation)) {
                 return true;
             }
-            if let Some(route) = node.route() {
-                self.departures.record(Departure { owner, id: node.spec.id, navigation: node.spec.navigation, tab: route.tab });
-                removed.push(route);
+            let route = node.route();
+            if let Some(tab) = route.map(|route| route.tab).or(node.waiting.as_ref().map(|w| w.tab)) {
+                self.departures.record(Departure { owner, id: node.spec.id, navigation: node.spec.navigation, tab });
             }
+            removed.extend(route);
             false
         });
         for route in removed { self.detach(route); }
@@ -803,7 +891,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, delegation, fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false });
+            self.nodes.push(Node { owner, spec: frame, delegation, fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false, waiting: None });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -1032,7 +1120,7 @@ impl Tree {
         let now = Instant::now();
         let mut found = Vec::new();
         for (pos, node) in self.nodes.iter().enumerate() {
-            if Some(pos) == skip || !(node.distant || near) || node.owner.tab & CHILD != 0 { continue; }
+            if Some(pos) == skip || node.waiting.is_some() || !(node.distant || near) || node.owner.tab & CHILD != 0 { continue; }
             let Some(doc) = node.document.as_ref() else { continue };
             if doc.state.holds_user_work() || now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
             if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
@@ -1070,6 +1158,15 @@ impl Tree {
         self.release_all(app, idx, true)
     }
 
+    /// The same for its sandboxed frames alone.
+    pub(super) fn release_opaque(&mut self, app: &App, idx: usize) -> usize {
+        let mut candidates = self.release_candidates(None, true);
+        candidates.retain(|(pos, ..)| self.nodes[*pos].spec.origin_sandboxed);
+        let count = candidates.len();
+        for (pos, _, request) in candidates { self.release_frame(app, idx, pos, request, "pressure"); }
+        count
+    }
+
     fn release_all(&mut self, app: &App, idx: usize, near: bool) -> usize {
         let candidates = self.release_candidates(None, near);
         let count = candidates.len();
@@ -1100,7 +1197,7 @@ impl Tree {
         self.launch(app, idx, pos, request.clone(), 0);
         // A launch that was refused leaves the retry placeholder, not a blank.
         let node = &mut self.nodes[pos];
-        if node.document.is_none() {
+        if node.document.is_none() && node.waiting.is_none() {
             node.restoring = false;
             node.held.clear();
             if node.stopped.is_none() { node.stopped = Some(Stopped::new(Kind::Unavailable, Some(&request))); }
@@ -1119,6 +1216,7 @@ impl Tree {
 
     fn event(&mut self, app: &mut App, idx: usize, sender: Route, msg: FromContent) {
         let Some(pos) = self.position(sender) else { return };
+        if self.nodes[pos].waiting.is_some() { return; }
         let origin_sandboxed = self.nodes[pos].spec.origin_sandboxed;
         let Some(doc) = self.nodes[pos].document.as_mut() else { return };
         if !doc.handle.accept_load(&msg) { return; }
@@ -1307,11 +1405,17 @@ impl App {
             if idx == self.active { self.request_redraw(); }
         }
         for idx in 0..self.tabs.len() {
+            if !self.tabs[idx].embeds.nodes.iter().any(|n| n.waiting.is_some()) { continue; }
+            let mut refused = false;
+            self.with_embeds(idx, |tree, app| refused = tree.start_waiting(app, idx, now));
+            if refused && idx == self.active { self.request_redraw(); }
+        }
+        for idx in 0..self.tabs.len() {
             if !self.tabs[idx].embeds.nodes.iter().any(|n| n.fullscreen_deadline.is_some_and(|end| end <= now)) { continue; }
             self.with_embeds(idx, |tree, app| tree.expire_fullscreen(app, idx, now));
         }
         self.tabs.iter().flat_map(|tab| &tab.embeds.nodes)
-            .flat_map(|n| [n.load.deadline, n.fullscreen_deadline]).flatten()
+            .flat_map(|n| [n.load.deadline, n.fullscreen_deadline, n.waiting.as_ref().map(|_| now + PLACE_LOOK)]).flatten()
             .chain(self.tabs.iter().filter_map(|tab| tab.embeds.exit_deadline(now))).min()
     }
 
@@ -1416,7 +1520,7 @@ impl Tree {
             first_url: Some(url), started: Instant::now(),
         };
         let owner = Route { tab: 1, epoch: 2 };
-        let node = Node { owner, spec, delegation: Delegation::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false };
+        let node = Node { owner, spec, delegation: Delegation::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false, waiting: None };
         Tree { nodes: vec![node], ..Tree::default() }
     }
 }
@@ -1450,7 +1554,7 @@ fn reload_loses_state(touched: bool, scroll: (f32, f32), editing_or_focus: bool,
 
 /// Messages for this frame wait: it is evicted, restoring, or has not committed a document yet.
 fn must_hold(node: &Node) -> bool {
-    node.evicted.is_some() || node.restoring || node.document.as_ref().is_some_and(|d| d.url.is_none())
+    node.evicted.is_some() || node.restoring || node.waiting.is_some() || node.document.as_ref().is_some_and(|d| d.url.is_none())
 }
 
 /// A URL that is probably good once: a parameter named like a token,
@@ -1731,7 +1835,7 @@ mod tests {
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
             forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
-        Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
+        Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false, waiting: None }
     }
 
     #[test]
