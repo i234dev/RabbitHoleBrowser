@@ -247,7 +247,7 @@ struct Waiting {
 }
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     /// How often a sandboxed frame of this thread's browser had to wait.
     pub(super) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

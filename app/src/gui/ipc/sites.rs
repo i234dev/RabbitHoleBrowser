@@ -102,7 +102,7 @@ pub fn wait_until(timeout: std::time::Duration, mut admitted: impl FnMut() -> bo
 }
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     /// How often this thread slept in `wait_until`.
     pub static SLEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
