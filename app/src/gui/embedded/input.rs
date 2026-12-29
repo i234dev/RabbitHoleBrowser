@@ -1227,6 +1227,41 @@ mod tests {
     }
 
     #[test]
+    fn a_field_at_the_edge_of_its_frame_takes_text_and_a_covered_one_does_not() {
+        const NOTHING: [usize; 4] = [0; 4];
+        for scale in [1.0, 1.5, 2.625, 3.0, 3.5] {
+            for top in [40.0, 40.4, 40.625] {
+                for (x, y, scroll) in [(13.0, 20.0, 0.0), (13.23, 20.4, 0.0), (13.4, 20.23, 7.0), (13.7, 20.6, 7.3), (13.5, 20.5, 0.19)] {
+                    let (rect, area) = (Rect::new(x, y, 80.3, 40.0), Rect::new(0.0, top, 400.0, 300.0));
+                    let control = |over: [usize; 4], field: Rect| Display::staged_at(CHILD, rect, area, (0.0, scroll), scale, over).control(CHILD, field);
+                    let (corner, whole) = (Rect::new(0.0, 0.0, 30.0, 20.0), Rect::new(0.0, 0.0, rect.w, rect.h));
+                    let at = format!("{scale} {top} {x},{y} {scroll}");
+                    // The first and the last pixels that the page gives whole to the
+                    // frame and that the frame, placed on a whole pixel, reaches; with
+                    // one to spare for a scroll between two pixels.
+                    let (left, up) = (x * scale, top.floor() + y * scale - (scroll * scale).round());
+                    let spare = usize::from((scroll * scale).fract() != 0.0);
+                    let first = (left.ceil() as usize, up.ceil() as usize + spare);
+                    let end = |from: f32, size: f32| (from.min(from.round()) + size * scale).floor() as usize - 1;
+                    let last = (end(left, rect.w), end(up, rect.h) - spare);
+                    for field in [corner, whole] {
+                        assert!(control(NOTHING, field).is_some(), "{at} {field:?}");
+                        // One pixel of the page over it, at an edge or inside.
+                        for px in [first.0, first.0 + 9] {
+                            for py in [first.1, first.1 + 9] {
+                                assert!(control([px, py, 1, 1], field).is_none(), "{at} {field:?} {px},{py}");
+                            }
+                        }
+                    }
+                    assert!(control([last.0, last.1, 1, 1], whole).is_none(), "{at}");
+                    assert!(control([last.0, last.1, 1, 1], corner).is_some(), "{at}: elsewhere in the frame");
+                    assert!(Display::staged_at(CHILD, rect, area, (0.0, scroll), scale, NOTHING).control(NEXT, corner).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_touch_state_comes_from_the_document_of_the_sequence() {
         let tree = Tree::default();
         let root = PageState { touch_blocking: true, touch_listeners: true, ..Default::default() };
