@@ -1461,10 +1461,11 @@ pub fn install(realm: &mut Realm) {
         key_buffer,
     };
     let sid = realm.new_object();
+    // (A page can delete the constructors, which hold them too.)
+    let held = realm.new_array_value([module, instance, memory, table, global, tag, exception].map(Value::Object).to_vec());
+    realm.define_property(sid, "protos", held, 0);
     realm.set_host_data(sid, Box::new(state));
     realm.intrinsics.others.insert("WasmState", sid);
-    // Keep the prototypes alive through the namespace object (they are
-    // reachable from the constructors) and the state object itself.
     realm.define_global("WebAssembly", Value::Object(ns));
 
     if let Ok(f) = realm.eval_builtin(PRELUDE, "rabbithole:wasm.js") {

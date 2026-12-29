@@ -2175,6 +2175,7 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
                 if let Some((_, v)) = &r.native {
                     val(f, v);
                 }
+                val(f, &r.ctx);
             }
         }
         ObjectKind::TypedArray(t) | ObjectKind::DataView(t) => f(t.buffer),

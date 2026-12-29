@@ -263,3 +263,55 @@ fn event_lifetime_nodes_of_a_gone_realm() {
     "#), ["null", "null"]);
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
+
+/// What a promise waits for runs in the task it was asked from, which only
+/// the reaction may still name.
+#[test]
+fn event_lifetime_task_of_a_pending_reaction() {
+    for (fill, code) in FILLS {
+        let (mut env, mut host) = setup("<body></body>");
+        run(&mut env, &mut host, r#"
+            var filler = [], open, order = [];
+            (() => {
+                const gate = new Promise((r) => { open = r; });
+                scheduler.postTask(() => { gate.then(() => scheduler.yield()).then(() => { order.push('low'); }); }, { priority: 'background' });
+            })();
+        "#);
+        for _ in 0..6 {
+            env.now += 10.0;
+            let now = env.now;
+            host.run_timers(&mut env, now);
+            host.gc();
+        }
+        run(&mut env, &mut host, code);
+        run(&mut env, &mut host, "open(); void 0;");
+        run(&mut env, &mut host, "scheduler.postTask(() => { order.push('high'); }, { priority: 'user-blocking' }); void 0;");
+        for _ in 0..6 {
+            env.now += 10.0;
+            let now = env.now;
+            host.run_timers(&mut env, now);
+        }
+        assert_eq!(run(&mut env, &mut host, "console.log(order.join())"), ["high,low"], "{fill}: {:?}", env.errors());
+        assert!(env.errors().is_empty(), "{fill}: {:?}", env.errors());
+    }
+}
+
+/// The prototypes that natives give to what a module exports stay without
+/// the constructors, which a page can delete.
+#[test]
+fn event_lifetime_prototypes_of_exports() {
+    for (fill, code) in FILLS {
+        let (mut env, mut host) = setup("<body></body>");
+        run(&mut env, &mut host, r#"
+            var filler = [], module = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 5,3,1,0,1, 7,5,1,1,109,2,0]));
+            delete WebAssembly.Memory;
+        "#);
+        host.gc();
+        host.gc();
+        run(&mut env, &mut host, code);
+        assert_eq!(run(&mut env, &mut host, r#"
+            const memory = new WebAssembly.Instance(module).exports.m, proto = Object.getPrototypeOf(memory);
+            console.log(Object.prototype.toString.call(memory), typeof proto.grow, filler.includes(proto));
+        "#), ["[object WebAssembly.Memory] function false"], "{fill}");
+    }
+}
