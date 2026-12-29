@@ -38,8 +38,8 @@ static ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The text of the last panic (shown on the fallback screen); the panic
-/// hook itself lives in `gui/crash_native.rs`.
+/// Short text for last-crash.txt. The full report comes from the hook
+/// in `gui/crash_native.rs`.
 static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// `android_main` runs on a thread android-activity spawns with the
@@ -60,6 +60,33 @@ static RAISE_STACK: extern "C" fn() = {
 
 #[no_mangle]
 fn android_main(app: AndroidApp) {
+    // Cover initialization and the startup error screen as well as winit.
+    // Once the browser thread unwinds there may be no window or event
+    // loop left. Keeping the Java activity alive then gives a black screen.
+    if let Err(_panic) = std::panic::catch_unwind(AssertUnwindSafe(|| run_browser(app))) {
+        // Even a failed report must end the process. Keep both payloads
+        // alive until _exit since a panic payload's destructor can panic.
+        let _report = std::panic::catch_unwind(finish_browser_panic);
+        // SAFETY: the report and restart guard have been written synchronously.
+        // Skip teardown of the damaged process and its other threads. Status
+        // zero avoids a second report for Android's EXIT_SELF record.
+        unsafe { libc::_exit(0) }
+    }
+}
+
+fn finish_browser_panic() {
+    let Some(dir) = gui::crash::global_dir() else { return };
+    let reported = gui::crash_native::promote_panic(&gui::crash_native::thread_label());
+    if let Some(data) = dir.path().parent() {
+        let msg = LAST_PANIC.try_lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "unknown panic".into());
+        let _ = std::fs::write(data.join("last-crash.txt"), format!("RabbitHole crashed:\n{msg}"));
+    }
+    if !lab::enabled() && gui::crash::recovery::record_panic(dir) && reported {
+        gui::android::schedule_restart();
+    }
+}
+
+fn run_browser(app: AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("RabbitHole"),
     );
@@ -78,26 +105,12 @@ fn android_main(app: AndroidApp) {
     gui::crash_native::startup_scan(&app);
 
     gui::android::set_app(app.clone());
-    lab::configure_browser();
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        if let Some(internal) = gui::android::app().and_then(|app| app.internal_data_path()) {
-            profile::PrivateProfile::clean_android_windows(&internal)
-                .map_err(|e| format!("Could not clear previous private windows ({:?})", e.kind()))?;
-        }
-        let urls = lab::initial_urls().map_err(|e| format!("Android lab controls failed: {e}"))?;
-        gui::run(urls, gui::GuiOptions::default())
-    }));
-    let error = match result {
-        Ok(Ok(())) => {
+    let error = match start_gui() {
+        Ok(()) => {
             log::info!("RabbitHole exited normally");
             return;
         }
-        Ok(Err(e)) => format!("RabbitHole could not start:\n{e}"),
-        Err(_) => {
-            gui::crash_native::promote_panic(&gui::crash_native::thread_label());
-            let msg = LAST_PANIC.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "unknown panic".into());
-            format!("RabbitHole crashed:\n{msg}")
-        }
+        Err(e) => format!("RabbitHole could not start:\n{e}"),
     };
     if gui::crash::private_window() {
         fallback::show_error(&app, "The private window closed unexpectedly.");
@@ -110,6 +123,16 @@ fn android_main(app: AndroidApp) {
     }
     let _ = std::fs::write(&crash_file, &error);
     fallback::show_error(&app, &error);
+}
+
+fn start_gui() -> Result<(), String> {
+    lab::configure_browser();
+    if let Some(internal) = gui::android::app().and_then(|app| app.internal_data_path()) {
+        profile::PrivateProfile::clean_android_windows(&internal)
+            .map_err(|e| format!("Could not clear previous private windows ({:?})", e.kind()))?;
+    }
+    let urls = lab::initial_urls().map_err(|e| format!("Android lab controls failed: {e}"))?;
+    gui::run(urls, gui::GuiOptions::default())
 }
 
 /// Profile, temporary files and HOME live in the app's private storage.

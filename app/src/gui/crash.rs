@@ -19,6 +19,9 @@
 //! persisted periodically and Android's own exit records are read on the
 //! next start.
 
+#[cfg(any(test, target_os = "android"))]
+pub(crate) mod recovery;
+
 use std::cell::UnsafeCell;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};

@@ -385,11 +385,14 @@ fn install_panic_hook(last_panic: &'static Mutex<Option<String>>) {
 }
 
 /// The UI thread's panic was fatal: save its report as a crash.
-pub fn promote_panic(thread: &str) {
-    let Some(dir) = crash::global_dir() else { return };
+pub fn promote_panic(thread: &str) -> bool {
+    let Some(dir) = crash::global_dir() else { return false };
     let text = crash::panic_report_of(thread).unwrap_or_else(|| "RabbitHole crash report\nkind: panic\n(no stored report)\n".into());
-    dir.write_report(&format!("crash-{}-panic.txt", crash::utc_stamp(crash::unix_now())), &text, false);
-    let _ = std::fs::remove_file(dir.panic_last_path());
+    let saved = dir.write_report(&format!("crash-{}-panic.txt", crash::utc_stamp(crash::unix_now())), &text, false);
+    if saved {
+        let _ = std::fs::remove_file(dir.panic_last_path());
+    }
+    saved
 }
 
 // ------------------------------------------------------ persisted events
@@ -498,6 +501,7 @@ pub fn startup_scan(app: &AndroidApp) {
         }
     }
     crash::mark_running(true);
+    crash::recovery::begin();
     if let (Some(pid), false) = (previous_pid, unexpected.is_empty()) {
         complete_unexpected(app.clone(), pid, unexpected);
     }
