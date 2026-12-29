@@ -1365,7 +1365,38 @@ pub(crate) fn compute_element<'a>(
             crate::props::misc::apply_content_auto(Rc::make_mut(&mut out.style), skipped);
         }
     }
+    if let Some(mark) = doc.browser_mark(node) {
+        apply_browser_mark(&mut out, mark);
+    }
     out
+}
+
+/// What the user had the browser do to this element, over any rule.
+#[cold]
+fn apply_browser_mark(out: &mut ElementOut, mark: rabbithole_dom::BrowserMark) {
+    use rabbithole_dom::BrowserMark;
+    match mark {
+        BrowserMark::Hide => {
+            let style = Rc::make_mut(&mut out.style);
+            style.display = Display::None;
+            style.computed_display = None;
+            // (The backdrop of a modal is in the marker's place.)
+            (out.before, out.after, out.marker, out.first_letter, out.first_line) = (None, None, None, None, None);
+        }
+        BrowserMark::Free => {
+            let style = Rc::make_mut(&mut out.style);
+            if matches!(style.position, Position::Fixed | Position::Absolute) {
+                style.position = Position::Static;
+                style.inset = Edges { top: Length::Auto, right: Length::Auto, bottom: Length::Auto, left: Length::Auto };
+            }
+            for overflow in [&mut style.overflow_x, &mut style.overflow_y] {
+                if matches!(overflow, Overflow::Hidden | Overflow::Clip) { *overflow = Overflow::Visible; }
+            }
+            (style.height, style.max_height) = (Length::Auto, Length::Auto);
+            if style.pointer_events == PointerEvents::None { style.pointer_events = PointerEvents::Auto; }
+        }
+        BrowserMark::Reach => {}
+    }
 }
 
 #[cfg(test)]
@@ -8301,6 +8332,28 @@ mod tests {
         assert_eq!(style_of(&doc, &t, "button").computed_display(), Display::Inline);
         assert_eq!(style_of(&doc, &t, "fieldset").display, Display::InlineBlock);
         assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
+    }
+
+    #[test]
+    fn the_browsers_marks_win_over_any_rule_and_touch_no_other_element() {
+        use rabbithole_dom::BrowserMark;
+        let html = "<body><div id=a class=x style='display:flex!important'><i>1</i></div><div class=x>2</div></body>";
+        let css = "body { position: fixed; top: -300px; height: 100%; overflow: hidden } .x { display: block !important } .x::before { content: 'b' }";
+        let mut doc = rabbithole_html::parse(html);
+        let sheets = [parse_stylesheet(css)];
+        let (a, body) = (doc.element_by_id("a").unwrap(), doc.body().unwrap());
+        let plain = style_tree(&doc, &sheets, &env());
+        assert_eq!((plain.get(a).unwrap().display, plain.get(body).unwrap().position), (Display::Flex, Position::Fixed));
+        doc.set_browser_mark(a, Some(BrowserMark::Hide));
+        doc.set_browser_mark(body, Some(BrowserMark::Free));
+        let marked = style_tree(&doc, &sheets, &env());
+        assert!(marked.get(a).unwrap().display.is_none() && marked.before[a].is_none());
+        let twin = doc.next_sibling(a).unwrap();
+        assert!(marked.get(twin).unwrap().display == Display::Block && marked.before[twin].is_some());
+        let b = marked.get(body).unwrap();
+        assert_eq!((b.position, b.overflow_y, b.height, b.inset.top), (Position::Static, Overflow::Visible, Length::Auto, Length::Auto));
+        doc.set_browser_mark(a, None);
+        assert_eq!(style_tree(&doc, &sheets, &env()).get(a).unwrap().display, Display::Flex);
     }
 
     #[test]

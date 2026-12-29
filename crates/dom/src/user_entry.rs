@@ -39,7 +39,7 @@ impl Document {
         self.user_entries.iter().any(|&n| self.is_connected(n) && self.keeps_entry(n))
     }
 
-    fn keeps_entry(&self, node: NodeId) -> bool {
+    pub(crate) fn keeps_entry(&self, node: NodeId) -> bool {
         let checkable = || self.attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"));
         match self.tag(node) {
             Some("input") if checkable() => self.checkedness.get(&node).is_some_and(|&c| c != self.attr(node, "checked").is_some()),
