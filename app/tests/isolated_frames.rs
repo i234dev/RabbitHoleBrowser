@@ -1117,11 +1117,23 @@ fn fullscreen_route(path: &str) -> Option<String> {
                 const end = Date.now() + 150;
                 while (Date.now() < end) {{}}
                 window.finishedExit = true;
+                document.getElementById('player').contentWindow.postMessage('left', '*');
             }});
             </script>"#),
         "busy" => format!(r#"{PLAYER}<script>
-            let presses = 0;
+            let presses = 0, left = false, waiting = false;
             document.addEventListener('pointerdown', () => tell('press', ++presses + '/' + innerWidth));
+            // The second press enters again once the owner has heard of the exit.
+            document.addEventListener('click', e => {{
+                if (presses < 2 || left) return;
+                e.stopPropagation();
+                waiting = true;
+            }}, true);
+            addEventListener('message', e => {{
+                if (e.data !== 'left') return;
+                left = true;
+                if (waiting) document.documentElement.requestFullscreen().catch(() => {{}});
+            }});
             </script>"#),
         "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>{STALL_PROBE}"#),
         "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
@@ -2775,7 +2787,8 @@ expect-eval window.reports.join() header:autoplay"#;
 
 /// The second press and Escape arrive in one UI turn. The owner has work
 /// to do as it leaves. Its player must hear that press exactly once, in
-/// the 300 px box it has back on the page, with a fresh activation.
+/// the 300 px box it has back on the page, with a fresh activation. It
+/// enters again after its owner's `fullscreenchange` for the exit.
 #[test]
 fn desktop_isolated_frames_fullscreen_press_waits_for_a_busy_owner() {
     let script = r#"open $A/fs-busy-owner
