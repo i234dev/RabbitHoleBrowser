@@ -50,6 +50,14 @@ pub struct EventData {
     sourced: Option<Box<SourcedEventData>>,
 }
 
+/// The objects an event refers to, for the collector.
+fn trace_event(data: &dyn std::any::Any, visit: &mut dyn FnMut(ObjectId)) {
+    let Some(event) = data.downcast_ref::<EventData>() else { return };
+    for value in [&event.target, &event.current_target].into_iter().chain(&event.path) {
+        if let Some(id) = value.as_object() { visit(id); }
+    }
+}
+
 fn event_data<'a>(realm: &'a mut Realm, this: &Value) -> JsResult<&'a mut EventData> {
     match this.v() {
         V::Object(o) if realm.host_data::<EventData>(o).is_some() => Ok(realm.host_data_mut::<EventData>(o).unwrap()),
@@ -64,7 +72,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
     let p = proto(class);
     let id = realm.new_object_with_proto(Some(p));
     let now = with_env(|env| env.now_ms());
-    realm.set_host_data(
+    realm.set_traced_host_data(
         id,
         Box::new(EventData {
             ty: ty.to_string(),
@@ -1724,6 +1732,12 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     } else {
         (false, None)
     };
+    // The event may have been marked already: what it is about to refer to
+    // (all of it in the path) is marked here.
+    for entry in &path {
+        realm.heap.shade_value(&entry.invocation_target);
+        realm.heap.shade_value(&entry.adjusted_target);
+    }
     let target_value = path.first().map(|entry| entry.adjusted_target.clone()).unwrap_or(Value::Null);
     let bubbles = {
         let d = realm.host_data_mut::<EventData>(eid).expect("event data");
@@ -2255,6 +2269,7 @@ pub(crate) fn install_handler_props(realm: &mut Realm, obj: ObjectId, names: &[&
 // ------------------------------------------------------------ installation
 
 pub(crate) fn install(realm: &mut Realm) {
+    rabbithole_js::heap::set_host_trace_hook(trace_event);
     let et = define_class(realm, "EventTarget", None, et_ctor);
     realm.define_method(et, "addEventListener", 2, et_add_event_listener);
     realm.define_method(et, "removeEventListener", 2, et_remove_event_listener);

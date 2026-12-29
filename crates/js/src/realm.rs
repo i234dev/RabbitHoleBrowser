@@ -1315,6 +1315,14 @@ impl Realm {
         o.set_indexed(true);
     }
 
+    /// Host data that refers to other objects: the installed
+    /// [`crate::heap::HostTraceHook`] names them to the collector.
+    pub fn set_traced_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
+        let o = self.obj_mut(obj);
+        o.kind = ObjectKind::Host(data);
+        o.props.set_traced_host();
+    }
+
     pub fn host_data<T: 'static>(&self, obj: ObjectId) -> Option<&T> {
         match &self.obj(obj).kind {
             ObjectKind::Host(d) => d.downcast_ref::<T>(),

@@ -1076,6 +1076,18 @@ pub fn set_indexed_host_hook(hook: IndexedHostHook) {
     let _ = INDEXED_HOST_HOOK.set(hook);
 }
 
+/// Calls back with every object that the data of a host object refers to
+/// (see [`crate::Realm::set_traced_host_data`]). The data must change only
+/// through [`Heap::get_mut`], whose barrier asks for the old ones first.
+pub type HostTraceHook = fn(&dyn Any, &mut dyn FnMut(ObjectId));
+
+static HOST_TRACE_HOOK: std::sync::OnceLock<HostTraceHook> = std::sync::OnceLock::new();
+
+/// Install the host trace hook (the first call wins).
+pub fn set_host_trace_hook(hook: HostTraceHook) {
+    let _ = HOST_TRACE_HOOK.set(hook);
+}
+
 impl Object {
     /// Item `i` of an indexed host object (None: no such own property).
     #[cold]
@@ -2159,6 +2171,11 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
         ObjectKind::Slots(d) => {
             for v in d.values.iter().chain(d.list.iter()) {
                 val(f, v);
+            }
+        }
+        ObjectKind::Host(d) if obj.props.traced_host() => {
+            if let Some(trace) = HOST_TRACE_HOOK.get() {
+                trace(&**d, &mut |id| f(id));
             }
         }
         _ => {}
