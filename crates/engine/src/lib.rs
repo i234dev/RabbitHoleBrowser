@@ -4218,9 +4218,12 @@ impl Engine {
                         page.frame_origin = Some(info.origin);
                         page.file_origin |= info.file_origin;
                         page.inherit_about_base(info.base_url);
+                        page.inherit_window_policy(info.policy);
                     }
                 }
-                context.host.document_changed(context.id, page.url.clone(), frames::serialize_origin(&frames::page_origin(&page)));
+                let own = page_csp(&page).into_iter().map(|p| (p.serialized, p.report_only)).collect();
+                let policy = rabbithole_script::WindowPolicy { csp: own, sandboxed: false, referrer: Some(page.referrer_policy) };
+                context.host.document_changed(context.id, page.url.clone(), frames::serialize_origin(&frames::page_origin(&page)), policy);
             }
         }
         if self.scripting && !page.frame_scripts_disabled {
@@ -5527,6 +5530,23 @@ impl Page {
 }
 
 impl Page {
+    /// A blank window's document is under the policies of the one that opened
+    /// it or sent it there.
+    fn inherit_window_policy(&mut self, policy: rabbithole_script::WindowPolicy) {
+        if policy.sandboxed {
+            let sandbox = frames::csp_sandbox(&policy.csp, &self.base_url);
+            self.frame_sandboxed |= sandbox.sandboxed;
+            self.frame_scripts_disabled |= sandbox.scripts_disabled;
+            self.frame_forms_disabled |= sandbox.forms_disabled;
+            self.frame_sandbox_flags |= sandbox.flags;
+            if sandbox.flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS != 0 {
+                self.frame_sandbox_flags |= rabbithole_script::SANDBOX_NO_POPUPS;
+            }
+        }
+        self.csp_headers = policy.csp;
+        self.referrer_policy = policy.referrer.unwrap_or(self.referrer_policy);
+    }
+
     fn inherit_about_base(&mut self, inherited: Url) {
         self.doc.fallback_base = Some(inherited.to_string());
         self.base_url = inherited;

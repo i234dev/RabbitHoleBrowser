@@ -1512,7 +1512,7 @@ fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
         id: 1, ticket: 1, request: Request::get(url(target)), replace: false, blank, javascript_origin: None,
     };
     let inherited = |origin: &str| Some(BlankOrigin {
-        origin: origin.into(), key: origin.into(), file_origin: false, base_url: url(&format!("{origin}/path")),
+        origin: origin.into(), key: origin.into(), file_origin: false, base_url: url(&format!("{origin}/path")), policy: Default::default(),
     });
     let route = |target, blank| context_handoff_site(&a, &navigation(target, blank));
     assert_eq!(route("https://b.test/path", None).as_deref(), Some("https://b.test"));
@@ -3237,6 +3237,10 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
 }
 
 fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: &WindowBinding, host: &dyn WindowHost, call: RpcCall) -> RpcReply {
+    if matches!(call, RpcCall::WindowOpen(_) | RpcCall::WindowNavigate { .. }) {
+        let policy = lock(&entry.policy).asking();
+        binding.add_policy(policy);
+    }
     match call {
         RpcCall::WindowOpen(request) => RpcReply::Id(host.open(request)),
         RpcCall::WindowInfo { id } => RpcReply::Info(host.info(id)),
@@ -3249,7 +3253,7 @@ fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: 
             host.disown(source);
             RpcReply::None
         }
-        RpcCall::WindowDocumentChanged { id, url, origin } => {
+        RpcCall::WindowDocumentChanged { id, url, origin, policy } => {
             // A top-level document of another site (a navigation the browser
             // has not moved to its own process yet) does not become the
             // window's origin.
@@ -3258,7 +3262,10 @@ fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: 
             } else if !lock(&entry.document).claims_hold(&url, &origin, scope) {
                 process.refuse("document origin", "an address the tab was not given");
             } else {
-                host.document_changed(id, url, origin);
+                // What the browser delivered it with stands, whatever it says.
+                let mut known = lock(&entry.policy).window(&url);
+                known.add(policy);
+                host.document_changed(id, url, origin, known);
             }
             RpcReply::None
         }

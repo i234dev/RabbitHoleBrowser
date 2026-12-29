@@ -96,7 +96,7 @@ pub use navapi::{set_permission_override, POLICY_FEATURES};
 mod csp;
 mod reporting;
 mod windows;
-pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
+pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest, WindowPolicy};
 mod workers;
 mod console;
 pub use console::{ConsoleEvaluation, ConsolePoll};

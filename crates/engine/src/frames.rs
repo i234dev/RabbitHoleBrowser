@@ -4065,7 +4065,12 @@ pub fn response_is_opaque(headers: &[(String, String)], url: &Url) -> bool {
 /// `sandbox` directive of every enforced `Content-Security-Policy` header
 /// policy (CSP 3 §6.3.2). `<meta>` and report-only policies have none.
 pub(crate) fn response_sandbox(headers: &[(String, String)], url: &Url) -> DocumentSandbox {
-    embedding_headers(headers).0.iter()
+    csp_sandbox(&embedding_headers(headers).0, url)
+}
+
+/// The restrictions of the `sandbox` directives of (policy, report-only) pairs.
+pub(crate) fn csp_sandbox(csp: &[(String, bool)], url: &Url) -> DocumentSandbox {
+    csp.iter()
         .filter(|(_, report_only)| !report_only)
         .flat_map(|(value, _)| rabbithole_net::csp::parse_header(value, url, false))
         .filter_map(|policy| policy.directive("sandbox").map(|tokens| parse_sandbox(&tokens.join(" "))))

@@ -2,10 +2,87 @@
 //! script bindings never manufacture a permanently-open window handle.
 
 use std::sync::Arc;
-use rabbithole_net::Url;
+use rabbithole_net::{csp, ReferrerPolicy, Url};
 use crate::env::with_env;
 use crate::host::{arg, root_value, state, unroot_value, TargetKey};
 use rabbithole_js::{JsResult, Realm, Value, V, ALL, CONFIGURABLE, ENUMERABLE};
+
+/// What a blank document takes from the document that opens or navigates its
+/// window, besides the origin.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WindowPolicy {
+    /// Content Security Policies, one in each, and whether it only reports.
+    pub csp: Vec<(String, bool)>,
+    /// The `sandbox` directives among them are for the blank document too.
+    pub sandboxed: bool,
+    pub referrer: Option<ReferrerPolicy>,
+}
+
+/// Most policies of a window, and the bytes of all of them.
+const MAX_POLICIES: usize = 64;
+const MAX_POLICY_BYTES: usize = 256 * 1024;
+
+impl WindowPolicy {
+    /// Of the document that came from `url` with these response headers.
+    pub fn from_headers(headers: &[(String, String)], url: &Url) -> WindowPolicy {
+        let mut out = WindowPolicy { referrer: ReferrerPolicy::from_headers(headers), ..Default::default() };
+        for (name, value) in headers {
+            let report_only = name.eq_ignore_ascii_case("content-security-policy-report-only");
+            if report_only || name.eq_ignore_ascii_case("content-security-policy") {
+                let csp = csp::parse_header(value, url, report_only).into_iter().map(|p| (p.serialized, report_only)).collect();
+                out.add(WindowPolicy { csp, ..Default::default() });
+            }
+        }
+        out
+    }
+
+    /// Add what the document says of itself: more policies only restrict it
+    /// more, so none of those already here can be taken away.
+    pub fn add(&mut self, own: WindowPolicy) {
+        let mut bytes = self.bytes();
+        for policy in own.csp {
+            if self.csp.contains(&policy) {
+                continue;
+            }
+            bytes += policy.0.len();
+            if self.csp.len() >= MAX_POLICIES || bytes > MAX_POLICY_BYTES {
+                // Too many to keep: nothing is allowed instead.
+                let closed = ("default-src 'none'".to_string(), false);
+                if !self.csp.contains(&closed) {
+                    self.csp.push(closed);
+                }
+                break;
+            }
+            self.csp.push(policy);
+        }
+        self.referrer = own.referrer.or(self.referrer);
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.csp.iter().map(|(policy, _)| policy.len()).sum()
+    }
+
+    /// For the first document of a window that this one opens: its sandbox
+    /// goes along unless it lets popups out.
+    pub fn for_new_window(mut self) -> WindowPolicy {
+        let kept = self.sandboxes().any(|tokens| !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-popups-to-escape-sandbox")));
+        self.sandboxed = kept;
+        self
+    }
+
+    /// For a blank document that this one navigates a window to.
+    pub fn for_navigation(mut self) -> WindowPolicy {
+        let any = self.sandboxes().next().is_some();
+        self.sandboxed = any;
+        self
+    }
+
+    fn sandboxes(&self) -> impl Iterator<Item = Vec<String>> + '_ {
+        let blank = Url::parse_absolute("about:blank");
+        self.csp.iter().filter(|(_, report_only)| !report_only)
+            .filter_map(move |(policy, _)| csp::parse_policy(policy, blank.as_ref()?, false)?.directive("sandbox").map(<[String]>::to_vec))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
@@ -21,6 +98,9 @@ pub struct WindowInfo {
     pub opener: Option<u64>,
     pub closed: bool,
     pub name: String,
+    /// What a blank document takes in this window. Only of the window that
+    /// asks: empty for any other.
+    pub policy: WindowPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +117,8 @@ pub struct WindowOpenRequest {
     /// The document's transient user activation, counted from when it heard of
     /// the press: a busy page hears of it later than the user pressed.
     pub activated: bool,
+    /// The policies of the document as it is now.
+    pub policy: WindowPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +151,9 @@ pub trait WindowHost: Send + Sync {
     fn disown(&self, source: u64);
     /// Called before the new top-level document executes scripts. Preserve
     /// inherited blank origin; assign fresh identities to new opaque origins.
-    fn document_changed(&self, id: u64, url: Url, origin: String);
+    /// `policy` is what the document says of itself, which an owner in another
+    /// process adds to what it knows.
+    fn document_changed(&self, id: u64, url: Url, origin: String, policy: WindowPolicy);
 }
 
 #[derive(Clone)]
@@ -309,9 +393,14 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     };
     let activated = crate::element::has_transient_activation(realm, Value::Undefined, &[])?;
     let activated = realm.to_boolean(&activated);
+    let policy = WindowPolicy {
+        csp: crate::csp::policies().into_iter().map(|p| (p.serialized, p.report_only)).collect(),
+        sandboxed: false,
+        referrer: Some(crate::window::request_referrer_policy()),
+    };
     let request = with_env(|env| WindowOpenRequest {
         source: context.id, source_origin: env.security_origin(), source_url: env.document_url(),
-        source_base_url: env.base_url(), url, name, noopener, noreferrer, activated,
+        source_base_url: env.base_url(), url, name, noopener, noreferrer, activated, policy,
     });
     match context.host.open(request) {
         Some(id) if !noopener || local_target => match window_for(realm, id) {

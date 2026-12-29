@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use rabbithole_engine::net::{Initiator, Request, Url};
-use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
+use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest, WindowPolicy};
 use rabbithole_engine::LocalStorage;
 use super::content::{FromContent, Inbox, Sink, ToContent};
 use super::app_links;
@@ -32,6 +32,7 @@ pub struct BlankOrigin {
     pub key: String,
     pub file_origin: bool,
     pub base_url: Url,
+    pub policy: WindowPolicy,
 }
 /// What a content worker asks of the context owner. In the browser process
 /// the owner is [`BrowsingContexts`] itself; in a renderer process these
@@ -65,6 +66,14 @@ impl WindowBinding {
     /// A binding whose context owner lives in another process.
     pub fn remote(backend: Arc<dyn ContextBackend>, id: u64, initial_blank: bool, tab: u64, epoch: u64) -> WindowBinding {
         WindowBinding { loads: None, backend: Backend::Remote(backend), id, initial_blank, tab, epoch }
+    }
+    /// The document in this window has these policies too, whether it said so
+    /// or not.
+    pub fn add_policy(&self, policy: WindowPolicy) {
+        let Some(registry) = self.registry() else { return };
+        if let Some(r) = registry.state.lock().unwrap().records.get_mut(&self.id).filter(|r| r.owner == Some((self.tab, self.epoch))) {
+            r.info.policy.add(policy);
+        }
     }
     /// The registry, when it is in this process (the browser side).
     pub fn registry(&self) -> Option<&Arc<BrowsingContexts>> {
@@ -140,7 +149,7 @@ impl BrowsingContexts {
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
-        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,press:None,pending:BTreeMap::new(),pending_bytes:0 });
+        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new(),policy:Default::default() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,press:None,pending:BTreeMap::new(),pending_bytes:0 });
         WindowBinding { loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
@@ -273,7 +282,7 @@ impl BrowsingContexts {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
         if r.info.closed||r.owner!=Some((tab,epoch)){return false;}
         let Some(seed)=r.prepared.as_mut().filter(|p|p.ticket==ticket).and_then(|p|p.blank.take())else{return false};
-        r.info.url=Self::blank();r.info.origin=seed.origin;r.info.origin_key=seed.key;r.info.file_origin=seed.file_origin;r.info.base_url=seed.base_url;true
+        r.info.url=Self::blank();r.info.origin=seed.origin;r.info.origin_key=seed.key;r.info.file_origin=seed.file_origin;r.info.base_url=seed.base_url;r.info.policy=seed.policy;true
     }
     pub(crate) fn allow_javascript(&self,id:u64,tab:u64,epoch:u64,ticket:u64)->bool{
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
@@ -333,14 +342,14 @@ impl BrowsingContexts {
         if !Self::related(s,source,target)||!Self::allowed_url(&url){return false;}
         let from=s.records[&source].info.clone();let to=&s.records[&target].info;
         if url.scheme=="javascript"&&from.origin_key!=to.origin_key{return false;}
-        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),file_origin:from.file_origin,base_url:base_override.unwrap_or(&from.base_url).clone()})}else{None};
+        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),file_origin:from.file_origin,base_url:base_override.unwrap_or(&from.base_url).clone(),policy:from.policy.clone().for_navigation()})}else{None};
         let javascript_origin=if url.scheme=="javascript"{Some(from.origin_key.clone())}else{None};
         let request=Self::request_of(&from,url,noreferrer);
         let bytes=Self::url_bytes(&request.url)
             .saturating_add(request.referer.as_ref().map_or(0,Self::url_bytes))
             .saturating_add(request.client().creator().map_or(0,Self::url_bytes))
             .saturating_add(javascript_origin.as_ref().map_or(0,String::len))
-            .saturating_add(blank.as_ref().map_or(0,|seed|Self::url_bytes(&seed.base_url).saturating_add(seed.origin.len()).saturating_add(seed.key.len())))
+            .saturating_add(blank.as_ref().map_or(0,|seed|Self::url_bytes(&seed.base_url).saturating_add(seed.origin.len()).saturating_add(seed.key.len()).saturating_add(seed.policy.bytes())))
             .saturating_add(512);
         let (seed,key)=(blank.clone(),javascript_origin.clone());
         Self::enqueue(s,target,bytes,seed,key,|ticket|ToContent::ContextNavigate{id:target,ticket,request,replace,blank,javascript_origin})
@@ -359,6 +368,9 @@ impl WindowHost for RendererWindowHost {
         if !self.valid(&s,request.source){return None;}
         let source=s.records.get(&request.source)?;
         if source.info.closed||source.info.origin!=request.source_origin||request.name.len()>MAX_NAME_BYTES||BrowsingContexts::url_bytes(&request.source_base_url)>MAX_URL_BYTES||request.url.as_ref().is_some_and(|url|!BrowsingContexts::allowed_url(url)&&!BrowsingContexts::app_url(url)){return None;}
+        // (It may have more policies than when it started, never fewer.)
+        s.records.get_mut(&request.source)?.info.policy.add(request.policy.clone());
+        let source=s.records.get(&request.source)?;
         let group=source.group;let owner=source.owner?;let source_info=source.info.clone();let source_origin=source_info.origin.clone();
         // A link to another program needs no window, whatever the name: the
         // browser asks the user, with the page still there.
@@ -390,7 +402,7 @@ impl WindowHost for RendererWindowHost {
         };
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background&&press.at.elapsed()<ACTIVATION,press:Some(press.at),pending:BTreeMap::new(),pending_bytes:0});
+        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name,policy:source_info.policy.for_new_window()},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background&&press.at.elapsed()<ACTIVATION,press:Some(press.at),pending:BTreeMap::new(),pending_bytes:0});
         if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
@@ -418,7 +430,8 @@ impl WindowHost for RendererWindowHost {
         let own=s.records.get(&self.id)?;let r=s.records.get(&id)?;
         // Only its own group (closed members too, `closed` stays readable), and of another origin only that and the opener.
         if id!=self.id&&r.group!=own.group{return None;}
-        let mut info=r.info.clone();
+        let mut info=WindowInfo{policy:Default::default(),..r.info.clone()};
+        if id==self.id{info.policy=r.info.policy.clone();}
         if id!=self.id&&info.origin_key!=own.info.origin_key{info.url=BrowsingContexts::blank();info.base_url=BrowsingContexts::blank();info.origin="null".into();info.origin_key=String::new();info.name=String::new();}
         Some(info)
     }
@@ -458,12 +471,12 @@ impl WindowHost for RendererWindowHost {
         BrowsingContexts::enqueue(&mut s,target,bytes,None,None,|ticket|ToContent::ContextMessage{id:target,ticket,message:WindowMessage{source,data,origin,target_origin_key}})
     }
     fn disown(&self,source:u64){let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return;}if let Some(r)=s.records.get_mut(&source){r.info.opener=None;}}
-    fn document_changed(&self,id:u64,url:Url,origin:String){
+    fn document_changed(&self,id:u64,url:Url,origin:String,policy:WindowPolicy){
         let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,id){return;}let Some(r)=s.records.get(&id)else{return};if r.info.closed{return;}
         let blank=url.is_blank_document();
         let key=if blank{r.info.origin_key.clone()}else if origin=="null"{self.registry.opaque(&mut s)}else{origin.clone()};
         let r=s.records.get_mut(&id).unwrap();r.info.url=url.clone();r.prepared=None;
-        if !blank{r.info.file_origin=url.scheme=="file"&&origin=="null";r.info.origin=origin;r.info.origin_key=key;r.info.base_url=url;}
+        if !blank{r.info.file_origin=url.scheme=="file"&&origin=="null";r.info.origin=origin;r.info.origin_key=key;r.info.base_url=url;r.info.policy=policy;}
     }
 }
 
@@ -472,11 +485,11 @@ mod tests {
     use super::*;
     fn url(value:&str)->Url{Url::parse_absolute(value).unwrap()}
     fn registry()->Arc<BrowsingContexts>{BrowsingContexts::new(Arc::new(|_,_,_|{}))}
-    fn request(source:u64,origin:&str,name:&str)->WindowOpenRequest{WindowOpenRequest{source,source_origin:origin.into(),source_url:url(&format!("{origin}/page")),source_base_url:url(&format!("{origin}/base/")),url:None,name:name.into(),noopener:false,noreferrer:false,activated:false}}
+    fn request(source:u64,origin:&str,name:&str)->WindowOpenRequest{WindowOpenRequest{source,source_origin:origin.into(),source_url:url(&format!("{origin}/page")),source_base_url:url(&format!("{origin}/base/")),url:None,name:name.into(),noopener:false,noreferrer:false,activated:false,policy:Default::default()}}
     /// `host`, just after the user pressed in tab 1.
     fn pressed<'a>(registry:&BrowsingContexts,host:&'a Arc<dyn WindowHost>)->&'a Arc<dyn WindowHost>{registry.presses(1).grant();host}
     fn parent(registry:&Arc<BrowsingContexts>)->WindowBinding{
-        let binding=registry.reserve_tab(1,1);binding.context().host.document_changed(binding.id,url("https://one.example.test/page"),"https://one.example.test".into());binding
+        let binding=registry.reserve_tab(1,1);binding.context().host.document_changed(binding.id,url("https://one.example.test/page"),"https://one.example.test".into(),Default::default());binding
     }
     /// The page asks for the program itself: no window is made, and one it
     /// opened for that alone goes and gives its press back.
@@ -526,11 +539,11 @@ mod tests {
         let registry=registry();let binding=parent(&registry);let old=binding.context();
         let child=pressed(&registry,&old.host).open(request(old.id,"https://one.example.test","auth")).unwrap();
         let replacement=registry.reserve_tab(1,2);assert_eq!(replacement.id,binding.id);
-        replacement.context().host.document_changed(binding.id,url("https://two.example.test/new"),"https://two.example.test".into());
+        replacement.context().host.document_changed(binding.id,url("https://two.example.test/new"),"https://two.example.test".into(),Default::default());
         assert!(old.host.info(binding.id).is_none());assert!(pressed(&registry,&old.host).open(request(old.id,"https://one.example.test","late")).is_none());
         assert!(!old.host.navigate(old.id,child,url("https://one.example.test/stale"),false));assert!(!old.host.focus(old.id,child));assert!(!old.host.close(old.id,child));assert!(!old.host.set_name(old.id,child,"stale".into()));
         assert!(!old.host.post_message(old.id,child,"payload".into(),None));
-        old.host.document_changed(old.id,url("https://one.example.test/stale"),"https://one.example.test".into());
+        old.host.document_changed(old.id,url("https://one.example.test/stale"),"https://one.example.test".into(),Default::default());
         assert!(!registry.prepare_blank(old.id,1,1,1));
         registry.detach(old.id,1,1);assert_eq!(registry.info(old.id).unwrap().origin,"https://two.example.test");assert!(!registry.info(old.id).unwrap().closed);
     }
@@ -583,7 +596,7 @@ mod tests {
         assert!(replacement.acknowledge(ticket));
         assert!(rx.try_recv().is_err());
 
-        replacement.context().host.document_changed(id, target, "https://other.test".into());
+        replacement.context().host.document_changed(id, target, "https://other.test".into(),Default::default());
         replacement.ready();
         let Inbox::Ui(ToContent::ContextMessage { ticket, message, .. }) = rx.try_recv().unwrap() else { panic!("queued message") };
         assert_eq!(message.source, parent.id);
@@ -607,7 +620,7 @@ mod tests {
     fn navigation_budget_includes_owned_referrer_metadata(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
         let huge=url(&format!("https://one.example.test/page?{}","x".repeat(MAX_CONTEXT_BYTES)));
-        host.document_changed(parent.id,huge,"https://one.example.test".into());
+        host.document_changed(parent.id,huge,"https://one.example.test".into(),Default::default());
         assert!(!host.navigate(parent.id,parent.id,url("https://one.example.test/small"),false));
         assert_eq!(registry.state.lock().unwrap().pending_bytes,0);
     }
@@ -617,7 +630,7 @@ mod tests {
         let child=pressed(&registry,&parent_host).open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let child_host=child.context().host;
         let(tx,rx)=std::sync::mpsc::channel();registry.attach(parent.id,1,1,tx,false);registry.ready(parent.id,1,1);
         assert!(child_host.post_message(child.id,parent.id,"callback".into(),Some("https://one.example.test".into())));
-        child_host.document_changed(child.id,url("https://two.example.test/callback"),"https://two.example.test".into());assert!(child_host.close(child.id,child.id));
+        child_host.document_changed(child.id,url("https://two.example.test/callback"),"https://two.example.test".into(),Default::default());assert!(child_host.close(child.id,child.id));
         match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextMessage{message,..})=>{assert_eq!(message.origin,"https://one.example.test");assert_eq!(message.source,child.id);},_=>panic!("callback must survive close")};
         assert!(parent_host.info(child.id).unwrap().closed);
     }
@@ -627,7 +640,7 @@ mod tests {
         let child=pressed(&registry,&host).open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child.id,2,1,tx,false);registry.ready(child.id,2,1);
         assert!(host.navigate(parent.id,child.id,url("javascript:document.title='injected'"),false));
         let ticket=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextNavigate{javascript_origin:Some(_),ticket,..})=>ticket,_=>panic!("guarded JS navigation")};
-        child.context().host.document_changed(child.id,url("https://two.example.test/"),"https://two.example.test".into());
+        child.context().host.document_changed(child.id,url("https://two.example.test/"),"https://two.example.test".into(),Default::default());
         assert!(registry.acknowledge(child.id,2,1,ticket));
         assert!(!registry.allow_javascript(child.id,2,1,ticket));
     }
@@ -635,7 +648,7 @@ mod tests {
     fn a_window_of_another_origin_says_only_whether_it_is_closed_and_who_opened_it(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
         let child=pressed(&registry,&host).open(request(parent.id,"https://one.example.test","named")).unwrap();
-        registry.popup_binding(child,2,1).unwrap().context().host.document_changed(child,url("https://two.example.test/secret?token=1"),"https://two.example.test".into());
+        registry.popup_binding(child,2,1).unwrap().context().host.document_changed(child,url("https://two.example.test/secret?token=1"),"https://two.example.test".into(),Default::default());
         let stranger=registry.reserve_tab(9,1);
         let seen=host.info(child).unwrap();
         assert_eq!((seen.url.to_string(),seen.origin.as_str(),seen.origin_key.as_str(),seen.name.as_str()),("about:blank".to_string(),"null","",""));
@@ -674,7 +687,7 @@ mod tests {
     fn opaque_identities_and_noopener_are_not_familiar_named_targets(){
         let registry=registry();let source=registry.reserve_tab(1,1);let unrelated=registry.reserve_tab(2,1);
         let source_info=registry.info(source.id).unwrap();let other=registry.info(unrelated.id).unwrap();assert_eq!(source_info.origin,"null");assert_eq!(other.origin,"null");assert_ne!(source_info.origin_key,other.origin_key);
-        let host=source.context().host;let make=|noopener|WindowOpenRequest{source:source.id,source_origin:"null".into(),source_url:url("about:blank"),source_base_url:url("https://one.example.test/base/"),url:None,name:"auth".into(),noopener,noreferrer:false,activated:false};
+        let host=source.context().host;let make=|noopener|WindowOpenRequest{source:source.id,source_origin:"null".into(),source_url:url("about:blank"),source_base_url:url("https://one.example.test/base/"),url:None,name:"auth".into(),noopener,noreferrer:false,activated:false,policy:Default::default()};
         let child=pressed(&registry,&host).open(make(false)).unwrap();assert_eq!(pressed(&registry,&host).open(make(false)),Some(child));assert_eq!(registry.info(child).unwrap().origin_key,source_info.origin_key);
         let isolated=pressed(&registry,&host).open(make(true)).unwrap();assert_ne!(child,isolated);assert_eq!(registry.info(isolated).unwrap().opener,None);assert!(!host.navigate(source.id,isolated,url("https://one.example.test/"),false));
         assert!(!host.close(source.id,source.id),"normal user tabs are not script-closable");
@@ -703,4 +716,49 @@ mod tests {
         registry.end_session(1);
         assert_eq!(read(1,own),None,"a closed tab's area is gone");
     }
+    #[test]
+    fn a_blank_window_takes_the_policy_of_the_document_that_opens_or_sends_it(){
+        let registry=registry();let own="https://one.example.test";
+        let policy=|csp:&[&str]|WindowPolicy{csp:csp.iter().map(|p|(p.to_string(),false)).collect(),sandboxed:false,referrer:Some(rabbithole_engine::net::ReferrerPolicy::Origin)};
+        let page=parent(&registry);let host=page.context().host;
+        host.document_changed(page.id,url("https://one.example.test/page"),own.into(),policy(&["img-src 'none'"]));
+        // What it says when it opens the window only adds.
+        for noopener in [false,true]{
+            let child=pressed(&registry,&host).open(WindowOpenRequest{noopener,policy:policy(&["font-src 'none'"]),..request(page.id,own,"")}).unwrap();
+            let info=registry.info(child).unwrap();
+            assert_eq!(info.policy,policy(&["img-src 'none'","font-src 'none'"]),"noopener {noopener}");assert_eq!(info.origin,own);
+            // Only the window itself hears of it.
+            if !noopener{assert_eq!(host.info(child).unwrap().policy,WindowPolicy::default());}
+            let binding=registry.popup_binding(child,2+noopener as u64,1).unwrap();let its=binding.context().host;
+            assert_eq!(its.info(child).unwrap().policy.csp.len(),2);
+            // A blank document says nothing new, whoever installs it.
+            its.document_changed(child,url("about:blank"),own.into(),WindowPolicy::default());
+            assert_eq!(registry.info(child).unwrap().policy.csp.len(),2);
+            assert_eq!(registry.reserve_tab(2+noopener as u64,2).id,child);
+            assert_eq!(registry.info(child).unwrap().policy.csp.len(),2,"in another process");
+        }
+        // Another document has its own, and a window sent back to a blank one has that of who sent it.
+        let child=pressed(&registry,&host).open(request(page.id,own,"other")).unwrap();
+        let binding=registry.popup_binding(child,9,1).unwrap();let its=binding.context().host;
+        its.document_changed(child,url("https://two.example.test/"),"https://two.example.test".into(),policy(&["style-src 'none'"]));
+        assert_eq!(registry.info(child).unwrap().policy,policy(&["style-src 'none'"]));
+        let(tx,rx)=std::sync::mpsc::channel();registry.attach(child,9,1,tx,false);registry.ready(child,9,1);
+        assert!(host.navigate(page.id,child,url("about:blank"),false));
+        let Inbox::Ui(ToContent::ContextNavigate{ticket,..})=rx.recv().unwrap()else{panic!("a navigation")};
+        assert!(registry.acknowledge(child,9,1,ticket)&&registry.prepare_blank(child,9,1,ticket));
+        let info=registry.info(child).unwrap();
+        assert_eq!((info.origin.as_str(),info.policy.csp.len()),(own,2));
+    }
+    #[test]
+    fn a_sandbox_goes_to_the_window_it_opens_unless_it_lets_it_out(){
+        for (sandbox,kept) in [("sandbox allow-popups allow-scripts",true),("sandbox allow-popups allow-popups-to-escape-sandbox",false),("img-src 'none'",false)]{
+            let registry=registry();let page=registry.reserve_tab(1,1);let host=page.context().host;
+            let policy=WindowPolicy{csp:vec![(sandbox.into(),false)],..Default::default()};
+            host.document_changed(page.id,url("https://one.example.test/"),"null".into(),policy.clone());
+            let child=pressed(&registry,&host).open(request_from(page.id,"null")).unwrap();
+            assert_eq!(registry.info(child).unwrap().policy,WindowPolicy{sandboxed:kept,..policy.clone()},"{sandbox}");
+            assert_eq!(policy.for_navigation().sandboxed,sandbox.starts_with("sandbox"),"{sandbox}");
+        }
+    }
+    fn request_from(source:u64,origin:&str)->WindowOpenRequest{WindowOpenRequest{source_origin:origin.into(),..request(source,"https://one.example.test","")}}
 }
