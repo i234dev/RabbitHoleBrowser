@@ -48,6 +48,7 @@ pub(crate) mod auth;
 pub mod shortcut;
 pub mod loader;
 pub mod omnibox;
+mod overlays_ui;
 pub mod pages;
 pub mod reader_page;
 pub mod pdf;
@@ -3462,6 +3463,7 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 let _ = listening;
             }
+            FromContent::OverlaysDone { ask, done } => self.overlays_done(idx, ask, done),
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {
                     let network = self.document_network(tab_id, epoch, &Initiator::of(&links.page)).cloned();

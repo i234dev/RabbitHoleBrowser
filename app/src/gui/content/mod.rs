@@ -381,6 +381,11 @@ pub enum ToContent {
     ShowText { push_history: bool },
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
+    /// The user wants what lies over the page away from it, answered with
+    /// `FromContent::OverlaysDone` under the same number.
+    RemoveOverlays { ask: u32 },
+    /// The user wants it back.
+    ShowOverlays,
     /// Show the reader view (about:reader?url=source) of the page at `source`.
     /// `client`: who asked, the user only when the browser's own UI did.
     ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
@@ -557,6 +562,18 @@ impl OrientationLock {
 }
 
 /// Messages from a content thread to the UI thread.
+/// What came of a wish to remove what lies over the page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlaysDone {
+    pub hidden: bool,
+    /// The page could not be scrolled and now can.
+    pub freed: bool,
+    /// A cookie dialog was hidden, without an answer to it.
+    pub consent: bool,
+    /// Why nothing was done, when there is something.
+    pub left: Option<rabbithole_engine::overlays::Left>,
+}
+
 #[derive(Debug, Clone)]
 pub enum FromContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -679,6 +696,8 @@ pub enum FromContent {
     Crashed(String),
     /// Answer to `ToContent::ShortcutLinks`.
     ShortcutLinks(crate::gui::shortcut::PageLinks),
+    /// Answer to `ToContent::RemoveOverlays`.
+    OverlaysDone { ask: u32, done: OverlaysDone },
     /// The history entry the UI is on is another document after all: load
     /// it as the UI recorded it.
     ReloadEntry(Url),

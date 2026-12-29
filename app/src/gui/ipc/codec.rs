@@ -26,6 +26,7 @@
 use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
+use rabbithole_engine::overlays::Left;
 use rabbithole_engine::field_menu::{FieldEdit, FieldMenu};
 use rabbithole_engine::ime::{Capitals, EnterKey, ImeEdit, TextInput, TextKind};
 use rabbithole_engine::gfx::{Color, Image, Rect};
@@ -48,7 +49,7 @@ use rabbithole_engine::{SavedControl, SavedState};
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::autocookies::{ConsentMode, ConsentPolicy, ConsentEvent, SiteRule};
 use crate::gui::browsing_context::BlankOrigin;
-use crate::gui::content::{Backdrop, ContentSettings, DomRow, FieldText, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
+use crate::gui::content::{Backdrop, ContentSettings, DomRow, FieldText, Frame, FromContent, KeyInput, NodeDetails, OverlaysDone, PageState, Pixels, ToContent, TouchPhase, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
 #[cfg(any(test, target_os = "android"))]
@@ -128,6 +129,7 @@ tagged!(ResponseType, "ResponseType", {
 tagged!(ConsentMode, "ConsentMode", { ConsentMode::Off = 0, ConsentMode::Accept = 1, ConsentMode::Reject = 2 });
 tagged!(SiteRule, "SiteRule", { SiteRule::Accept = 0, SiteRule::Reject = 1, SiteRule::Never = 2 });
 tagged!(Choice, "Choice", { Choice::Accept = 0, Choice::Reject = 1 });
+tagged!(Left, "Left", { Left::SignIn = 0, Left::Typed = 1, Left::Opened = 2 });
 tagged!(ConsentOutcome, "ConsentOutcome", {
     ConsentOutcome::Accepted = 0, ConsentOutcome::Rejected = 1, ConsentOutcome::NoButton = 2, ConsentOutcome::StillShown = 3,
 });
@@ -1824,6 +1826,8 @@ impl Encode for ToContent {
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText { push_history } => { w.tag(27); push_history.encode(w); }
             ToContent::ShortcutLinks => w.tag(28),
+            ToContent::RemoveOverlays { ask } => { w.tag(61); ask.encode(w); }
+            ToContent::ShowOverlays => w.tag(62),
             ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
             ToContent::Theme(dark) => { w.tag(57); dark.encode(w); }
@@ -1957,6 +1961,8 @@ impl Decode for ToContent {
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText { push_history: bool::decode(r)? },
             28 => ToContent::ShortcutLinks,
+            61 => ToContent::RemoveOverlays { ask: u32::decode(r)? },
+            62 => ToContent::ShowOverlays,
             29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
             57 => ToContent::Theme(bool::decode(r)?),
@@ -2082,6 +2088,7 @@ impl Encode for FromContent {
                 }
             }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
+            FromContent::OverlaysDone { ask, done } => { w.tag(51); ask.encode(w); done.hidden.encode(w); done.freed.encode(w); done.consent.encode(w); done.left.encode(w); }
             FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
             FromContent::Reveal(rect) => { w.tag(43); rect.encode(w); }
             FromContent::BlockAt(rect) => { w.tag(44); rect.encode(w); }
@@ -2185,6 +2192,10 @@ impl FromContent {
                 FromContent::LayerProps { seq, props }
             }
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            51 => FromContent::OverlaysDone {
+                ask: u32::decode(r)?,
+                done: OverlaysDone { hidden: bool::decode(r)?, freed: bool::decode(r)?, consent: bool::decode(r)?, left: Option::<Left>::decode(r)? },
+            },
             40 => FromContent::ReloadEntry(Url::decode(r)?),
             41 => FromContent::Redirected { load: u32::decode(r)?, url: Url::decode(r)?, referrer_policy: ReferrerPolicy::decode(r)? },
             42 => FromContent::NoDocument { load: u32::decode(r)? },
@@ -2252,7 +2263,7 @@ mod tests {
             T::PointerLeave { .. } => 13, T::PointerDown { .. } => 14, T::PointerUp { .. } => 15, T::Wheel { .. } => 16,
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Ime { .. } => 60, T::Eval(_) => 25,
-            T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
+            T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::RemoveOverlays { .. } => 61, T::ShowOverlays => 62, T::ShowReader { .. } => 29,
             T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::RestoreForm { .. } => 58, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
@@ -2285,7 +2296,7 @@ mod tests {
             F::ContextMenu { .. } => 22, F::SelectDropdown { .. } => 23, F::Clipboard(_) => 24, F::Status(_) => 25,
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
-            F::ShortcutLinks(_) => 34, F::ReloadEntry(_) => 40, F::Redirected { .. } => 41, F::NoDocument { .. } => 42,
+            F::ShortcutLinks(_) => 34, F::OverlaysDone { .. } => 51, F::ReloadEntry(_) => 40, F::Redirected { .. } => 41, F::NoDocument { .. } => 42,
             F::LoadSeen(_) => LOAD_SEEN,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
@@ -2378,6 +2389,8 @@ mod tests {
             T::RestoreForm { url: url("https://a.test/form"), controls: saved_controls() },
             T::EditField(FieldEdit::Paste("ñ".into())),
             T::Ime { field: 3, session: 4, n: 5, edit: ImeEdit::Recompose { start: -4, end: 0 } },
+            T::RemoveOverlays { ask: 7 },
+            T::ShowOverlays,
         ]
     }
 
@@ -2533,6 +2546,7 @@ mod tests {
             F::FormState(saved_controls()),
             F::TextField(Some(Box::new(FieldText { field: 1, session: 2, n: 3, input: TextInput { kind: TextKind::Search, enter: EnterKey::Send, capitals: Capitals::Words, before: "ñ".into(), whole: (true, false), composing: true, ..Default::default() } }))),
             F::NavigateTop(request()),
+            F::OverlaysDone { ask: 7, done: OverlaysDone { hidden: true, freed: false, consent: true, left: Some(Left::Typed) } },
         ]
     }
 
@@ -2758,9 +2772,9 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59, 60]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59, 60, 61, 62]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49, 50]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49, 50, 51]).collect::<Vec<_>>());
     }
 
     #[test]

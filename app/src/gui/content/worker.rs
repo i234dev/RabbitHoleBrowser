@@ -2024,6 +2024,18 @@ impl Worker {
                     self.send(FromContent::ShortcutLinks(links));
                 }
             }
+            ToContent::RemoveOverlays { ask } => {
+                let removed = self.page.as_mut().map(|page| self.engine.remove_overlays(page)).unwrap_or_default();
+                self.dirty = true;
+                if let Some(y) = removed.scroll_to { self.set_scroll(self.scroll.0, y); }
+                let done = super::OverlaysDone { hidden: removed.hidden > 0, freed: removed.freed, consent: removed.consent, left: removed.left };
+                self.send(FromContent::OverlaysDone { ask, done });
+            }
+            ToContent::ShowOverlays => {
+                let at = self.page.as_mut().and_then(|page| self.engine.show_overlays(page));
+                self.dirty = true;
+                if let Some((x, y)) = at { self.set_scroll(x, y); }
+            }
             ToContent::ShowText { push_history } => {
                 let (u, t) = self.page.as_ref().map(|p| (p.url.to_string(), p.text())).unwrap_or_default();
                 let html = pages::text_page(&u, &t);

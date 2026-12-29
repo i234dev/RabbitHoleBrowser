@@ -21,7 +21,7 @@ pub(super) const NOTICE_LIFE: Duration = Duration::from_secs(8);
 /// A page that goes on trying gets no second notice this soon after the first.
 const NOTICE_REST: Duration = Duration::from_secs(60);
 /// The notice may appear under a finger already on its way down.
-const NOTICE_GUARD: Duration = Duration::from_millis(500);
+pub(super) const NOTICE_GUARD: Duration = Duration::from_millis(500);
 
 /// The user's last press in a tab, over its document or one of its frames.
 #[derive(Clone, Copy, Debug)]
@@ -170,7 +170,8 @@ impl App {
     /// The window is painted: with a notice, one is due when its time is up.
     /// (A fixed time: other events do not put it off as they do a timer.)
     pub(super) fn popup_notice_painted(&mut self) {
-        self.popup_redraw = self.popup_notice().and_then(|n| n.since).map(|at| at + NOTICE_LIFE);
+        let popup = self.popup_notice().and_then(|n| n.since).map(|at| at + NOTICE_LIFE);
+        self.popup_redraw = popup.into_iter().chain(self.overlay_notice_until()).min();
     }
 
     /// Ask for the redraw that takes the notice off the screen, and again
@@ -188,18 +189,23 @@ impl App {
         let s = self.chrome().s;
         let w = (area.w - 32.0 * s).min(300.0 * s);
         let h = if cfg!(target_os = "android") { 44.0 } else { chrome::TOAST_H } * s;
-        // Below the bars that go over the top of the page.
-        let top = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0)].into_iter().flatten().map(|b| b.bottom()).fold(area.y, f32::max);
-        let bar = Rect::new(area.x + (area.w - w) / 2.0, top + 8.0 * s, w, h);
+        let bar = Rect::new(area.x + (area.w - w) / 2.0, self.notices_top(area), w, h);
         let open = notice.blocked.request.is_some().then(|| Rect::new(bar.right() - 72.0 * s, bar.y, 72.0 * s, h));
         Some((bar, open))
+    }
+
+    /// Where the notices begin: below the bars that go over the top of the page.
+    pub(super) fn notices_top(&self, area: Rect) -> f32 {
+        let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0)];
+        bars.into_iter().flatten().map(|b| b.bottom()).fold(area.y, f32::max) + 8.0 * self.chrome().s
     }
 
     /// Is (x, y) on a bar the browser shows over the page? The page does not
     /// hear of a finger there.
     #[cfg(any(test, target_os = "android"))]
     pub(super) fn over_page_bar(&self, x: f32, y: f32) -> bool {
-        let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0), self.popup_bar(self.chrome().page_area()).map(|b| b.0)];
+        let area = self.chrome().page_area();
+        let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0), self.popup_bar(area).map(|b| b.0), self.overlay_bar(area).map(|b| b.0)];
         self.network_prompt.is_some() || self.dialog_covers(x, y) || bars.iter().flatten().any(|bar| bar.contains(x, y))
     }
 

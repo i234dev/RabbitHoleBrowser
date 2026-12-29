@@ -340,6 +340,10 @@ pub enum Action {
     ToggleSiteAds,
     /// Video autoplay allowed or blocked for the current site (reloads the tab).
     ToggleSiteAutoplay,
+    /// Hide what lies over the page and let it scroll.
+    RemoveOverlays,
+    /// Undo it.
+    ShowOverlays,
     /// Android: pin the page to the home screen.
     AddToHomeScreen,
     /// Cycle the cookie-dialog mode (off → reject → accept).
