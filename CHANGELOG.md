@@ -6,6 +6,122 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.85
+
+On Android you can write with the on-screen keyboard in every editable place
+of a page: ordinary fields, editors, documents in design mode and the fields of
+frames. Composed words, suggestions and accents reach the page with the events
+it expects, and a thin line marks the word being composed. The browser gives
+the keyboard no text of a password field and asks it to learn nothing from one,
+or from a private window.
+
+A long press on a text field offers Paste, and Select all, Cut and Copy when
+they apply. The browser reads the clipboard when you choose Paste. The sliders
+of a page follow the finger along their track; a swipe across one scrolls the
+page.
+
+Pull a page down from its top and let go to load it again. If you push it back
+up before letting go, nothing happens. A page that handles the gesture itself
+keeps it.
+
+A link to another app, such as a mail address, a telephone number or an
+`intent:` address, can open that app. It takes a press, and a question that
+names the site asking. If the app is missing, the browser can open the
+fallback page of the link or offer to look for the app in the store.
+
+New private window, in the Android menu, opens a window with a profile of its
+own that is deleted when you close it. Its pages stay out of screenshots and of
+the picture in the recent apps. Each download asks before it leaves the
+private window.
+
+A page without a `viewport` tag is laid out 980 CSS pixels wide on a phone and
+shown whole. The text of its wide columns grows so that it can be read, and a
+double tap fits a column to the screen. Turning the phone, reloading and going
+Back keep the zoom.
+
+After a fault that ends the whole browser, Android can open it again with your
+tabs. If it fails again before you touch it, the browser opens its home page
+and leaves the tabs waiting. A private window does not come back.
+
+Starting with the screen off no longer loses the saved tabs. On two phones
+0.2.84 lost them in 10 of 10 starts of that kind and a build of this version in
+none of 10 (29 December 2026). When Android brings back the browser after
+ending it, the link that first opened it does not open a second time.
+
+On Android 8 and 9 a download asks for both storage permissions it needs. If
+the public folder cannot be written, the file stays in the folder of the app.
+
+A public HTTPS site has to ask before it reaches your local network or a
+service on your own device. The question appears only when something answers at
+that address, except in a private window, where it always comes first. You can
+answer Not now, Block or Allow, and change it later in Settings. An address you
+type yourself opens without a question. A site served over plain HTTP cannot
+ask, and does not get there.
+
+A link in a frame of another site can take the whole tab to a new page when you
+press it. A frame with a `sandbox` attribute needs the permission for that. A
+sandboxed frame without `allow-same-origin` now loads in a process of its own,
+apart from the pages of its site. A text field that reaches the edge of a frame
+of another site takes what you type. Under a toolbar whose height is not a
+whole number of pixels, such a frame is no longer one pixel too low.
+
+The frames a page removes give back their memory while the page stays open. On a
+page of ours whose own frames change every 2 seconds, 0.2.84 ended before 5
+minutes on a Galaxy S8. A build of this version was still running after 10,
+using 409 MB there and 325 MB on a Galaxy A50 (one run on each phone,
+29 December 2026).
+
+Pictures with `loading="lazy"` in a strip that scrolls sideways load as you
+reach them; before, those beyond the first few stayed empty. An empty inline
+element has a place on the page, so an `IntersectionObserver` that watches one
+is told when it comes into view. Endless lists and carousels that wait for that
+mark load the rest of their contents.
+
+`url()` accepts `cross-origin()`, `integrity()` and `referrer-policy()` for
+images, masks, cursors, SVG filters and imported style sheets, as it did for
+fonts. An address in a nested style sheet is resolved against the sheet that
+contains it.
+
+A tab shows the new title when a script changes only the title. A blank frame
+that a script inserts keeps its window, so widgets that write into one can
+load. Boxes with a percentage width and an aspect ratio get their size right
+inside flex containers. A table or grid with relative offsets inside columns,
+and lines with a fractional height, no longer depend on the layout before.
+
+A press just after an embedded video leaves full screen waits for the page to
+be back instead of getting lost. Reading the `length` of an array no longer
+picks up a property inherited from a live list.
+
+Pages with large layers keep less memory between paints. The thread that
+prepares rows ahead of a scroll rests while nobody scrolls. On desktop, a page
+that uses little memory but allocates a lot can run for longer between
+collections.
+
+### Changes to be aware of
+
+- On Android, pages without a `viewport` tag look different from 0.2.84: wider,
+  and smaller until you zoom in. On them a single tap waits briefly for a
+  possible second one.
+- A page that talks to a device of your network, such as a dashboard on a
+  public address, shows a question the first time. After Not now three times
+  the site is not asked about again until the browser restarts; Settings can
+  still allow it.
+- The first visit to a site after the update may download again what the
+  browser had saved from it.
+- With a proxy, the browser does not look up names itself, so the question
+  about the local network may not appear.
+- A sandboxed frame without `allow-same-origin` has no cookies and no storage.
+- Frames inside such a sandboxed frame are not loaded and stay empty.
+- The number of sandboxed frames open at once is limited, more so on Android.
+  One that does not fit waits for a place, and stays empty if none comes.
+- Elements that a page removes from its document can stay in memory for as long
+  as the page is open. A page that replaces its contents all the time still
+  grows.
+- A worker that stops after heavy work may keep part of its memory while its
+  page stays busy.
+- Private windows on Android do not come back after the browser is closed or
+  ended by the system.
+
 ## 0.2.84
 
 On Android you can pinch to zoom and move around the page with two fingers.
