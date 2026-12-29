@@ -1117,11 +1117,23 @@ fn fullscreen_route(path: &str) -> Option<String> {
                 const end = Date.now() + 150;
                 while (Date.now() < end) {{}}
                 window.finishedExit = true;
+                document.getElementById('player').contentWindow.postMessage('left', '*');
             }});
             </script>"#),
         "busy" => format!(r#"{PLAYER}<script>
-            let presses = 0;
+            let presses = 0, left = false, waiting = false;
             document.addEventListener('pointerdown', () => tell('press', ++presses + '/' + innerWidth));
+            // The second press enters again once the owner has heard of the exit.
+            document.addEventListener('click', e => {{
+                if (presses < 2 || left) return;
+                e.stopPropagation();
+                waiting = true;
+            }}, true);
+            addEventListener('message', e => {{
+                if (e.data !== 'left') return;
+                left = true;
+                if (waiting) document.documentElement.requestFullscreen().catch(() => {{}});
+            }});
             </script>"#),
         "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>{STALL_PROBE}"#),
         "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
@@ -2114,13 +2126,16 @@ const INPUT_SCRIPT: &str = r#"open $A/input-owner
 wait-load 20
 wait-eval window.reported ready
 expect-frames 2
+wait-shown 220 25 2468ac 220 85 cc8811 220 145 33bbee
 shot nested
 click 60 265
 type root
 expect-eval document.getElementById('owner').value root
+wait-shown 220 85 cc8811 220 145 33bbee
 click 60 85
 type mid
 wait-eval window.reported middle:mid
+wait-shown 220 85 cc8811 220 145 33bbee
 click 60 145
 type leaf
 wait-eval window.reported leaf:leaf
@@ -2138,6 +2153,7 @@ key z
 type dropped
 expect-eval window.ownerKeys 0
 expect-eval document.getElementById('owner').value root
+wait-shown 220 85 2468ac 220 145 2468ac
 shot removed
 click 60 265
 key End
@@ -2163,10 +2179,13 @@ shot pinned
 wait-eval window.scrollY 340
 expect-eval window.scrollY 340
 shot pinned-settled
+wait-shown 80 130 a165bb 190 130 cc8811 400 90 33bbee
 click 80 130
 wait-eval window.actions C
+wait-shown 190 130 cc8811
 click 190 130
 wait-eval window.actions CF
+wait-shown 400 90 33bbee
 click 400 90
 wait-eval window.actions CFS
 wheel 990 440 0 310
@@ -2181,6 +2200,7 @@ expect-eval window.scrollY 780
 shot outside-settled
 wheel 990 440 0 -440
 shot returned
+wait-shown 400 90 33bbee
 click 400 90
 wait-eval window.actions CFSS
 expect-eval window.scrollY 340
@@ -2234,51 +2254,64 @@ fn desktop_visible_passive_frames_do_not_deliver_clicks_through_to_the_owner() {
     // A computed style can arrive before the next browser paint. Present
     // each new owner snapshot before targeting it, including the wheel on
     // the background. A stale ownership map intentionally blocks input.
+    // Each change also colours a mark in the foreground: once one picture has
+    // that colour and the frame as it must be, a press goes by that state.
     // Count all owner clicks to detect a click leaking through the child.
     let script = r#"open $A/layer-owner
 wait-load 20
 expect-frames 2
 eval document.addEventListener('click', e => { if (e.target.id !== 'cover') window.actions += 'B'; }); true
+eval document.getElementById('cover').innerHTML = '<i id=mark style="position:absolute;left:0;top:0;width:10px;height:10px"></i>'; window.mark = c => { document.getElementById('mark').style.background = '#' + c; }; mark('ff0000'); true
+wait-shown 45 85 ff0000 190 130 cc8811
 shot initial
 click 190 130
 wait-eval window.actions F
-eval document.getElementById('fixed').style.position = 'absolute'
+eval document.getElementById('fixed').style.position = 'absolute'; mark('00ff00')
 wait-eval getComputedStyle(document.getElementById('fixed')).position absolute
 expect-eval window.scrollY 0
+wait-shown 45 85 00ff00 190 130 cc8811
 shot stationary
 wheel 990 440 0 54
 shot moving
 wait-eval window.scrollY 54
+wait-shown 190 60 cc8811 190 155 2468ac
 click 190 60
 wait-eval window.actions FF
+wait-shown 190 60 cc8811 190 155 2468ac
 click 190 155
 wait-eval window.actions FFB
-eval document.getElementById('fixed').style.position = 'fixed'
+eval document.getElementById('fixed').style.position = 'fixed'; mark('0000ff')
 wait-eval getComputedStyle(document.getElementById('fixed')).position fixed
 expect-eval window.scrollY 54
-eval document.getElementById('fixed').style.pointerEvents = 'none'
+wait-shown 45 85 0000ff 190 155 cc8811
+eval document.getElementById('fixed').style.pointerEvents = 'none'; mark('ffff00')
 wait-eval getComputedStyle(document.getElementById('fixed')).pointerEvents none
 expect-eval window.scrollY 54
+wait-shown 45 85 ffff00 190 155 cc8811
 shot passive
 click 190 155
 expect-eval window.actions FFB
+wait-shown 45 85 ffff00 80 130 a165bb
 click 80 130
 wait-eval window.actions FFBC
-eval document.getElementById('fixed').style.pointerEvents = 'auto'
+eval document.getElementById('fixed').style.pointerEvents = 'auto'; mark('00ffff')
 wait-eval getComputedStyle(document.getElementById('fixed')).pointerEvents auto
 expect-eval window.scrollY 54
+wait-shown 45 85 00ffff 190 155 cc8811
 shot active
 click 190 155
 wait-eval window.actions FFBCF
-eval document.getElementById('fixed').style.visibility = 'hidden'
+eval document.getElementById('fixed').style.visibility = 'hidden'; mark('ff00ff')
 wait-eval getComputedStyle(document.getElementById('fixed')).visibility hidden
 expect-eval window.scrollY 54
+wait-shown 45 85 ff00ff 190 155 2468ac
 shot hidden
 click 190 155
 wait-eval window.actions FFBCFB
-eval document.getElementById('fixed').style.visibility = 'visible'
+eval document.getElementById('fixed').style.visibility = 'visible'; mark('00ff00')
 wait-eval getComputedStyle(document.getElementById('fixed')).visibility visible
 expect-eval window.scrollY 54
+wait-shown 45 85 00ff00 190 155 cc8811
 shot restored
 click 190 155
 wait-eval window.actions FFBCFBF
@@ -2668,6 +2701,7 @@ wait-load 20
 wait-eval window.seen.inner 14000
 eval window.loads=seen.loads;true
 expect-frames 1
+wait-shown 150 100 16c784
 shot {page}
 click 120 90
 wait-eval window.seen.click 120,90
@@ -2753,7 +2787,8 @@ expect-eval window.reports.join() header:autoplay"#;
 
 /// The second press and Escape arrive in one UI turn. The owner has work
 /// to do as it leaves. Its player must hear that press exactly once, in
-/// the 300 px box it has back on the page, with a fresh activation.
+/// the 300 px box it has back on the page, with a fresh activation. It
+/// enters again after its owner's `fullscreenchange` for the exit.
 #[test]
 fn desktop_isolated_frames_fullscreen_press_waits_for_a_busy_owner() {
     let script = r#"open $A/fs-busy-owner
