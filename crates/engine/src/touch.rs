@@ -661,6 +661,26 @@ pub(crate) fn effective_touch_action(page: &Page, node: NodeId) -> TouchAction {
     action
 }
 
+impl Page {
+    /// Does a finger on `target` drag something of the page's, and not the
+    /// page: an element there can cancel its touch, hears it go down, or keeps
+    /// the page from being moved up and down with it? One that is the whole
+    /// page (where a framework listens for all) does not count, nor does a link
+    /// or a button that shows it is pressed.
+    fn dragged_by_page(&self, target: NodeId) -> bool {
+        let Some(host) = self.script.host.as_ref() else { return false };
+        let whole = |n: NodeId| self.layout_rect_of(n)
+            .is_some_and(|r| r.w >= self.viewport.width * 0.8 && r.h >= self.content_height().max(self.viewport.height) * 0.8);
+        let root = [Some(Document::ROOT), self.doc.html_element(), self.doc.body()];
+        std::iter::successors(Some(target), |&n| self.doc.flat_parent(n)).take_while(|&n| !root.contains(&Some(n))).any(|n| {
+            let editable = self.doc.attr(n, "contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
+            let pressed = matches!(self.doc.tag(n), Some("a" | "button")) || matches!(self.doc.attr(n, "role"), Some("button" | "link"));
+            own_touch_action(self, n).is_some_and(|a| !a.allows_pan(true)) || self.doc.tag(n) == Some("canvas") || self.doc.attr(n, "draggable") == Some("true") || editable
+                || (host.cancels(n, "touchstart") || !pressed && ["pointerdown", "mousedown"].into_iter().any(|ty| host.listens(n, ty))) && !whole(n)
+        })
+    }
+}
+
 fn uses_touch_action_in(page: &Page) -> bool {
     let generation = page.incr.generation();
     let own = match page.pointer.touch_action_cache.get() {
@@ -803,6 +823,7 @@ impl Engine {
             return child.is_none_or(|child| self.touch_listening(child, id));
         }
         let Some(host) = page.script.host.as_ref() else { return false };
+        if host.touch_owned() { return true; }
         let (anywhere, nodes, _) = host.touch_targets();
         if anywhere {
             return true;
@@ -939,6 +960,11 @@ impl Engine {
         };
         let document = page.doc.weak_identity();
         let touch_action = effective_touch_action(page, target);
+        // (The first finger says whose touch it is.)
+        if page.overlays_freed() && page.pointer.touch.fingers.is_empty() {
+            let owned = page.dragged_by_page(target);
+            if let Some(host) = page.script.host.as_ref() { host.set_touch_owned(owned); }
+        }
         let seq = TouchSeq {
             id,
             pointer_id: 2 + id as i32,

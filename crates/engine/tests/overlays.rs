@@ -3,7 +3,7 @@
 
 use rabbithole_engine::net::Url;
 use rabbithole_engine::overlays::{Left, Removed};
-use rabbithole_engine::{Engine, Modifiers, Page, Viewport};
+use rabbithole_engine::{Engine, Modifiers, Page, TouchPhase, Viewport};
 
 macro_rules! page {
     ($name:literal) => { include_str!(concat!("../../../tests/pages/overlays/", $name, ".html")) };
@@ -244,6 +244,29 @@ fn a_page_that_took_no_presses_takes_them_again() {
     }
 }
 
+/// A finger that goes down at (100, `y`) and moves up: did the page keep it?
+fn drag(e: &Engine, page: &mut Page, y: f32) -> bool {
+    let mut kept = e.touch(page, TouchPhase::Start, 0, 100.0, y, M, true).prevented;
+    kept |= e.touch(page, TouchPhase::Move, 0, 100.0, y - 30.0, M, true).prevented;
+    e.touch(page, TouchPhase::End, 0, 100.0, y - 30.0, M, true);
+    kept
+}
+
+#[test]
+fn a_page_that_cancels_every_touchmove_scrolls() {
+    for html in [page!("touchmove-document"), page!("touchmove-body")] {
+        let mut e = engine();
+        let mut page = load(&mut e, html);
+        page.pointer.touch_compat = true;
+        assert!(drag(&e, &mut page, 100.0) && e.wheel(&mut page, 100.0, 100.0, 0.0, 30.0, M).0);
+        assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 2, freed: true, ..Default::default() });
+        assert!(!drag(&e, &mut page, 100.0) && !e.wheel(&mut page, 100.0, 100.0, 0.0, 30.0, M).0);
+        assert!(!e.touch_listeners(&page).0 && !e.wheel_listeners(&page).1, "the UI waits for nobody");
+        e.show_overlays(&mut page);
+        assert!(drag(&e, &mut page, 100.0) && e.touch_listeners(&page).0 && e.wheel_listeners(&page).1);
+    }
+}
+
 #[test]
 fn what_is_too_large_to_look_at_waits_for_the_user() {
     let mut e = engine();
@@ -286,4 +309,93 @@ fn a_sheet_with_a_transition_goes_at_once() {
     assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, ..Default::default() });
     e.tick(&mut page);
     assert!(page.node_at_viewport(200.0, 600.0).is_none_or(|n| Some(n) != page.doc.element_by_id("sheet")));
+}
+
+#[test]
+fn handlers_of_the_body_cannot_stop_it_either() {
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}{SHEET}<script>document.body.setAttribute('ontouchmove', 'return false'); document.ontouchmove = e => e.preventDefault();</script>", page!("dialog-press")));
+    page.pointer.touch_compat = true;
+    assert!(drag(&e, &mut page, 300.0));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, ..Default::default() });
+    assert!(!drag(&e, &mut page, 300.0) && !e.touch_listeners(&page).0);
+    e.show_overlays(&mut page);
+    assert!(drag(&e, &mut page, 300.0));
+}
+
+#[test]
+fn maps_sliders_and_carousels_are_still_dragged() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("drags"));
+    page.pointer.touch_compat = true;
+    assert_eq!(e.remove_overlays(&mut page, false).freed, true);
+    for (what, y) in [("map", 50.0), ("slider", 130.0), ("rail", 210.0)] {
+        assert!(drag(&e, &mut page, y), "{what}");
+        assert_eq!(eval(&e, &mut page, "log.splice(0).join()"), what);
+        assert!(!drag(&e, &mut page, 400.0), "the page beside the {what}");
+    }
+    assert_eq!(eval(&e, &mut page, "log.length"), "0");
+}
+
+#[test]
+fn a_finger_on_a_drag_makes_the_ui_wait_for_the_page() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("drags"));
+    e.remove_overlays(&mut page, false);
+    for (y, waits) in [(210.0, true), (400.0, false)] {
+        e.touch(&mut page, TouchPhase::Start, 0, 100.0, y, M, true);
+        assert_eq!(e.touch_listening(&page, 0), waits, "at {y}");
+        e.touch(&mut page, TouchPhase::End, 0, 100.0, y, M, true);
+    }
+}
+
+/// Cards that only show that they are pressed, or say that a tap is not half
+/// of a double tap, are the page.
+#[test]
+fn a_finger_on_a_card_moves_the_freed_page() {
+    let cards = "<style>main p { touch-action: manipulation }</style><script>for (const p of document.querySelectorAll('main p')) {
+        p.addEventListener('touchstart', () => {}, { passive: true });
+        p.firstChild.addEventListener('pointerdown', () => {});
+    }</script>";
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}{cards}", page!("touchmove-document")));
+    page.pointer.touch_compat = true;
+    e.remove_overlays(&mut page, false);
+    assert_eq!(eval(&e, &mut page, "[20, 200].map(x => document.elementFromPoint(x, 70).tagName).join()"), "A,P");
+    for x in [20.0, 200.0] {
+        e.touch(&mut page, TouchPhase::Start, 0, x, 70.0, M, true);
+        assert!(!e.touch(&mut page, TouchPhase::Move, 0, x, 40.0, M, true).prevented && !e.touch_listening(&page, 0), "at {x}");
+        e.touch(&mut page, TouchPhase::End, 0, x, 40.0, M, true);
+    }
+}
+
+#[test]
+fn a_second_finger_does_not_say_whose_the_touch_is() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("drags"));
+    e.remove_overlays(&mut page, false);
+    e.touch(&mut page, TouchPhase::Start, 0, 100.0, 210.0, M, true);
+    e.touch(&mut page, TouchPhase::Start, 1, 100.0, 400.0, M, true);
+    assert!(e.touch_listening(&page, 0), "the carousel still has it");
+}
+
+#[test]
+fn a_freed_page_that_is_stopped_anew_is_freed_again() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("touchmove-document"));
+    page.pointer.touch_compat = true;
+    e.remove_overlays(&mut page, false);
+    eval(&e, &mut page, "document.addEventListener('touchmove', e => { e.preventDefault(); }, { passive: false })");
+    assert!(drag(&e, &mut page, 100.0));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { freed: true, ..Default::default() });
+    assert!(!drag(&e, &mut page, 100.0));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed::default());
+}
+
+#[test]
+fn listeners_alone_are_no_wall() {
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}{LISTENS}", page!("dialog-press")));
+    untouched(&e, &mut page, None, "a page that listens");
+    assert!(e.touch_listeners(&page).0 && e.wheel_listeners(&page).1);
 }

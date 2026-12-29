@@ -11,6 +11,9 @@
 //!   been neither accepted nor refused.
 //! * What cannot be looked at whole, because a frame of another process is in
 //!   it or it is too large, is left until the user says to hide it anyway.
+//! * A page that stops the finger or the wheel does it on the document. The
+//!   listeners there no longer can, but while a finger drags something of the
+//!   page's (`Page::dragged_by_page`).
 //! * What has a password, a payment or text of the user in it stays, and so
 //!   do menus, players, editors, what the user opened and can close, and
 //!   what is the page itself.
@@ -403,7 +406,11 @@ impl Engine {
         page.overlays_state();
         let already = page.overlays_freed();
         let (freeing, styles, needs_overlay) = self.free_page(page, &mut done);
-        let lock = Lock { styles, any: styles || already, already };
+        let roots: Vec<NodeId> = [Some(Document::ROOT), page.doc.html_element(), page.doc.body()].into_iter().flatten().collect();
+        // (A page can stop the finger and the wheel instead. So does one with
+        // a map or a carousel: alone it says nothing.)
+        let stops = page.viewport_scroll_end().1 >= 1.0 && page.script.host.as_ref().is_some_and(|h| h.root_stops_scroll(&roots));
+        let lock = Lock { styles, any: styles || already || stops, already };
         let consent = crate::consent::detect(page).map(|d| d.frames.first().copied().unwrap_or(d.root));
         let mut look = Look::new(page);
         let mut hidden = Vec::new();
@@ -424,9 +431,11 @@ impl Engine {
             }
         }
         // (Freed before, a page can be fixed in place again.)
-        let newly = !already || !freeing.is_empty();
+        // Or it can have got listeners since that stop it: the others no longer do.
+        let again = already && stops;
+        let newly = !already || !freeing.is_empty() || again;
         // What stays has the page locked with reason.
-        if done.left.is_some() || hidden.is_empty() && (look.kept || !lock.styles || !newly || needs_overlay) {
+        if done.left.is_some() || hidden.is_empty() && (look.kept || !(lock.styles || again) || !newly || needs_overlay) {
             for (n, old) in freeing { page.doc.set_browser_mark(n, old); }
             for n in hidden { page.doc.set_browser_mark(n, None); }
             self.restyle(page);
@@ -447,6 +456,7 @@ impl Engine {
             done.freed = newly;
             page.overlays.freed = true;
             page.overlays.was.get_or_insert(was);
+            if let Some(host) = page.script.host.as_mut() { host.set_yielding(&roots); }
         }
         page.overlays.marked.extend(marks);
         self.overlays_changed(page);
@@ -501,6 +511,7 @@ impl Engine {
     pub fn show_overlays(&self, page: &mut Page) -> Option<(f32, f32)> {
         for n in std::mem::take(&mut page.overlays_state().marked) { page.doc.set_browser_mark(n, None); }
         page.overlays.freed = false;
+        if let Some(host) = page.script.host.as_mut() { host.set_yielding(&[]); }
         self.overlays_changed(page);
         page.overlays.was.take()
     }
