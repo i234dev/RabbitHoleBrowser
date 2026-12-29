@@ -4580,6 +4580,8 @@ impl ApplicationHandler<UserEvent> for App {
         // On Android this would pop the soft keyboard up: it is shown when
         // a text field is tapped instead.
         #[cfg(not(target_os = "android"))]
+        // (There it opens the on-screen keyboard: a press does that, see `ime.rs`.)
+        #[cfg(not(target_os = "android"))]
         window.set_ime_allowed(true);
         self.set_os_dark(os_prefers_dark(Some(&window)));
         self.window = Some(window);

@@ -286,6 +286,10 @@ public class MainActivity extends RendererActivity {
         setIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
         holdWindow();
         super.onCreate(state);
+        // NativeActivity takes back what the manifest says: with a text field in
+        // the window some phones would open the keyboard at each start.
+        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         textInput = new TextInputView(this);
         addContentView(textInput, new android.view.ViewGroup.LayoutParams(1, 1));
         // A cancelled pre-draw is retried at the next frame, so the flag is
