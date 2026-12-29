@@ -1776,7 +1776,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 return true;
             }
             match &mut msg {
-                FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
+                FromContent::Navigate { request, .. } | FromContent::OpenTab(request) | FromContent::NavigateTop(request) => {
                     let mut rebuilt = match &entry.embedded {
                         Some(_) => lock(&entry.document).rebuild_frame(request, &scope),
                         None => lock(&entry.document).rebuild(request, &scope),

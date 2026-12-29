@@ -1944,6 +1944,7 @@ impl Encode for FromContent {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => unreachable!("browser-only answer"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
+            FromContent::NavigateTop(request) => { w.tag(49); request.encode(w); }
             FromContent::Redirected { load, url, referrer_policy } => { w.tag(41); load.encode(w); url.encode(w); referrer_policy.encode(w); }
             FromContent::NoDocument { load } => { w.tag(42); load.encode(w); }
             FromContent::LoadSeen(n) => { w.tag(47); n.encode(w); }
@@ -2086,6 +2087,7 @@ impl FromContent {
             42 => FromContent::NoDocument { load: u32::decode(r)? },
             47 => FromContent::LoadSeen(u32::decode(r)?),
             48 => FromContent::FormState(Vec::decode(r)?),
+            49 => FromContent::NavigateTop(Request::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2186,7 +2188,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
-            F::FormState(_) => 48,
+            F::FormState(_) => 48, F::NavigateTop(_) => 49,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) | F::NetworkAccess(_) => unreachable!("not a protocol variant"),
         }
@@ -2424,6 +2426,7 @@ mod tests {
             F::VisualTo { x: 12.5, y: 300.0 },
             F::LoadSeen(3),
             F::FormState(saved_controls()),
+            F::NavigateTop(request()),
         ]
     }
 
@@ -2651,7 +2654,7 @@ mod tests {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
         assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49]).collect::<Vec<_>>());
     }
 
     #[test]
