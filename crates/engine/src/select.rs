@@ -27,7 +27,11 @@ pub struct TextRun {
 
 /// The visible text of a line.
 pub(crate) fn line_runs(line: &rabbithole_layout::LineBox) -> impl Iterator<Item = TextRun> + '_ {
-    line.fragments.iter().filter_map(|f| match &f.kind {
+    line.fragments.iter().filter_map(run_of)
+}
+
+fn run_of(f: &rabbithole_layout::tree::Fragment) -> Option<TextRun> {
+    match &f.kind {
         FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden: false, src, .. } if !text.is_empty() => Some(TextRun {
             rect: f.rect,
             baseline: f.baseline,
@@ -41,7 +45,7 @@ pub(crate) fn line_runs(line: &rabbithole_layout::LineBox) -> impl Iterator<Item
             frag: f as *const rabbithole_layout::tree::Fragment as usize,
         }),
         _ => None,
-    })
+    }
 }
 
 fn collect_runs(b: &LayoutBox, out: &mut Vec<TextRun>) {
@@ -198,7 +202,9 @@ impl Page {
     /// Caret x position for a byte offset in the control's value (relative
     /// to its border box), using the control's first text run.
     pub fn caret_x(&self, fonts: &FontContext, control: NodeId, byte_idx: usize) -> Option<f32> {
-        let run = self.text_runs().into_iter().find(|r| r.node == Some(control))?;
+        let mut runs = Vec::new();
+        collect_runs(self.layout.box_of(&self.doc, control)?, &mut runs);
+        let run = runs.into_iter().find(|r| r.node == Some(control))?;
         let bx = self.rect_of(control)?.x;
         let display_idx = if crate::forms::control_kind(&self.doc, control) == crate::forms::ControlKind::Password {
             // Layout masks each source character with a bullet. Source byte
@@ -445,21 +451,39 @@ impl Page {
         out
     }
 
+    /// What shows of the text `node`, with the source offsets of each run.
+    fn node_runs(&self, node: NodeId) -> Vec<(TextRun, Vec<u32>)> {
+        let (found, looked) = rabbithole_layout::selection::node_fragments(&self.layout, &self.doc, node);
+        self.incr.caret_looks.set(self.incr.caret_looks.get() + looked as u64);
+        #[cfg(debug_assertions)]
+        {
+            let all = rabbithole_layout::selection::fragment_sources(&self.layout.root, &self.doc, &|n| n == node);
+            let same = all.len() == found.len() && found.iter().all(|(f, offs)| all.get(&(*f as *const rabbithole_layout::tree::Fragment as usize)) == Some(offs));
+            debug_assert!(same, "the text of node {node} is laid out in other boxes too");
+        }
+        found.into_iter().filter_map(|(f, offs)| Some((run_of(f)?, offs))).collect()
+    }
+
     /// The caret at `point`, next to a character of its text that shows.
     pub(crate) fn point_box(&self, point: BoundaryPoint) -> Option<Rect> {
-        let runs: Vec<TextRun> = self.text_runs().into_iter().filter(|r| r.src == Some(point.node)).collect();
-        if runs.is_empty() {
-            return None;
-        }
-        let sources = rabbithole_layout::selection::fragment_sources(&self.layout.root, &self.doc, &|n| n == point.node);
+        let runs = self.node_runs(point.node);
         let at = point.offset as u32;
-        let side = |from: u32, to: u32, end: bool| runs.iter().find_map(|run| {
-            let (a, b) = rabbithole_layout::selection::selected_bytes(&run.text, sources.get(&run.frag)?, from, to)?;
+        let side = |from: u32, to: u32, end: bool| runs.iter().find_map(|(run, offs)| {
+            let (a, b) = rabbithole_layout::selection::selected_bytes(&run.text, offs, from, to)?;
             Some(Rect::new(run.rect.x + x_at(&self.fonts, run, if end { b } else { a }), run.rect.y, 1.0, run.rect.h))
         });
         // (Behind the character before it, so that it stays on the line typed on.)
-        let last = |run: &TextRun| Rect::new(run.rect.right(), run.rect.y, 1.0, run.rect.h);
+        let last = |(run, _): &(TextRun, Vec<u32>)| Rect::new(run.rect.right(), run.rect.y, 1.0, run.rect.h);
         at.checked_sub(1).and_then(|before| side(before, at, true)).or_else(|| side(at, at + 1, false)).or_else(|| runs.last().map(last))
+    }
+
+    /// The boxes of the text of `node` from `start` to `end`, one to a run.
+    pub(crate) fn text_boxes(&self, node: NodeId, start: usize, end: usize) -> Vec<Rect> {
+        self.node_runs(node).iter().filter_map(|(run, offs)| {
+            let (a, b) = rabbithole_layout::selection::selected_bytes(&run.text, offs, start as u32, end as u32)?;
+            let (x0, x1) = (x_at(&self.fonts, run, a), x_at(&self.fonts, run, b));
+            Some(Rect::new(run.rect.x + x0, run.rect.y, x1 - x0, run.rect.h))
+        }).collect()
     }
 
     /// The selection as text (what a copy puts on the clipboard): selected

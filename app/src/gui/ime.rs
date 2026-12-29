@@ -36,7 +36,7 @@ pub(super) struct Ime {
     session: u64,
     target: Option<Target>,
     /// In a field of the browser: the composed bytes, and the edits made.
-    composed: Option<(usize, usize)>,
+    pub(super) composed: Option<(usize, usize)>,
     n: u32,
     pub(super) shown: bool,
     /// The press the keyboard came up for.

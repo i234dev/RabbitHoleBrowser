@@ -413,6 +413,8 @@ pub(crate) struct PaintStats {
     pub props_ticks: u64,
     pub props_unchanged: u64,
     pub raster_ticks: u64,
+    /// Pieces of text looked at to place the caret of an editable element.
+    pub caret_looks: u64,
 }
 
 /// What a tick may follow with new layer properties: the last frame sent
@@ -4657,6 +4659,7 @@ impl Worker {
             self.numbers.settle(t);
         }
         let page = self.page.as_mut().expect("page");
+        self.paint_stats.caret_looks = page.incr.caret_looks.get();
         self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
         #[cfg(test)]
         {
@@ -4808,6 +4811,9 @@ impl Worker {
         if self.edit.is_none() {
             if let Some((node, caret)) = self.engine.text_caret(page) { add(Some(node), Some(caret)); }
         }
+        if let Some(marks) = self.engine.field_marks(page) {
+            for r in marks.composed { add(Some(marks.node), Some(r)); }
+        }
         let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page);
         add(ring, ring.and_then(|n| page.rect_of(n)));
         if !self.find.query.is_empty() {
@@ -4879,6 +4885,11 @@ impl Worker {
         if let Some(n) = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page) {
             if let Some(r) = page.rect_of(n).and_then(|r| place(Some(n), r)) {
                 canvas.stroke_rect(Rect::new(r.x - 2.0 * line, r.y - 2.0 * line, r.w + 4.0 * line, r.h + 4.0 * line), [2.0 * line; 4], [ACCENT; 4], [0; 4], 3.0 * line);
+            }
+        }
+        if let Some(marks) = self.engine.field_marks(page) {
+            for r in marks.composed {
+                if let Some(r) = place(Some(marks.node), r) { canvas.fill_rect(r, marks.color); }
             }
         }
         // The caret of an editable element, or of a field in a frame.

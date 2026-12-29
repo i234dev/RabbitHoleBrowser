@@ -228,6 +228,7 @@ impl Worker {
         if let Some((_, r)) = self.engine.text_caret(page).filter(|_| self.edit.is_none()) {
             rects.push(r);
         }
+        rects.extend(self.engine.field_marks(page).into_iter().flat_map(|marks| marks.composed));
         if !self.find.query.is_empty() {
             self.find.current.hash(&mut h);
             rects.extend(&self.find.matches);

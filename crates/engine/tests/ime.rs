@@ -205,3 +205,48 @@ fn the_keyboard_is_told_what_the_field_takes() {
     e.ime_edit(&mut p, &ImeEdit::NextField);
     assert_eq!(eval(&e, &mut p, "document.activeElement.id"), "p");
 }
+
+#[test]
+fn the_caret_is_found_in_the_lines_of_its_text() {
+    // (Debug builds compare what is found with a look through the whole layout.)
+    for (html, at) in [
+        ("<div id=c contenteditable>ab <b>cd <i id=t>ef gh</i></b> ij</div>", "t.firstChild,2"),
+        ("<div id=c contenteditable><style>p::first-letter{font-size:40px}</style><p id=t>first letter</p></div>", "t.firstChild,3"),
+        ("<div id=c contenteditable style='columns:2;height:40px;font:16px/20px sans-serif'><p id=t>one<br>two<br>three<br>four</p></div>", "t.lastChild,2"),
+        ("<div id=c contenteditable><span id=t>out<div>in</div>after</span></div>", "t.lastChild,2"),
+        ("<div id=c contenteditable>x<table><tr><td id=t>cell</table></div>", "t.firstChild,2"),
+        ("<div id=c contenteditable style='display:flex'><i style='display:contents' id=t>item</i></div>", "t.firstChild,2"),
+    ] {
+        let (e, mut p) = open(html);
+        eval(&e, &mut p, &format!("c.focus();getSelection().collapse({at})"));
+        let caret = e.text_caret(&p).expect(html).1;
+        eval(&e, &mut p, &format!("window.r=document.createRange();r.setStart({at}-1);r.setEnd({at});window.q=r.getBoundingClientRect()"));
+        let right: f32 = eval(&e, &mut p, "q.right").parse().unwrap();
+        let top: f32 = eval(&e, &mut p, "q.top").parse().unwrap();
+        assert!((caret.x - right).abs() < 1.0 && (caret.y - top).abs() < 1.0, "{html}: {caret:?}, not {right},{top}");
+        // Known until something moves it.
+        let looks = p.incr.caret_looks.get();
+        for _ in 0..5 { e.text_caret(&p); }
+        assert_eq!(p.incr.caret_looks.get(), looks);
+        eval(&e, &mut p, "c.style.position='relative';c.style.left='50px'");
+        assert!((e.text_caret(&p).unwrap().1.x - caret.x - 50.0).abs() < 1.0, "{html}: it moves with the page");
+    }
+}
+
+#[test]
+fn the_word_being_composed_is_underlined() {
+    for field in ["<input id=i style='font:16px/20px monospace'>", "<textarea id=i style='font:16px/20px monospace'></textarea>", "<div id=i contenteditable style='font:16px/20px monospace'></div>",
+        "<iframe id=f srcdoc=\"<body style='margin:30px'><input id=i style='font:16px/20px monospace'>\"></iframe><script>onload=()=>{window.i=f.contentWindow.i}</script>"] {
+        let (e, mut p) = open(field);
+        eval(&e, &mut p, "i.focus()");
+        commit(&e, &mut p, "ab ");
+        assert!(e.field_marks(&p).unwrap().composed.is_empty());
+        compose(&e, &mut p, "word");
+        let marks = e.field_marks(&p).unwrap();
+        let ([line], Some(caret)) = (&marks.composed[..], marks.caret) else { panic!("{field}: {marks:?}") };
+        assert!((line.right() - caret.x).abs() < 3.0 && line.w > 30.0 && line.w < 45.0, "{field}: {marks:?}");
+        assert!(line.y > caret.y && line.y <= caret.bottom() + 1.0, "{field}: {marks:?}");
+        e.ime_edit(&mut p, &ImeEdit::Finish);
+        assert!(e.field_marks(&p).unwrap().composed.is_empty());
+    }
+}

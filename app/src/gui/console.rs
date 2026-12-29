@@ -288,7 +288,7 @@ impl App {
         // Input line.
         let focused = self.ui_focus == UiFocus::Console && selected.is_none();
         let (text, caret, sel) = self.tab().map(|t| (t.console_input.text.clone(), t.console_input.caret, t.console_input.selection())).unwrap_or_default();
-        let view = FieldView::new(input, &text, caret, if focused { sel } else { None }, focused, "Evaluate JavaScript in this page…");
+        let view = FieldView { composed: self.composed_in(UiFocus::Console), ..FieldView::new(input, &text, caret, if focused { sel } else { None }, focused, "Evaluate JavaScript in this page…") };
         draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
     }
 

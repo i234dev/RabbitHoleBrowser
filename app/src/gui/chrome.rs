@@ -948,11 +948,13 @@ pub struct FieldView<'a> {
     pub placeholder: &'a str,
     /// Unfocused URL display: dim everything but this byte range (host).
     pub emphasis: Option<(usize, usize)>,
+    /// The bytes an on-screen keyboard is composing: underlined.
+    pub composed: Option<(usize, usize)>,
 }
 
 impl<'a> FieldView<'a> {
     pub fn new(rect: Rect, text: &'a str, caret: usize, selection: Option<(usize, usize)>, focused: bool, placeholder: &'a str) -> FieldView<'a> {
-        FieldView { rect, text_rect: None, text, caret, selection, focused, placeholder, emphasis: None }
+        FieldView { rect, text_rect: None, text, caret, selection, focused, placeholder, emphasis: None, composed: None }
     }
 }
 
@@ -1012,6 +1014,11 @@ pub fn draw_field(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32
         canvas.draw_text(fonts, font, size, &v.text[b..], x, baseline, p.text_muted);
     } else {
         canvas.draw_text(fonts, font, size, v.text, inner.x - shift, baseline, p.text);
+    }
+    if let Some((a, b)) = v.composed.filter(|&(a, b)| v.focused && a < b && v.text.get(a..b).is_some()) {
+        let (x0, x1) = (fonts.measure(font, size, &v.text[..a]), fonts.measure(font, size, &v.text[..b]));
+        let line = s.round().max(1.0);
+        canvas.fill_rect(Rect::new(inner.x - shift + x0 + line, baseline + m.descent - line, (x1 - x0 - 2.0 * line).max(line), line), p.text);
     }
     if v.focused && v.selection.is_none() {
         canvas.fill_rect(Rect::new(inner.x - shift + caret_x, baseline - m.ascent, 1.0_f32.max(s.round()), m.ascent + m.descent), p.text);
