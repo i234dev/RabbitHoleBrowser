@@ -19,8 +19,10 @@ jobs:
       matrix:
         # split_jit: the tests with the JIT run in the job test-jit and are
         # compared in compare-modes, so that no job comes near its time limit.
+        # Keep each split OS in both matrices below. Its tests-on logs
+        # travel in validation-jit and the release artifacts stay here.
         include:
-          - { os: ubuntu-latest, split_jit: false }
+          - { os: ubuntu-latest, split_jit: true }
           - { os: macos-latest, split_jit: true }
           - { os: windows-latest, split_jit: true }
     steps:
@@ -143,12 +145,12 @@ jobs:
 
   test-jit:
     name: Test baseline JIT (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -159,6 +161,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Linux build deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
       - name: Test baseline JIT with incremental GC stress
         shell: bash
         env:
@@ -186,7 +191,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
