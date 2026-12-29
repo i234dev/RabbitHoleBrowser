@@ -3191,6 +3191,10 @@ pub struct Engine {
     /// a frame that goes to one keeps its document, and the request comes out
     /// with the new windows.
     pub app_links: bool,
+    /// The color of the caret this engine draws in the picture of the child
+    /// frame that has the keyboard (`None`: it draws none). The embedder draws
+    /// that of the root document ([`Engine::root_marks`]).
+    pub frame_caret: Option<Color>,
     /// The root document lies in a frame of a page elsewhere, which says what
     /// it is seen on, with or without a parent set by `set_remote_parent`.
     pub embedded: bool,
@@ -3532,6 +3536,7 @@ impl Engine {
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
             app_links: false,
+            frame_caret: None,
             embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
@@ -3569,6 +3574,7 @@ impl Engine {
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
             app_links: false,
+            frame_caret: None,
             embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),

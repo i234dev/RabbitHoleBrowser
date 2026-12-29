@@ -605,6 +605,7 @@ impl Engine {
             self.take_canvases(page, all_canvases);
         }
         self.check_backdrops(page);
+        self.check_frame_marks(page);
         if crate::frames::frames_unpainted(page) {
             self.raster_frames(page, false);
         }

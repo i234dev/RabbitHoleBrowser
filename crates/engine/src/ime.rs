@@ -428,6 +428,19 @@ impl Engine {
         Some(FieldMarks { node, caret: marks.caret.and_then(place), composed: marks.composed.into_iter().filter_map(place).collect(), ..marks })
     }
 
+    /// The marks of a field of `page` itself, not of one in a frame of it.
+    pub(crate) fn own_field_marks(&self, page: &Page) -> Option<FieldMarks> {
+        if self.keyboard_frame(page).is_some() { return None; }
+        page.own_marks()
+    }
+
+    /// The marks the embedder draws over `page`: all, or those the engine does
+    /// not draw itself (see [`Engine::frame_caret`]). `None` when none shows.
+    pub fn root_marks(&self, page: &Page) -> Option<FieldMarks> {
+        let marks = if self.frame_caret.is_some() { self.own_field_marks(page) } else { self.field_marks(page) };
+        marks.filter(|m| m.caret.is_some() || !m.composed.is_empty())
+    }
+
     /// Its caret, and the field or the frame of `page` it is in.
     pub fn text_caret(&self, page: &Page) -> Option<(NodeId, Rect)> {
         self.field_marks(page).and_then(|marks| Some((marks.node, marks.caret?)))

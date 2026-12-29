@@ -225,10 +225,10 @@ impl Worker {
         if let Some(e) = &self.edit {
             (e.buf.caret, e.buf.selection()).hash(&mut h);
         }
-        if let Some((_, r)) = self.engine.text_caret(page).filter(|_| self.edit.is_none()) {
-            rects.push(r);
+        if let Some(marks) = self.engine.root_marks(page) {
+            rects.extend(marks.caret.filter(|_| self.edit.is_none()));
+            rects.extend(marks.composed);
         }
-        rects.extend(self.engine.field_marks(page).into_iter().flat_map(|marks| marks.composed));
         if !self.find.query.is_empty() {
             self.find.current.hash(&mut h);
             rects.extend(&self.find.matches);

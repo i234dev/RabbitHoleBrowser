@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::field_menu::{FieldEdit, FieldMenu, MenuField};
-use rabbithole_engine::ime::ImeEdit;
+use rabbithole_engine::ime::{FieldMarks, ImeEdit};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
@@ -433,6 +433,7 @@ struct AnimFollow {
     scale: f32,
     size: (u32, u32),
     remote_revision: u64,
+    marks: Option<FieldMarks>,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -549,6 +550,8 @@ struct ShownFrom {
     buttons: Arc<Vec<(Rect, bool)>>,
     /// [`rabbithole_engine::IncrementalState::generation`] the last three were read at.
     generation: u64,
+    /// The caret drawn over the page.
+    marks: Option<FieldMarks>,
 }
 
 /// What the last frame covered.
@@ -851,6 +854,7 @@ impl Worker {
         // engine's own image tests switch it on where they need it.
         engine.loader.defer_offscreen_images = false;
         engine.app_links = crate::gui::app_links::ON;
+        engine.frame_caret = Some(TEXT);
         // A counter of its own: the menu shows what this tab blocked.
         engine.loader.fetcher.blocked_requests = Arc::new(AtomicU64::new(0));
         // Progressive loading: paint before images and scripts arrive.
@@ -3311,7 +3315,7 @@ impl Worker {
         let Some(page) = self.page.as_mut() else { return Self::follow_refused(self.tab_id, 99) };
         let same_view = self.scroll == fol.scroll && (self.view.scale - fol.scale).abs() < 1e-4 && (self.view.width, self.view.height) == (fol.size.0, fol.size.1)
             && self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty();
-        if !same_view || Self::ring_node(self.focus, None, page).is_some() || self.engine.text_caret(page).is_some() {
+        if !same_view || Self::ring_node(self.focus, None, page).is_some() || self.engine.root_marks(page) != fol.marks {
             return Self::follow_refused(self.tab_id, 2);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -3384,8 +3388,8 @@ impl Worker {
             return false;
         }
         let Some(page) = self.page.as_mut() else { return false };
-        if self.engine.text_caret(page).is_some() { return false; }
         let Some(was) = self.shown_from.as_mut() else { return false };
+        if self.engine.root_marks(page) != was.marks { return false; }
         let vp = self.view.viewport;
         if was.size != (self.view.width, self.view.height) || was.viewport != (vp.width, vp.height) || was.scale != self.view.scale
             || was.scroll != self.scroll || was.margins != margins || was.scroll_dir != dir || was.fonts != page.fonts.selection_generation()
@@ -3845,8 +3849,13 @@ impl Worker {
         // Nothing is painted over the page's pixels but layers (the UI's
         // highlights, rings and carets are layers with a plan; without one,
         // only an idle overlay set leaves the pixels alone).
-        let overlays_idle = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
-            && Self::ring_node(self.focus, None, page).is_none() && self.engine.text_caret(page).is_none();
+        let only_marks = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
+            && Self::ring_node(self.focus, None, page).is_none();
+        let marks = if only_marks { self.engine.root_marks(page) } else { None };
+        // (A caret above or below all that is painted draws nothing.)
+        let reach = (sy - (margins_now.0 + 1.0) * vp.height, sy + (margins_now.1 + 2.0) * vp.height);
+        let overlays_idle = only_marks && marks.as_ref().is_none_or(|m| !in_fixed(page, m.node)
+            && m.caret.iter().chain(&m.composed).all(|r| r.bottom() < reach.0 || r.y > reach.1));
         // The base goes out as tiles, not composited into a canvas: nothing
         // below draws over them, and a backdrop layer takes only its own rows from them.
         // Android merges the rows of content above sticky boxes into the base's pixels, which
@@ -4740,7 +4749,7 @@ impl Worker {
             }
         }
         self.last_sent = Some(sig);
-        self.shown_from = (overlays_idle && !self.fast_images_active && frame.video.is_empty() && frame.raster_timing.is_none()).then(|| ShownFrom {
+        self.shown_from = (only_marks && !self.fast_images_active && frame.video.is_empty() && frame.raster_timing.is_none()).then(|| ShownFrom {
             size: (self.view.width, self.view.height),
             viewport: (vp.width, vp.height),
             scale: s,
@@ -4756,6 +4765,7 @@ impl Worker {
             containers: frame.scroll_containers.clone(),
             buttons: frame.blocked_buttons.clone(),
             generation: page.incr.generation(),
+            marks: marks.clone(),
         });
         // A frame whose animated layers a compositor moves: later ticks may follow it with properties alone.
         self.anim_follow = None;
@@ -4766,7 +4776,7 @@ impl Worker {
             let layers: Vec<(u16, usize)> = frames.iter().enumerate().filter_map(|(i, f)| f.animated.map(|n| (i as u16 + 1, n))).collect();
             let props: Vec<super::tiles::LayerProps> = layers.iter().filter_map(|(id, _)| t.tree.layers.get(*id as usize).and_then(|l| l.props)).collect();
             if !layers.is_empty() && props.len() == layers.len() {
-                self.anim_follow = Some(AnimFollow { seq: frame.seq, layers, props, scroll: (sx, sy), scale: s, size: (self.view.width, self.view.height), remote_revision: frame_remote_revision(&frame) });
+                self.anim_follow = Some(AnimFollow { seq: frame.seq, layers, props, scroll: (sx, sy), scale: s, size: (self.view.width, self.view.height), remote_revision: frame_remote_revision(&frame), marks });
             }
         }
         tiled::note_still(self.tab_id, false);
@@ -4827,9 +4837,9 @@ impl Worker {
         add(self.inspect, self.inspect.and_then(|n| page.rect_of(n)));
         add(self.edit.as_ref().map(|e| e.node), self.edit.as_ref().and_then(|e| page.rect_of(e.node)));
         if self.edit.is_none() {
-            if let Some((node, caret)) = self.engine.text_caret(page) { add(Some(node), Some(caret)); }
+            if let Some(m) = self.engine.root_marks(page) { add(Some(m.node), m.caret); }
         }
-        if let Some(marks) = self.engine.field_marks(page) {
+        if let Some(marks) = self.engine.root_marks(page) {
             for r in marks.composed { add(Some(marks.node), Some(r)); }
         }
         let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page);
@@ -4905,14 +4915,14 @@ impl Worker {
                 canvas.stroke_rect(Rect::new(r.x - 2.0 * line, r.y - 2.0 * line, r.w + 4.0 * line, r.h + 4.0 * line), [2.0 * line; 4], [ACCENT; 4], [0; 4], 3.0 * line);
             }
         }
-        if let Some(marks) = self.engine.field_marks(page) {
+        if let Some(marks) = self.engine.root_marks(page) {
             for r in marks.composed {
                 if let Some(r) = place(Some(marks.node), r) { canvas.fill_rect(r, marks.color); }
             }
         }
         // The caret of an editable element, or of a field in a frame.
         if self.edit.is_none() {
-            if let Some(c) = self.engine.text_caret(page).and_then(|(node, c)| place(Some(node), c)) {
+            if let Some(c) = self.engine.root_marks(page).and_then(|m| place(Some(m.node), m.caret?)) {
                 canvas.fill_rect(Rect { w: s.max(1.0), ..c }, TEXT);
             }
         }

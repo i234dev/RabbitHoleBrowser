@@ -437,6 +437,40 @@ fn paint_clear_regions(child: &Page, list: &rabbithole_layout::DisplayList, scal
     }
 }
 
+/// A rectangle of one color drawn over the raster of a frame (left, top,
+/// right and bottom, in its pixels).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FrameMark {
+    area: (u32, u32, u32, u32),
+    color: Color,
+}
+
+impl FrameMark {
+    fn rect(&self) -> Rect {
+        let (x0, y0, x1, y1) = self.area;
+        Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32)
+    }
+}
+
+/// Draw `marks` over the straight-alpha pixels of a picture `width` wide.
+fn draw_marks(marks: &[FrameMark], rgba: &mut [u8], width: u32) {
+    for FrameMark { area: (x0, y0, x1, y1), color } in marks {
+        let a = color.a as u32;
+        if a == 0 { continue; }
+        for y in *y0..*y1 {
+            let row = (y * width) as usize * 4;
+            for px in rgba[row + *x0 as usize * 4..row + *x1 as usize * 4].chunks_exact_mut(4) {
+                let under = px[3] as u32 * (255 - a) / 255;
+                let all = a + under;
+                for (p, c) in px.iter_mut().zip([color.r, color.g, color.b]) {
+                    *p = ((c as u32 * a + *p as u32 * under + all / 2) / all) as u8;
+                }
+                px[3] = all as u8;
+            }
+        }
+    }
+}
+
 /// Whole pixels covering each region of `damage` in a picture of this size
 /// (as `repaint_regions` paints them): [x0, x1) × [y0, y1).
 fn damage_pixels(damage: &[Rect], (pw, ph): (u32, u32)) -> Vec<(u32, u32, u32, u32)> {
@@ -593,6 +627,8 @@ pub struct ChildFrame {
     /// The child painted at device scale 1, kept to repaint only what
     /// changed (like the top-level page) instead of everything.
     canvas: Option<Canvas>,
+    /// The caret and the like drawn on `image` (never on `canvas`).
+    marks: Vec<FrameMark>,
     /// Where the owner draws `image` (see [`Page::frame_plane_candidates`]).
     plane: Option<FramePlane>,
     /// An auxiliary browsing context (a popup from `window.open`). Its
@@ -1970,7 +2006,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, plane: None, implied_fullscreen: false, popup: false });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, marks: Vec::new(), plane: None, implied_fullscreen: false, popup: false });
                     if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
                         page.doc.track_frame_owner(node);
                     }
@@ -2444,7 +2480,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, plane: None, implied_fullscreen: false, popup });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, marks: Vec::new(), plane: None, implied_fullscreen: false, popup });
         if !popup {
             page.doc.track_frame_owner(node);
         }
@@ -2544,6 +2580,7 @@ impl Engine {
     /// natural size is what the box was sized from).
     pub(crate) fn raster_frames(&self, page: &mut Page, only_new: bool) {
         let mut need_display_list = false;
+        let writing = self.frame_caret.and_then(|_| self.keyboard_frame(page));
         for i in 0..page.frames.children.len() {
             let c = &mut page.frames.children[i];
             if c.script_only || c.popup {
@@ -2570,7 +2607,9 @@ impl Engine {
             let list = (!page.incr.clear_frames_only).then_some(&page.display_list);
             let backdrop = Backdrop::of(page.styles.get(c.node), child, c.image.as_ref(), list, self.device_pixel_ratio);
             if std::mem::replace(&mut c.backdrop, backdrop) != backdrop { c.canvas = None; }
-            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural, backdrop);
+            let marks = if writing == Some(c.node) { self.marks_on_frame(child, c.size) } else { Vec::new() };
+            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural, backdrop, (&c.marks, &marks));
+            c.marks = marks;
             if raster.is_some() && backdrop == Backdrop::Clear { page.incr.clear_frame_rasters += 1; }
             // A new video picture in the frame is a video update of this
             // page too (paint statistics, video-only damage).
@@ -2632,8 +2671,10 @@ impl Engine {
     /// canvas, repainting only the regions whose display items changed
     /// since the last paint (the same pixels as a full repaint). `old`,
     /// the previous raster, gives the pixels outside those regions; None
-    /// when nothing changed and `old` can stay.
-    fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32), backdrop: Backdrop) -> Option<Image> {
+    /// when nothing changed and `old` can stay. `marks`: those drawn on
+    /// `old`, and those to draw now.
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32), backdrop: Backdrop, marks: (&[FrameMark], &[FrameMark])) -> Option<Image> {
         let scale = self.device_pixel_ratio.max(1.0);
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
@@ -2648,7 +2689,17 @@ impl Engine {
             Backdrop::Solid(color) | Backdrop::Rimmed(color) => (color, false),
             Backdrop::Clear => (Color::WHITE, true),
         };
-        let damage = self.render_damage_scaled_over(child, canvas, scale, color);
+        let mut damage = self.render_damage_scaled_over(child, canvas, scale, color);
+        // The canvas has no marks: where they change, or something under them does, their
+        // places are taken from it and they are drawn again.
+        let (before, marks) = marks;
+        let redraw = before != marks || marks.iter().map(|m| m.rect()).any(|m| {
+            let around = Rect::new(m.x - 1.0, m.y - 1.0, m.w + 2.0, m.h + 2.0);
+            damage.iter().any(|d| !d.intersect(&around).is_empty())
+        });
+        if redraw {
+            damage.extend(before.iter().chain(marks).map(|m| m.rect()));
+        }
         // The previous raster holds this canvas' pixels before the repaint.
         let old = old.filter(|o| !fresh && o.width == pw && o.height == ph && o.anim.is_none() && o.vector.is_none());
         // The canvas has no transparency: a frame that shows the page under it
@@ -2674,9 +2725,10 @@ impl Engine {
                     paint_clear_regions(page, &page.display_list, scale, &edges, [&mut white, &mut black], rgba);
                     self.frame_black.replace(Some(black));
                 }
+                if whole || redraw { draw_marks(marks, rgba, pw); }
             });
         }
-        let image = self.frame_image(canvas, black.as_ref(), damage, old, natural, |_, _| {});
+        let image = self.frame_image(canvas, black.as_ref(), damage, old, natural, |rgba, whole| if whole || redraw { draw_marks(marks, rgba, pw); });
         if black.is_some() { self.frame_black.replace(black); }
         image
     }
@@ -2747,6 +2799,38 @@ impl Engine {
                 page.frames.children[i].unpainted = true;
             }
         }
+    }
+
+    /// The caret of a frame moves without a change of its document: such
+    /// frames are to be painted again, at the place of the caret alone.
+    pub(crate) fn check_frame_marks(&self, page: &mut Page) {
+        if self.frame_caret.is_none() || page.frames.children.is_empty() { return; }
+        let writing = self.keyboard_frame(page);
+        for c in &mut page.frames.children {
+            if c.script_only || c.popup { continue; }
+            let Some(child) = c.page.as_mut() else { continue };
+            self.check_frame_marks(child);
+            if c.unpainted || c.image.is_none() || (writing != Some(c.node) && c.marks.is_empty()) { continue; }
+            let now = if writing == Some(c.node) { self.marks_on_frame(child, c.size) } else { Vec::new() };
+            c.unpainted = now != c.marks;
+        }
+    }
+
+    /// The caret and the line under the composed word of `child`, the frame
+    /// that has the keyboard, in the pixels of its raster. A frame inside it
+    /// draws its own.
+    fn marks_on_frame(&self, child: &Page, size: (f32, f32)) -> Vec<FrameMark> {
+        let Some(ink) = self.frame_caret else { return Vec::new() };
+        let Some(marks) = self.own_field_marks(child) else { return Vec::new() };
+        let scale = self.device_pixel_ratio.max(1.0);
+        let (pw, ph) = ((size.0 * scale).ceil().clamp(1.0, MAX_RASTER), (size.1 * scale).ceil().clamp(1.0, MAX_RASTER));
+        let place = |r: Rect, color: Color| {
+            let (x, y) = (((r.x - child.page_scroll.0) * scale).round(), ((r.y - child.page_scroll.1) * scale).round());
+            let (right, bottom) = (x + (r.w * scale).round().max(1.0), y + (r.h * scale).round().max(1.0));
+            let area = (x.clamp(0.0, pw) as u32, y.clamp(0.0, ph) as u32, right.clamp(0.0, pw) as u32, bottom.clamp(0.0, ph) as u32);
+            (area.0 < area.2 && area.1 < area.3).then_some(FrameMark { area, color })
+        };
+        marks.composed.iter().filter_map(|&r| place(r, marks.color)).chain(marks.caret.and_then(|r| place(r, ink))).collect()
     }
 
     /// (old, new) images of the frames of `page` changed since they were
