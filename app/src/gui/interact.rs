@@ -1125,6 +1125,7 @@ impl App {
             Action::SelectOption(node, index) => self.send_active(ToContent::SelectOption { node, index }),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             Action::EmbeddedOption(target, index) => self.choose_embedded_option(target, index),
+            Action::EditField(owner, what) => self.edit_field(owner, what),
             Action::ToggleBookmark => self.toggle_bookmark(),
             Action::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
             Action::ToggleJavaScript => self.toggle_javascript(),

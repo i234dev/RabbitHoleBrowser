@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
+use rabbithole_engine::field_menu::{FieldEdit, FieldMenu, MenuField};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
@@ -201,6 +202,7 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::BlockAt { .. }
             | ToContent::Key(_)
             | ToContent::Text(_)
+            | ToContent::EditField(_)
     )
 }
 /// Pointer travel (device px) that turns a press into a drag.
@@ -707,6 +709,8 @@ struct Worker {
     frame_seq: u64,
     /// Play buttons of blocked videos listed in the last frame: (video, touch target in document px).
     blocked_buttons: Vec<(NodeId, Rect)>,
+    /// The field whose menu the UI shows.
+    menu_field: Option<MenuField>,
     painted: Option<Painted>,
     last_sent: Option<LastSent>,
     /// Set with `last_sent` when that frame showed the page alone (no highlight, caret or
@@ -926,6 +930,7 @@ impl Worker {
             dirty: false,
             frame_seq: 0,
             blocked_buttons: Vec::new(),
+            menu_field: None,
             painted: None,
             last_sent: None,
             shown_from: None,
@@ -1086,7 +1091,7 @@ impl Worker {
                     #[cfg(test)]
                     Inbox::Ui(ToContent::TestIdle { reply, timers }) => self.idle_waiters.push((reply, timers)),
                     Inbox::Ui(msg) => {
-                        if matches!(msg, ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::SelectOption { .. } | ToContent::Touch { .. }) {
+                        if matches!(msg, ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Touch { .. }) {
                             self.forms.input = true;
                         }
                         if is_user_input(&msg) {
@@ -1717,7 +1722,7 @@ impl Worker {
         if matches!(msg, ToContent::Scroll { .. } | ToContent::PointerMove { .. } | ToContent::PointerLeave { .. } | ToContent::PointerDown { .. }
             | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Touch { .. }
             | ToContent::TouchPointerCancel { .. } | ToContent::Key(_) | ToContent::Text(_)
-            | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::Resize(_) | ToContent::SetActive(_)
+            | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Resize(_) | ToContent::SetActive(_)
             | ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::TraverseSameDocument(_) | ToContent::Eval(_)) {
             self.quiet_paints = 0;
             if let Some(page) = self.page.as_mut() { page.anim.throttle_ms = 0.0; }
@@ -1937,6 +1942,7 @@ impl Worker {
                 self.dispatch_to(node, "input", input_init(None));
                 self.dispatch_to(node, "change", plain_init(false));
             }
+            ToContent::EditField(edit) => self.field_edit(edit),
             ToContent::CopySelection => {
                 let serial = self.engine.clipboard_serial();
                 let mods = Modifiers { ctrl: true, ..Default::default() };
@@ -5100,7 +5106,10 @@ impl Worker {
                 }
                 let image = node.and_then(|n| self.page.as_ref().and_then(|p| image_of(p, n)));
                 let has_selection = self.has_selection();
-                self.send(FromContent::ContextMenu { link, image, has_selection });
+                // A long press of a finger on a text field: its own menu.
+                let touch = self.page.as_ref().is_some_and(|p| p.pointer.touch_compat);
+                let field = if touch { self.press_field(x, y) } else { None };
+                self.send(FromContent::ContextMenu { link, image, has_selection, field });
             }
             return;
         }
@@ -5157,6 +5166,71 @@ impl Worker {
             self.dirty = true;
         }
         self.press = Some(Press { button, start: (x, y), control: None, dragged: false, click_count });
+    }
+
+    /// Focus the text field under a long press, and say what its menu offers.
+    fn press_field(&mut self, x: f32, y: f32) -> Option<FieldMenu> {
+        self.menu_field = None;
+        if let Some(control) = self.page.as_ref()?.text_control_at(x, y) {
+            let had_focus = self.edit.as_ref().map(|e| e.node) == Some(control);
+            if !had_focus {
+                self.begin_edit(control);
+            }
+            self.sync_edit_from_page();
+            let edit = self.edit.as_ref().filter(|e| e.node == control)?;
+            if !had_focus || edit.buf.selected_text().is_none() {
+                self.place_caret_from_click(control, (x + self.scroll.0, y + self.scroll.1), false);
+            }
+        } else {
+            let out = self.engine.press_field(self.page.as_mut()?, x, y)?;
+            self.apply_outcome(out);
+        }
+        self.dirty = true;
+        self.offer_field_menu()
+    }
+
+    fn offer_field_menu(&mut self) -> Option<FieldMenu> {
+        let (field, menu) = self.engine.field_menu(self.page.as_ref()?)?;
+        self.menu_field = Some(field);
+        Some(menu)
+    }
+
+    /// The user chose `edit` in the menu of a field. Another field, which a
+    /// script may have focused since, does not get it.
+    fn field_edit(&mut self, edit: FieldEdit) {
+        let Some(meant) = self.menu_field.take() else { return };
+        let now = self.page.as_ref().and_then(|p| self.engine.field_menu(p));
+        if !now.is_some_and(|(field, _)| field.is(&meant)) {
+            return;
+        }
+        let all = edit == FieldEdit::SelectAll;
+        if self.edit.is_some() {
+            let (key, clipboard) = match edit {
+                FieldEdit::Cut => ("x", None),
+                FieldEdit::Copy => ("c", None),
+                FieldEdit::Paste(text) => ("v", Some(text)),
+                FieldEdit::SelectAll => ("a", None),
+            };
+            let k = KeyInput { key: key.into(), mods: Modifiers { ctrl: true, ..Default::default() }, pressed: true, clipboard, ..Default::default() };
+            if all || !self.clipboard_default(&k) {
+                self.control_key(&k);
+            }
+        } else {
+            let serial = self.engine.clipboard_serial();
+            let Some(page) = self.page.as_mut() else { return };
+            let out = self.engine.field_edit(page, &edit);
+            if matches!(edit, FieldEdit::Cut | FieldEdit::Copy) {
+                if let Some(text) = self.engine.copied_text_since(serial) { self.send(FromContent::Clipboard(text)); }
+            }
+            self.apply_outcome(out);
+        }
+        self.dirty = true;
+        // The menu stays for what was selected.
+        if all {
+            if let Some(field) = self.offer_field_menu() {
+                self.send(FromContent::ContextMenu { link: None, image: None, has_selection: false, field: Some(field) });
+            }
+        }
     }
 
     fn pointer_up(&mut self, x: f32, y: f32, button: u8, mods: Modifiers, inside: bool) {
@@ -5511,24 +5585,8 @@ impl Worker {
 
     fn place_caret_from_click(&mut self, control: NodeId, doc: (f32, f32), extend: bool) {
         let Some(page) = self.page.as_ref() else { return };
-        let Some(rect) = page.rect_of(control) else { return };
-        let text = page.control_text(control);
-        let rel_x = doc.0 - rect.x;
-        let mut best = text.len();
-        let mut best_d = f32::MAX;
-        let area = page.control_kind(control) == ControlKind::TextArea;
-        if area {
-            best = page.textarea_index_at(&page.fonts, control, doc.0, doc.1);
-        }
-        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))).filter(|_| !area) {
-            if let Some(cx) = page.caret_x(&page.fonts, control, i) {
-                let d = (cx - rel_x).abs();
-                if d < best_d {
-                    best_d = d;
-                    best = i;
-                }
-            }
-        }
+        if page.rect_of(control).is_none() { return; }
+        let best = page.control_index_at(control, doc.0, doc.1);
         if let Some(edit) = self.edit.as_mut() {
             edit.buf.set_caret(best, extend);
         }
@@ -5631,17 +5689,8 @@ impl Worker {
         if self.page_key_event(k) {
             return;
         }
-        if (k.mods.ctrl || k.mods.meta) && !k.mods.alt && matches!(k.key.as_str(), "c" | "C" | "x" | "X" | "v" | "V") {
-            let serial = self.engine.clipboard_serial();
-            if let Some(out) = self.page.as_mut().and_then(|p| self.engine.clipboard_key_default(p, &k.key, k.mods, Some(k.clipboard.as_deref().unwrap_or("")))) {
-                if matches!(k.key.as_str(), "c" | "C" | "x" | "X") {
-                    if let Some(text) = self.engine.copied_text_since(serial) { self.send(FromContent::Clipboard(text)); }
-                }
-                self.apply_outcome(out);
-                self.sync_edit_from_page();
-                self.dirty = true;
-                return;
-            }
+        if (k.mods.ctrl || k.mods.meta) && !k.mods.alt && matches!(k.key.as_str(), "c" | "C" | "x" | "X" | "v" | "V") && self.clipboard_default(k) {
+            return;
         }
         if let Some(edit) = self.page.as_mut().and_then(|p| self.engine.editable_key_default(p, &k.key, k.mods)) {
             self.apply_outcome(edit);
@@ -5669,6 +5718,20 @@ impl Worker {
         } else {
             self.page_key(k);
         }
+    }
+
+    /// Copy, cut or paste as the document does it. False: it does not, and
+    /// a field edited here may.
+    fn clipboard_default(&mut self, k: &KeyInput) -> bool {
+        let serial = self.engine.clipboard_serial();
+        let Some(out) = self.page.as_mut().and_then(|p| self.engine.clipboard_key_default(p, &k.key, k.mods, Some(k.clipboard.as_deref().unwrap_or("")))) else { return false };
+        if matches!(k.key.as_str(), "c" | "C" | "x" | "X") {
+            if let Some(text) = self.engine.copied_text_since(serial) { self.send(FromContent::Clipboard(text)); }
+        }
+        self.apply_outcome(out);
+        self.sync_edit_from_page();
+        self.dirty = true;
+        true
     }
 
     fn control_key(&mut self, k: &KeyInput) {

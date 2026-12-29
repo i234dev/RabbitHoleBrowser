@@ -1026,3 +1026,135 @@ fn a_subframe_sees_no_pinch_zoom() {
     assert_eq!(eval(&e, &mut p, "frame.contentWindow.vv()"), "1,0,200,100");
     assert_eq!(eval(&e, &mut p, "visualViewport.scale"), "2");
 }
+
+/// Sliders at y 0, 40... or side by side, 216px of track with 8px in at each end.
+fn sliders(body: &str) -> (Engine, Page) {
+    let mut e = engine();
+    let p = load(&mut e, &format!("<style>input{{position:absolute;margin:0}}.h{{left:0;width:216px;height:20px}}.v{{top:0;width:20px;height:216px;writing-mode:vertical-lr}}</style>{body}\
+        <script>window.log=[];for(const n of document.querySelectorAll('input'))for(const t of ['input','change'])n.addEventListener(t,()=>log.push(t+':'+n.value));\
+        window.out=()=>log.splice(0).join(' ')</script>"));
+    (e, p)
+}
+
+const PAN_ACROSS: TouchAction = TouchAction(TouchAction::PAN_Y.0 | TouchAction::PINCH.0);
+const PAN_ALONG: TouchAction = TouchAction(TouchAction::PAN_X.0 | TouchAction::PINCH.0);
+
+#[test]
+fn a_finger_takes_the_thumb_of_a_slider_along() {
+    let (e, mut p) = sliders("<input class=h type=range id=r max=10 value=5>");
+    assert_eq!(start(&e, &mut p, 108.0, 10.0).touch_action, PAN_ACROSS);
+    assert_eq!(eval(&e, &mut p, "out()"), "");
+    // Too short a way to say where the finger goes.
+    mv(&e, &mut p, 113.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "out()"), "");
+    assert!(!mv(&e, &mut p, 148.0, 14.0).prevented);
+    mv(&e, &mut p, 149.0, 14.0);
+    // Once it holds the thumb it may leave the slider.
+    mv(&e, &mut p, 168.0, 90.0);
+    assert_eq!(eval(&e, &mut p, "out()"), "input:7 input:8");
+    end(&e, &mut p, 168.0, 90.0);
+    assert_eq!(eval(&e, &mut p, "out()"), "change:8");
+    // Back where it was: nothing changed.
+    start(&e, &mut p, 168.0, 10.0);
+    mv(&e, &mut p, 68.0, 10.0);
+    mv(&e, &mut p, 168.0, 10.0);
+    end(&e, &mut p, 168.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "out()"), "input:3 input:8");
+    // A tap goes on as a press.
+    start(&e, &mut p, 28.0, 10.0);
+    end(&e, &mut p, 28.0, 10.0);
+    compat_tap(&e, &mut p, 28.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "out()"), "input:1 change:1");
+}
+
+#[test]
+fn a_finger_across_a_slider_leaves_it_alone() {
+    let (e, mut p) = sliders("<input class=h type=range id=r max=10 value=5>");
+    start(&e, &mut p, 108.0, 10.0);
+    mv(&e, &mut p, 110.0, 30.0);
+    // (Also when it turns along the track later.)
+    mv(&e, &mut p, 190.0, 30.0);
+    end(&e, &mut p, 190.0, 30.0);
+    start(&e, &mut p, 108.0, 10.0);
+    mv(&e, &mut p, 110.0, 30.0);
+    e.touch_pointer_cancel(&mut p, 0, M);
+    e.touch(&mut p, TouchPhase::Move, 0, 190.0, 60.0, M, false);
+    end(&e, &mut p, 190.0, 60.0);
+    assert_eq!(eval(&e, &mut p, "out()+r.value"), "5");
+}
+
+#[test]
+fn an_upright_slider_and_one_from_right_to_left_follow_the_finger() {
+    let (e, mut p) = sliders("<input class=v type=range id=v style='left:0'><input class=v type=range id=u style='left:40px;direction:rtl'>\
+        <input class=h type=range dir=rtl style='left:100px'>");
+    for (x, value) in [(10.0, 75), (50.0, 25)] {
+        assert_eq!(start(&e, &mut p, x, 108.0).touch_action, PAN_ALONG);
+        mv(&e, &mut p, x + 3.0, 158.0);
+        end(&e, &mut p, x + 3.0, 158.0);
+        assert_eq!(eval(&e, &mut p, "out()"), format!("input:{value} change:{value}"), "at {x}");
+        start(&e, &mut p, x, 108.0);
+        mv(&e, &mut p, x + 30.0, 110.0);
+        end(&e, &mut p, x + 30.0, 110.0);
+        assert_eq!(eval(&e, &mut p, "out()"), "", "across, at {x}");
+    }
+    assert_eq!(start(&e, &mut p, 208.0, 10.0).touch_action, PAN_ACROSS);
+    mv(&e, &mut p, 258.0, 10.0);
+    end(&e, &mut p, 258.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "out()"), "input:25 change:25");
+}
+
+#[test]
+fn a_disabled_or_cancelled_slider_stays() {
+    let (e, mut p) = sliders("<input class=h type=range id=r><input class=h type=range id=off disabled style='top:40px'>");
+    assert_eq!(start(&e, &mut p, 108.0, 50.0).touch_action, TouchAction::AUTO);
+    mv(&e, &mut p, 168.0, 50.0);
+    end(&e, &mut p, 168.0, 50.0);
+    for event in ["touchstart", "touchmove"] {
+        eval(&e, &mut p, &format!("r.on{event}=null;r.ontouchstart=null;r.addEventListener('{event}',e=>e.preventDefault(),{{passive:false,once:true}})"));
+        start(&e, &mut p, 108.0, 10.0);
+        mv(&e, &mut p, 168.0, 10.0);
+        end(&e, &mut p, 168.0, 10.0);
+        assert_eq!(eval(&e, &mut p, "out()+r.value+off.value"), "5050", "{event}");
+    }
+    // Disabled, or taken out of the page, while the finger holds it.
+    eval(&e, &mut p, "r.addEventListener('input',()=>{r.disabled=true},{once:true})");
+    start(&e, &mut p, 108.0, 10.0);
+    mv(&e, &mut p, 158.0, 10.0);
+    mv(&e, &mut p, 188.0, 10.0);
+    end(&e, &mut p, 188.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "r.value"), "75");
+    eval(&e, &mut p, "r.disabled=false;out();r.addEventListener('input',()=>r.remove(),{once:true})");
+    start(&e, &mut p, 158.0, 10.0);
+    mv(&e, &mut p, 108.0, 10.0);
+    mv(&e, &mut p, 58.0, 10.0);
+    end(&e, &mut p, 58.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "out()"), "input:50");
+}
+
+#[test]
+fn a_slider_keeps_the_touch_action_of_the_page() {
+    let (e, mut p) = sliders("<div style='touch-action:none'><input class=h type=range id=r></div>");
+    assert!(e.uses_touch_action(&p));
+    assert_eq!(start(&e, &mut p, 108.0, 10.0).touch_action, TouchAction::NONE);
+    end(&e, &mut p, 108.0, 10.0);
+    let (e, p) = sliders("<input class=h type=range>");
+    assert!(e.uses_touch_action(&p));
+    let (e, p) = sliders("<input class=h>");
+    assert!(!e.uses_touch_action(&p));
+}
+
+#[test]
+fn a_slider_in_a_frame_follows_the_finger() {
+    let (e, mut p) = sliders("<iframe id=f style='position:absolute;left:100px;top:50px;border:0;width:300px;height:100px'\
+        srcdoc=\"<body style='margin:0'><input id=r type=range style='margin:0;display:block;width:216px;height:20px'><script>\
+        parent.seen=[];for(const t of ['input','change'])r.addEventListener(t,()=>parent.seen.push(t+':'+r.value))</script>\"></iframe>");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while p.frames_loading() && std::time::Instant::now() < deadline {
+        e.tick(&mut p);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(start(&e, &mut p, 208.0, 60.0).touch_action, PAN_ACROSS);
+    mv(&e, &mut p, 258.0, 60.0);
+    end(&e, &mut p, 258.0, 60.0);
+    assert_eq!(eval(&e, &mut p, "seen.join(' ')"), "input:75 change:75");
+}

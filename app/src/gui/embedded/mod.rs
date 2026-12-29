@@ -12,6 +12,7 @@ pub(super) mod sharp;
 mod view;
 
 pub(super) use controls::Select;
+pub(super) use input::FieldFrame;
 pub(super) use placeholder::Kind;
 use placeholder::{load_failure, Stopped};
 
@@ -1124,6 +1125,12 @@ impl Tree {
             FromContent::SelectDropdown { node, options, rect } if active => {
                 self.open_select(app, sender, node, options, rect);
             }
+            FromContent::ContextMenu { field: Some(menu), .. } if active => {
+                if let Some(frame) = self.take_field_menu(sender) { app.open_field_menu(menu, Some(frame)); }
+            }
+            FromContent::Clipboard(text) if active => {
+                if self.take_copy(sender) { app.clipboard_set(&text); }
+            }
             FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
                 if sites::same_document_url(doc.url.as_ref(), &url) { doc.url = Some(url); }
                 return;
@@ -1165,7 +1172,7 @@ impl Tree {
                 }
                 self.retry_one_blocked(app, idx);
             }
-            // No access to top-level actions, clipboard, dialogs, downloads,
+            // No access to top-level actions, the clipboard unasked, dialogs, downloads,
             // history, chrome, external intents or orientation control.
             _ => return,
         }

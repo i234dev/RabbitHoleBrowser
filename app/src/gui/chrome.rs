@@ -327,6 +327,8 @@ pub enum Action {
     SelectOption(NodeId, usize),
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     EmbeddedOption(super::embedded::Select, usize),
+    /// The menu of a text field of a page.
+    EditField(super::field_menu::FieldOwner, super::field_menu::FieldAction),
     ToggleBookmark,
     ToggleBookmarksBar,
     About,

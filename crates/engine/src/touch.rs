@@ -19,6 +19,7 @@ use rabbithole_layout::LayoutBox;
 use rabbithole_style::{ComputedStyle, Position};
 use rabbithole_script::{EventDetail, EventInit, PointerDetail, TouchDetail, TouchPoint};
 
+use crate::control_input::Slide;
 use crate::pointer::{chain, pointer_target, Modifiers};
 use crate::scripting::ScriptOutcome;
 use crate::{Engine, Page};
@@ -291,11 +292,23 @@ fn moves(s: &ComputedStyle) -> bool {
     s.has_transform() || s.position == Position::Sticky || s.animations.iter().any(|a| a.name != "none")
 }
 
+/// The `touch-action` of `node` alone, if it says anything. A slider leaves
+/// the browser only the pans across its track, as in other browsers.
+fn own_touch_action(page: &Page, node: NodeId) -> Option<TouchAction> {
+    let declared = page.styles.get(node)
+        .and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action"))
+        .map(TouchAction::parse);
+    let across = page.upright_slider(node)
+        .map(|tall| TouchAction(TouchAction::PINCH.0 | if tall { TouchAction::PAN_X.0 } else { TouchAction::PAN_Y.0 }));
+    match (declared, across) {
+        (Some(a), Some(b)) => Some(a & b),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The pans `node`'s own `touch-action` allows.
 fn declared_pans(page: &Page, node: NodeId) -> u8 {
-    page.styles.get(node)
-        .and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action"))
-        .map_or(PLACED, |v| TouchAction::parse(v).0 & PLACED)
+    own_touch_action(page, node).map_or(PLACED, |a| a.0 & PLACED)
 }
 
 struct AreaWalk<'a> {
@@ -463,7 +476,7 @@ fn areas_of(page: &Page, anywhere: bool, mut nodes: Vec<NodeId>, mut starts: Vec
     let root = [Some(Document::ROOT), doc.html_element(), doc.body()];
     let declared: Vec<NodeId> = if uses_touch_action_in(page) {
         page.styles.styles.iter().enumerate()
-            .filter(|(_, s)| s.as_ref().and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action")).is_some_and(|v| TouchAction::parse(v).0 & PLACED != PLACED))
+            .filter(|(n, s)| s.is_some() && declared_pans(page, *n) != PLACED)
             .map(|(n, _)| n).collect()
     } else {
         Vec::new()
@@ -550,6 +563,8 @@ pub(crate) struct TouchSeq {
     /// `pointerup` was dispatched: later pointer events report no buttons.
     released: bool,
     start_prevented: bool,
+    /// The finger went down on a slider.
+    slide: Option<Slide>,
     /// Element the touch pointer is over (boundary events).
     hover: Option<NodeId>,
     document: DocumentWeak,
@@ -633,8 +648,8 @@ pub(crate) fn effective_touch_action(page: &Page, node: NodeId) -> TouchAction {
     let mut action = TouchAction::AUTO;
     let mut cur = Some(node);
     while let Some(n) = cur {
-        if let Some(value) = page.styles.get(n).and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action")) {
-            action = action & TouchAction::parse(value);
+        if let Some(own) = own_touch_action(page, n) {
+            action = action & own;
             if action == TouchAction::NONE {
                 break;
             }
@@ -649,8 +664,8 @@ fn uses_touch_action_in(page: &Page) -> bool {
     let own = match page.pointer.touch_action_cache.get() {
         Some((g, v)) if g == generation => v,
         _ => {
-            let v = page.styles.styles.iter().flatten()
-                .any(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action").is_some());
+            let v = page.styles.styles.iter().enumerate()
+                .any(|(n, s)| s.as_ref().is_some_and(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action").is_some()) || page.is_slider(n));
             page.pointer.touch_action_cache.set(Some((generation, v)));
             v
         }
@@ -908,6 +923,7 @@ impl Engine {
                     pointer_cancelled: false,
                     released: false,
                     start_prevented: r.prevented,
+                    slide: None,
                     hover: None,
                     document: page.doc.weak_identity(),
                 });
@@ -934,6 +950,7 @@ impl Engine {
             pointer_cancelled: false,
             released: false,
             start_prevented: false,
+            slide: None,
             hover: None,
             document: document.clone(),
         };
@@ -959,8 +976,10 @@ impl Engine {
             return TouchResult { target: Some(target), touch_action, outcome: out, ..TouchResult::default() };
         }
         let prevented = self.dispatch_touch(page, &mut out, target, "touchstart", cancelable, &seq_point(id, target, x, y, true), m);
+        let slide = Some(target).filter(|_| !prevented && document.is_for(&page.doc)).and_then(|node| Slide::begin(page, node, (x, y)));
         if let Some(seq) = page.pointer.touch.finger_mut(ptr.pointer_id) {
             seq.start_prevented = prevented;
+            seq.slide = slide;
         }
         TouchResult { target: Some(target), prevented, touch_action, outcome: out }
     }
@@ -989,6 +1008,12 @@ impl Engine {
             }
         }
         let prevented = self.dispatch_touch(page, &mut out, seq.target, "touchmove", cancelable && !seq.pointer_cancelled, &seq_point(seq.id, seq.target, x, y, true), m);
+        if let Some(slide) = seq.slide.filter(|_| !prevented && !seq.pointer_cancelled && document.is_for(&page.doc)) {
+            let left = self.slide(page, &mut out, slide, x, y);
+            if left.is_none() {
+                if let Some(s) = page.pointer.touch.finger_mut(seq.pointer_id) { s.slide = None; }
+            }
+        }
         TouchResult { target: Some(seq.target), prevented, touch_action: seq.touch_action, outcome: out }
     }
 
@@ -1024,6 +1049,7 @@ impl Engine {
         let cancelable = !seq.pointer_cancelled;
         let prevented = self.dispatch_touch(page, &mut out, seq.target, "touchend", cancelable, &seq_point(seq.id, seq.target, x, y, false), m);
         let prevented = prevented && cancelable;
+        self.end_slide(page, &mut out, seq.pointer_id);
         if !nested && seq.primary {
             page.pointer.touch.swallow = u8::from(!seq.pointer_cancelled && (seq.start_prevented || prevented));
         }
@@ -1037,6 +1063,7 @@ impl Engine {
             self.cancel_touch_pointer(page, &mut out, seq.pointer_id, m);
         }
         if seq.document.is_for(&page.doc) {
+            self.end_slide(page, &mut out, seq.pointer_id);
             self.dispatch_touch(page, &mut out, seq.target, "touchcancel", false, &seq_point(seq.id, seq.target, x, y, false), m);
         }
         if !nested && seq.primary {
@@ -1044,6 +1071,14 @@ impl Engine {
         }
         lift(page, seq.id);
         TouchResult { target: Some(seq.target), touch_action: seq.touch_action, outcome: out, ..TouchResult::default() }
+    }
+
+    /// The finger no longer holds the slider it moved, if any (`change`).
+    fn end_slide(&self, page: &mut Page, out: &mut ScriptOutcome, pointer_id: i32) {
+        let slid = page.pointer.touch.finger_mut(pointer_id).and_then(|s| s.slide.take());
+        if slid.is_some_and(|s| s.holds(page)) {
+            self.slider_end(page, out);
+        }
     }
 
     /// `pointercancel`, `pointerout`, `pointerleave`, `lostpointercapture`.
@@ -1066,6 +1101,10 @@ impl Engine {
         }
         if let Some(s) = page.pointer.touch.finger_mut(pointer_id) {
             s.pointer_cancelled = true;
+        }
+        self.end_slide(page, out, pointer_id);
+        if !document.is_for(&page.doc) {
+            return;
         }
         self.touch_hover(page, out, None, ptr);
         if document.is_for(&page.doc) {

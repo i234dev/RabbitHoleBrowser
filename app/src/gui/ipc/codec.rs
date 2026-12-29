@@ -26,6 +26,7 @@
 use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
+use rabbithole_engine::field_menu::{FieldEdit, FieldMenu};
 use rabbithole_engine::gfx::{Color, Image, Rect};
 use rabbithole_engine::layout::paint::{filter_in_range, LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
@@ -156,6 +157,15 @@ impl Encode for Modifiers {
 impl Decode for Modifiers {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(Modifiers { ctrl: bool::decode(r)?, shift: bool::decode(r)?, alt: bool::decode(r)?, meta: bool::decode(r)? })
+    }
+}
+
+impl Encode for FieldMenu {
+    fn encode(&self, w: &mut Writer) { self.cut.encode(w); self.copy.encode(w); self.paste.encode(w); self.select_all.encode(w); }
+}
+impl Decode for FieldMenu {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(FieldMenu { cut: bool::decode(r)?, copy: bool::decode(r)?, paste: bool::decode(r)?, select_all: bool::decode(r)? })
     }
 }
 
@@ -1727,6 +1737,15 @@ impl Encode for ToContent {
             ToContent::FindClose => w.tag(22),
             ToContent::SelectOption { node, index } => { w.tag(23); node.encode(w); index.encode(w); }
             ToContent::CopySelection => w.tag(24),
+            ToContent::EditField(edit) => {
+                w.tag(59);
+                match edit {
+                    FieldEdit::Cut => w.tag(0),
+                    FieldEdit::Copy => w.tag(1),
+                    FieldEdit::Paste(text) => { w.tag(2); text.encode(w); }
+                    FieldEdit::SelectAll => w.tag(3),
+                }
+            }
             ToContent::Eval(text) => { w.tag(25); text.encode(w); }
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText { push_history } => { w.tag(27); push_history.encode(w); }
@@ -1852,6 +1871,13 @@ impl Decode for ToContent {
             22 => ToContent::FindClose,
             23 => ToContent::SelectOption { node: usize::decode(r)?, index: usize::decode(r)? },
             24 => ToContent::CopySelection,
+            59 => ToContent::EditField(match r.tag()? {
+                0 => FieldEdit::Cut,
+                1 => FieldEdit::Copy,
+                2 => FieldEdit::Paste(String::decode(r)?),
+                3 => FieldEdit::SelectAll,
+                t => return Err(WireError::Tag("FieldEdit", t)),
+            }),
             25 => ToContent::Eval(String::decode(r)?),
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText { push_history: bool::decode(r)? },
@@ -1954,7 +1980,7 @@ impl Encode for FromContent {
             FromContent::ScrollTo { x, y } => { w.tag(19); x.encode(w); y.encode(w); }
             FromContent::ScrollBy { dx, dy, precise } => { w.tag(20); dx.encode(w); dy.encode(w); precise.encode(w); }
             FromContent::History(n) => { w.tag(21); n.encode(w); }
-            FromContent::ContextMenu { link, image, has_selection } => { w.tag(22); link.encode(w); image.encode(w); has_selection.encode(w); }
+            FromContent::ContextMenu { link, image, has_selection, field } => { w.tag(22); link.encode(w); image.encode(w); has_selection.encode(w); field.encode(w); }
             FromContent::SelectDropdown { node, options, rect } => { w.tag(23); node.encode(w); options.encode(w); rect.encode(w); }
             FromContent::Clipboard(text) => { w.tag(24); text.encode(w); }
             FromContent::Status(text) => { w.tag(25); text.encode(w); }
@@ -2051,7 +2077,7 @@ impl FromContent {
             19 => FromContent::ScrollTo { x: f32::decode(r)?, y: f32::decode(r)? },
             20 => FromContent::ScrollBy { dx: f32::decode(r)?, dy: f32::decode(r)?, precise: bool::decode(r)? },
             21 => FromContent::History(isize::decode(r)?),
-            22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)? },
+            22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)?, field: Decode::decode(r)? },
             23 => FromContent::SelectDropdown { node: usize::decode(r)?, options: Vec::decode(r)?, rect: Rect::decode(r)? },
             24 => FromContent::Clipboard(String::decode(r)?),
             25 => FromContent::Status(String::decode(r)?),
@@ -2146,7 +2172,7 @@ mod tests {
             T::Resize(_) => 9, T::SetActive(_) => 10, T::Scroll { .. } => 11, T::PointerMove { .. } => 12,
             T::PointerLeave { .. } => 13, T::PointerDown { .. } => 14, T::PointerUp { .. } => 15, T::Wheel { .. } => 16,
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
-            T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
+            T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::RestoreForm { .. } => 58, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
@@ -2271,6 +2297,7 @@ mod tests {
             T::Sharpen { scale: 2.0, seen: Rect::new(1.0, 2.5, 30.0, 40.0) },
             T::Theme(true),
             T::RestoreForm { url: url("https://a.test/form"), controls: saved_controls() },
+            T::EditField(FieldEdit::Paste("ñ".into())),
         ]
     }
 
@@ -2387,7 +2414,7 @@ mod tests {
             F::ScrollTo { x: 1.0, y: 2.0 },
             F::ScrollBy { dx: -1.0, dy: 2.5, precise: true },
             F::History(-1),
-            F::ContextMenu { link: Some(url("https://example.test/l")), image: None, has_selection: true },
+            F::ContextMenu { link: Some(url("https://example.test/l")), image: None, has_selection: true, field: Some(FieldMenu { cut: false, copy: true, paste: false, select_all: true }) },
             F::SelectDropdown { node: 8, options: vec![("a".into(), true, false), ("b".into(), false, true)], rect: Rect::new(1.0, 2.0, 3.0, 4.0) },
             F::Clipboard("c".into()),
             F::Status("s".into()),
@@ -2649,7 +2676,7 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
         assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48]).collect::<Vec<_>>());
     }
