@@ -156,6 +156,26 @@ fn images_along_a_strip_load_when_it_scrolls_to_them() {
     }
 }
 
+/// The steps between two looks are shorter than the margin ahead: thumbnails
+/// passed one at a time are there before they are seen.
+#[test]
+fn narrow_images_of_a_strip_are_there_before_they_are_seen() {
+    let imgs: String = (0..60).map(|i| format!("<img id=i{i} loading=lazy src='red_20x10.png?{i}' style='flex:none;width:90px;height:90px;scroll-snap-align:start'>")).collect();
+    let mut engine = engine_without_prefetch();
+    let mut page = engine.load_html(&format!("<body style='margin:0'><div id=strip style='display:flex;overflow:auto;width:320px;scroll-snap-type:x mandatory'>{imgs}</div></body>"), base(), VP);
+    settle(&engine, &mut page);
+    let strip = by_id(&page, "strip");
+    let ids: Vec<NodeId> = (0..60).map(|i| by_id(&page, &format!("i{i}"))).collect();
+    assert!(!page.images.contains_key(&ids[59]), "the last ones wait");
+    for first in 0..=56 {
+        engine.set_element_scroll(&mut page, strip, first as f32 * 90.0, 0.0);
+        // Before anything that this step asked for can have come.
+        let missing: Vec<usize> = (first..first + 4).filter(|&i| !page.images.contains_key(&ids[i])).collect();
+        assert!(missing.is_empty(), "at {first}: {missing:?}");
+        settle(&engine, &mut page);
+    }
+}
+
 /// The scroller is in a shadow tree and the pictures are slotted into it; the
 /// strip has no size until later.
 #[test]
