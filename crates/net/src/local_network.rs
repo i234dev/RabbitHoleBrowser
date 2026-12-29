@@ -315,6 +315,11 @@ impl LocalNetwork {
         matches!(client, Initiator::Page(url) if self.current().is_some_and(|d| !d.opaque && d.origin == url.origin()))
     }
 
+    /// Whether this tab was given something `client` came with.
+    pub fn knows(&self, client: &Initiator) -> bool {
+        self.represents(client) || self.space_of(client).is_some()
+    }
+
     /// Report a decision only for the current document and a feature
     /// enabled by its secure context and policy.
     pub fn decision(&self, origin: &str, target: AddressSpace) -> Option<bool> {

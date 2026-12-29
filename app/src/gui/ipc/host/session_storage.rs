@@ -57,7 +57,7 @@ impl Leaving {
 /// browser's record of the tab's document answers for, in one spelling per
 /// origin. Files have no origin in that record.
 fn may_use(entry: &TabEntry, origin: &str, scope: &Scope) -> bool {
-    origin.len() <= policy::MAX_ORIGIN
+    !scope.is_opaque_frame() && origin.len() <= policy::MAX_ORIGIN
         && (lock(&entry.document).may_use_origin(origin, scope) || origin == "file://" && policy::allow_storage_origin(origin, scope))
 }
 

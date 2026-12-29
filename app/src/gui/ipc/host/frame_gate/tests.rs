@@ -19,6 +19,7 @@ fn tab() -> EmbeddedTab {
         name: String::new(),
         partition: 13,
         ancestors: vec![SITE.into(), OUTER.into()],
+        origin_sandboxed: false, sandbox_flags: 0,
         scripts_disabled: false,
         forms_disabled: false, popups_disabled: false,
         frame_policy: Vec::new(),
@@ -241,6 +242,39 @@ fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
 }
 
 #[test]
+fn opaque_frame_requests_keep_no_site_authority() {
+    let scope = Scope::opaque_frame(SITE.into());
+    let mut nav = plan_net(frame_post().from_client(Initiator::of(&url(OUTER))), &scope).unwrap();
+    nav.request.redirect_handoff = Some(RedirectHandoff(Arc::new(|_| false)));
+    assert!(Boundary::install(scope.clone(), &mut nav, false).is_err());
+    let boundary = Boundary::install(scope.clone(), &mut nav, true).unwrap();
+    assert!(boundary.allows_chain(&url(CHILD), &[url(SITE)]));
+    assert!(!boundary.allows_chain(&url(CHILD), &[url(FOREIGN)]));
+    assert!(matches!(nav.request.client(), Initiator::Opaque(Some(u)) if u.origin() == OUTER));
+    assert!(!nav.credentials);
+
+    let mut fetch = Request::get(url(CHILD)).with_dest(Destination::Empty)
+        .with_mode(RequestMode::Cors, CredentialsMode::Include).from_client(Initiator::of(&url(CHILD)));
+    fetch.headers = vec![("Cookie".into(), "fixture=1".into()), ("Authorization".into(), "fixture".into()),
+        ("Origin".into(), SITE.into()), ("Proxy-Authorization".into(), "fixture".into())];
+    let mut plan = plan_net(fetch, &scope).unwrap();
+    Boundary::install(scope.clone(), &mut plan, false).unwrap();
+    assert!(!plan.credentials && plan.request.headers.is_empty());
+    assert_eq!(plan.request.credentials, CredentialsMode::Omit);
+    assert_eq!(plan.request.client().origin().as_deref(), Some("null"));
+    assert_eq!(plan.request.client().creator().unwrap().origin(), SITE);
+    let redirect = plan.request.redirect_handoff.unwrap();
+    assert!(!(redirect.0)(&RedirectNext { status: 302, request: frame_get(FOREIGN) }));
+    assert!((redirect.0)(&RedirectNext { status: 302, request: frame_get("https://user@child.test/") }));
+
+    let socket = url("wss://other.test/channel");
+    let (client, credentials) = crate::gui::ipc::policy::plan_websocket(&socket, &[], &Initiator::Browser, &scope).unwrap();
+    assert!(!credentials && matches!(client, Initiator::Opaque(_)));
+    assert!(socket_allowed(&scope, &socket, &[], &client));
+    assert!(!socket_allowed(&scope, &socket, &[], &Initiator::of(&url(SITE))));
+}
+
+#[test]
 fn gate_rejects_embedded_authority_and_malformed_content_type() {
     let request = Request::get(url("https://user:password@child.test/")).with_dest(Destination::Image);
     let mut plan = plan_net(request, &scope()).unwrap();
@@ -365,6 +399,32 @@ fn respond(tab: &EmbeddedTab, to: &str, headers: &[(String, String)]) -> Feature
     expect(tab, &request);
     tab.authorized(&request).unwrap();
     tab.approve(&request.url, headers).unwrap()
+}
+
+#[test]
+fn opaque_frames_apply_response_policies_without_claiming_the_url_origin() {
+    let sandbox = [("Content-Security-Policy".into(), "sandbox allow-scripts".into())];
+    let regular = tab();
+    let request = frame_get(CHILD);
+    expect(&regular, &request);
+    regular.authorized(&request).unwrap();
+    assert!(regular.approve(&request.url, &sandbox).is_err());
+    let mut child = delegating(owner(None), "camera https://child.test", false);
+    child.params.origin_sandboxed = true;
+    child.params.delegation.containers[0].declared_origin = "null".into();
+    let granted = respond(&child, CHILD, &sandbox);
+    assert!(!has(granted, "camera"));
+    assert!(child.take_commit(&request.url));
+    assert!(!child.take_commit(&request.url));
+    for (name, value) in [
+        ("Content-Security-Policy", "frame-ancestors 'none'"),
+        ("X-Frame-Options", "DENY"),
+    ] {
+        expect(&child, &request);
+        child.authorized(&request).unwrap();
+        assert!(child.approve(&request.url, &[(name.into(), value.into())]).is_err());
+        assert!(!child.take_commit(&request.url));
+    }
 }
 
 #[test]

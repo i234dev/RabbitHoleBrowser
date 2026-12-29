@@ -23,6 +23,9 @@ pub struct Embedding {
     pub name: String,
     pub partition: u64,
     pub ancestors: Vec<String>,
+    /// A unique document origin and a renderer with no site storage grant.
+    pub origin_sandboxed: bool,
+    pub sandbox_flags: u32,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     /// The child must know, so that its `window.open` answers null.
@@ -67,11 +70,19 @@ fn read_text(r: &mut Reader, max: usize) -> Result<String, WireError> {
         .map_err(|_| WireError::Invalid("remote frame utf-8"))
 }
 
-pub(crate) fn read_origin(r: &mut Reader) -> Result<String, WireError> {
+/// Only the browser's MessageEvent sender may be serialized as "null".
+/// Ancestor identities and same-origin sibling lists still need a tuple.
+pub(crate) fn read_message_origin(r: &mut Reader) -> Result<String, WireError> {
     let origin = read_text(r, policy::MAX_ORIGIN)?;
-    if origin_url(&origin).is_none() {
+    if origin != "null" && origin_url(&origin).is_none() {
         return Err(WireError::Invalid("remote frame origin"));
     }
+    Ok(origin)
+}
+
+pub(crate) fn read_origin(r: &mut Reader) -> Result<String, WireError> {
+    let origin = read_message_origin(r)?;
+    if origin == "null" { return Err(WireError::Invalid("remote frame origin")); }
     Ok(origin)
 }
 
@@ -92,6 +103,8 @@ impl Encode for Embedding {
         self.partition.encode(w);
         self.ancestors.encode(w);
         self.name.encode(w);
+        self.origin_sandboxed.encode(w);
+        self.sandbox_flags.encode(w);
         self.scripts_disabled.encode(w);
         self.forms_disabled.encode(w);
         self.popups_disabled.encode(w);
@@ -104,6 +117,7 @@ impl Decode for Embedding {
         if partition == 0 { return Err(WireError::Invalid("remote partition")); }
         Ok(Self {
             partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?,
+            origin_sandboxed: bool::decode(r)?, sandbox_flags: r.u32()?,
             scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
             popups_disabled: bool::decode(r)?, frame_policy: Vec::new(), delegation: Delegation::default(),
         })
@@ -128,7 +142,12 @@ pub(crate) fn valid_chain(ancestors: &[String], owner: &Url, inherited: &[String
 /// Authenticate targetOrigin *before* sending any bytes to another process.
 /// Each renderer checks it again against its live document before dispatch.
 pub(crate) fn message_allowed(target: &str, from: &str, to: &str) -> bool {
-    if origin_url(from).is_none() || origin_url(to).is_none() { return false; }
+    if (from != "null" && origin_url(from).is_none()) || (to != "null" && origin_url(to).is_none()) {
+        return false;
+    }
+    // "null" describes an opaque sender to the recipient. It never names
+    // a recipient or establishes same-origin access, even to another "null".
+    if to == "null" { return target == "*"; }
     if target.trim() != target { return false; }
     match target {
         "*" => true,
@@ -219,7 +238,7 @@ pub(crate) fn valid_request(request: &Request) -> bool {
 
 /// Carry only frame navigation data. Never forward a renderer-supplied
 /// cookie, authorization header, path in the referrer, or fetch override.
-pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
+pub(crate) fn navigation(source: &Request, initiator: &str, origin_sandboxed: bool) -> Option<Request> {
     if !valid_request(source) { return None; }
     let origin = origin_url(initiator)?;
     let mut request = Request::new(&source.method, source.url.clone());
@@ -227,6 +246,7 @@ pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
     request.dest = Destination::IFrame;
     request.referrer_policy = source.referrer_policy;
     request.set_client(Initiator::of(&origin));
+    if origin_sandboxed { policy::opaque_frame_request(&mut request); }
     if source.referer.is_some() {
         request.referer = Some(origin);
     }
@@ -266,7 +286,7 @@ fn valid_descriptor_request(frame: &RemoteFrame) -> bool {
 
 pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
     if frame.id == 0 || frame.navigation == 0 || !rect_ok(frame.rect) || !rect_ok(frame.clip)
-        || frame.name.len() > MAX_NAME || frame.origin_sandboxed || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
+        || frame.name.len() > MAX_NAME || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
         || !frame.ancestors.iter().all(|s| origin_url(s).is_some())
         || frame.frame_policy.len() > 16 || frame.frame_policy.iter().any(|s| s.len() > 4096)
         || frame.containers.len() > frame.ancestors.len() || !frame.containers.iter().all(valid_container)
@@ -355,6 +375,7 @@ impl Encode for Snapshot {
             frame.top_disabled.encode(w);
             frame.top_unasked.encode(w);
             frame.origin_sandboxed.encode(w);
+            frame.sandbox_flags.encode(w);
             frame.frame_policy.encode(w);
             frame.fullscreen.encode(w);
             frame.dark.encode(w);
@@ -433,6 +454,7 @@ impl Decode for Snapshot {
             let top_disabled = bool::decode(r)?;
             let top_unasked = bool::decode(r)?;
             let origin_sandboxed = bool::decode(r)?;
+            let sandbox_flags = r.u32()?;
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
@@ -441,7 +463,7 @@ impl Decode for Snapshot {
             let count = r.len(3)?;
             if count > ancestors.len() { return Err(WireError::Invalid("remote frame containers")); }
             let containers = (0..count).map(|_| read_container(r)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, popups_disabled, apps_disabled, top_disabled, top_unasked, frame_policy, containers, fullscreen, dark };
+            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, sandbox_flags, popups_disabled, apps_disabled, top_disabled, top_unasked, frame_policy, containers, fullscreen, dark };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }

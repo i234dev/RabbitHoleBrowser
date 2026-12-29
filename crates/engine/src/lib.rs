@@ -24,7 +24,7 @@ pub use form_state::{bounded_form_state, SavedControl, SavedState, MAX_SAVED_CON
 pub mod frames;
 mod geometry;
 pub use permissions_policy::{delegated_features, feature_bit, own_features, FeatureSet, FrameContainer, ALL_FEATURES, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
-pub use frames::{response_is_opaque, allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, DARK_CANVAS, RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
+pub use frames::{response_is_opaque, allows_embedded_headers, allows_frame_response, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, DARK_CANVAS, RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 mod home;
 mod service_worker_navigation;
 mod storage_broker;
@@ -3939,7 +3939,9 @@ impl Engine {
         if page.frame_depth == 0 && self.frame_isolation.is_some() {
             self.attach_remote_parent(&mut page);
         }
-        if blocked_embed || (self.frame_isolation.is_some() && page.frame_origin_sandboxed) {
+        // A sandboxed HTTP document can run in its own credentialless
+        // renderer. Local opaque placeholders still have no active document.
+        if blocked_embed || (self.frame_isolation.is_some() && page.frame_depth != 0 && page.frame_origin_sandboxed) {
             page.frames.isolated_opaque = true;
             page.frame_origin = Some("null".into());
             page.frame_origin_sandboxed = true;

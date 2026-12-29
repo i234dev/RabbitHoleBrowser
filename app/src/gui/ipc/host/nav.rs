@@ -124,7 +124,7 @@ impl NavWatch {
                 *lock(&watch.moved) = Some(next.request.clone());
                 return true;
             }
-            if !matches!(next.request.url.scheme.as_str(), "http" | "https") || scope.hosts(&next.request.url) {
+            if !matches!(next.request.url.scheme.as_str(), "http" | "https") || scope.allows_navigation(&next.request.url) {
                 return false;
             }
             *lock(&watch.moved) = Some(next.request.clone());

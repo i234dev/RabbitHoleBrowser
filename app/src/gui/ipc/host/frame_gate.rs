@@ -103,6 +103,10 @@ impl EmbeddedTab {
         Self { params, grant: Mutex::default(), document: Mutex::default(), fullscreen: AtomicBool::new(false) }
     }
 
+    pub(super) fn origin_sandboxed(&self) -> bool {
+        self.params.origin_sandboxed
+    }
+
     pub(super) fn top(&self) -> Option<Url> {
         self.params.ancestors.last().and_then(|origin| embedding::origin_url(origin))
     }
@@ -154,10 +158,11 @@ impl EmbeddedTab {
     /// browser's record of the owner and its report of the frame elements.
     fn delegate(&self, url: &Url, headers: &[(String, String)]) -> FeatureSet {
         let delegation = &self.params.delegation;
+        let origin = if self.origin_sandboxed() { "null".to_owned() } else { url.origin() };
         let granted = rabbithole_engine::delegated_features(delegation.owner.granted, delegation.owner.header.as_deref(),
-            &delegation.containers, &self.params.ancestors, &url.origin());
+            &delegation.containers, &self.params.ancestors, &origin);
         let header = policy_header(headers);
-        let own = rabbithole_engine::own_features(granted, header.as_deref(), &url.origin());
+        let own = rabbithole_engine::own_features(granted, header.as_deref(), &origin);
         let fullscreen = rabbithole_engine::feature_bit("fullscreen").is_some_and(|(bit, _)| own & bit != 0);
         self.fullscreen.store(fullscreen, Ordering::Relaxed);
         *lock(&self.document) = Sender { granted, header };
@@ -167,7 +172,7 @@ impl EmbeddedTab {
     fn approve(&self, url: &Url, headers: &[(String, String)]) -> Result<FeatureSet, FetchError> {
         let valid = embedding::clean_url(url)
             && rabbithole_engine::allows_frame_target(&self.params.frame_policy, &self.params.ancestors[0], url, true)
-            && rabbithole_engine::allows_embedded_headers(url, headers, &self.params.ancestors);
+            && rabbithole_engine::allows_frame_response(url, headers, &self.params.ancestors, self.origin_sandboxed());
         let mut grant = lock(&self.grant);
         if !matches!(&*grant, Grant::Fetching) { return Err(denied()); }
         if !valid {
@@ -220,7 +225,8 @@ pub(super) fn clean_transport(plan: &mut NetPlan) -> Result<(), FetchError> {
 pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], client: &Initiator) -> bool {
     url.username.is_empty() && url.password.is_empty() && url.fragment.is_none() && !url.opaque_path
         && protocols.iter().all(|protocol| is_http_token(protocol))
-        && client.creator().is_some_and(|origin| embedding::clean_url(origin) && scope.hosts(origin))
+        && (!scope.is_opaque_frame() || matches!(client, Initiator::Opaque(_)))
+        && client.creator().is_some_and(|origin| embedding::clean_url(origin) && scope.allows_navigation(origin))
 }
 
 pub(super) struct Boundary {
@@ -245,8 +251,13 @@ impl Boundary {
         let navigation = req.dest.is_navigation();
         let moved = Arc::new(Mutex::new(None));
         let mut renamed_opaque = false;
+        if !navigation && req.mode == Some(RequestMode::Navigate) { return Err(denied()); }
         if navigation {
-            if !scope.hosts(&req.url) || (main && req.dest == Destination::IFrame && req.redirect_handoff.is_none()) {
+            // An opaque document cannot load a second local document.
+            // Every real navigation goes back through the browser's tree.
+            if (scope.is_opaque_frame() && (!main || req.dest != Destination::IFrame))
+                || !scope.allows_navigation(&req.url)
+                || (main && req.dest == Destination::IFrame && req.redirect_handoff.is_none()) {
                 return Err(denied());
             }
             if req.redirect_handoff.is_none() {
@@ -269,8 +280,11 @@ impl Boundary {
                     true
                 })));
             }
+        } else if scope.is_opaque_frame() {
+            // plan_net has already set the opaque client and removed the
+            // referrer. Keep user information out of redirect URLs as well.
+            req.redirect_handoff = Some(RedirectHandoff(Arc::new(|next| !embedding::clean_url(&next.request.url))));
         } else {
-            if req.mode == Some(RequestMode::Navigate) { return Err(denied()); }
             // A foreign, forged initiator must not turn a cross-site response
             // into a same-origin one for either CORS or ORB.
             let valid = |url: &Url| embedding::clean_url(url) && scope.hosts(url);
@@ -299,7 +313,7 @@ impl Boundary {
 
     pub(super) fn allows_chain(&self, final_url: &Url, chain: &[Url]) -> bool {
         !self.navigation || std::iter::once(final_url).chain(chain.iter())
-            .all(|url| embedding::clean_url(url) && self.scope.hosts(url))
+            .all(|url| embedding::clean_url(url) && self.scope.allows_navigation(url))
     }
 
     /// For the main response of an embedded document, its features.
@@ -316,10 +330,12 @@ impl Boundary {
                 (None, &[][..])
             }
         };
-        lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));
+        let sandboxed = entry.embedded.as_ref().is_some_and(EmbeddedTab::origin_sandboxed);
+        lock(&entry.document).delivered(url, sandboxed || rabbithole_engine::response_is_opaque(headers, url));
         let network = lock(&entry.loader).fetcher.local_network.clone();
         if let Some(network) = network {
             crate::gui::local_network::delivered(&network, url, peer, headers, granted.unwrap_or(ALL_FEATURES), ancestors);
+            if sandboxed { network.make_opaque(); }
         }
         Ok(granted)
     }

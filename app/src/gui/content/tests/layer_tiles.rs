@@ -681,7 +681,7 @@ fn a_page_leaves_few_boxes_to_a_browser_whose_cpu_draws_part_of_them() {
         cfg.loader.fetcher.network_broker = Some(Arc::new(NoNetwork));
     };
     let embedded = |cfg: &mut ContentConfig| cfg.embedding = Some(crate::gui::ipc::embedding::Embedding {
-        name: String::new(), partition: 0, ancestors: vec!["https://parent.test".to_string()], scripts_disabled: false, forms_disabled: false, popups_disabled: false,
+        name: String::new(), partition: 0, ancestors: vec!["https://parent.test".to_string()], origin_sandboxed: false, sandbox_flags: 0, scripts_disabled: false, forms_disabled: false, popups_disabled: false,
         frame_policy: Vec::new(), delegation: Default::default(),
     });
     let left = |n, at: &str, child: &str| boxes_left(&page(n, at, child), true, isolated);

@@ -405,6 +405,53 @@ fn remote_frames_bridge_only_live_owner_messages_with_bound_source_and_target() 
 }
 
 #[test]
+fn opaque_frame_messages_require_a_wildcard_down_and_report_null_up() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut parent = owner.load_html(r#"<iframe sandbox="allow-scripts" src="https://child.test"></iframe>
+        <script>var replies=[];
+        addEventListener('message', e => replies.push([e.origin, e.source === frames[0], e.data.answer]));
+        </script>"#, url(OWNER), VIEW);
+    let frame = first(&owner, &mut parent);
+    assert!(frame.origin_sandboxed && !frame.scripts_disabled);
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(frame.ancestors.clone(), false, true);
+    let mut page = child.load_html(r#"<script>
+        var count=0;
+        addEventListener('message', e => {
+            count++;
+            if (e.source === parent && e.origin === 'https://owner.test')
+                e.source.postMessage({answer:e.data + 1}, e.origin);
+        });
+    </script>"#, url(CHILD), VIEW);
+    check(&owner, &mut parent, "frames[0].postMessage(41,'*'); true");
+    owner.tick(&mut parent);
+    let mut msg = owner.take_remote_messages().remove(0);
+    assert_eq!((msg.id, msg.navigation), (frame.id, frame.navigation));
+    msg.id = 0;
+    msg.navigation = 0;
+    for target in ["/", CHILD, OWNER, "null"] {
+        child.deliver_remote_message(&mut page, RemoteMessage {target_origin: target.into(), ..msg.clone()}, OWNER.into());
+    }
+    child.deliver_remote_message(&mut page, msg.clone(), CHILD.into());
+    check(&child, &mut page, "count===0");
+    child.deliver_remote_message(&mut page, msg, OWNER.into());
+    child.tick(&mut page);
+    check(&child, &mut page, "count===1");
+    let mut replies = child.take_remote_messages();
+    assert_eq!(replies.len(), 1);
+    let mut reply = replies.remove(0);
+    assert_eq!(reply.target_origin, OWNER);
+    reply.id = frame.id;
+    reply.navigation = frame.navigation;
+    owner.deliver_remote_message(&mut parent, reply.clone(), CHILD.into());
+    owner.deliver_remote_message(&mut parent, RemoteMessage {navigation: frame.navigation + 1, ..reply.clone()}, "null".into());
+    owner.deliver_remote_message(&mut parent, RemoteMessage {target_origin: "/".into(), ..reply.clone()}, "null".into());
+    check(&owner, &mut parent, "replies.length===0");
+    owner.deliver_remote_message(&mut parent, reply, "null".into());
+    check(&owner, &mut parent, "replies.length===1 && replies[0].join()==='null,true,42'");
+}
+
+#[test]
 fn remote_frames_check_embedding_policy_and_keep_sandbox_flags_across_navigations() {
     let (mut child, _) = isolated(CHILD);
     child.set_remote_parent(vec![OWNER.into()], true, false);
@@ -432,6 +479,46 @@ fn remote_frames_check_embedding_policy_and_keep_sandbox_flags_across_navigation
     child.set_remote_parent(vec![OWNER.into()], false, true);
     response.url = url(CHILD);
     assert!(!child.allows_remote_response(&response));
+}
+
+#[test]
+fn opaque_frame_root_can_run_scripts_without_a_site_origin_or_storage() {
+    for site in [CHILD, OWNER] {
+        let (mut child, _) = isolated(site);
+        let ordinary = child.loader.load_html("<body>ordinary", url(site), VIEW);
+        child.set_remote_parent(vec![OWNER.into()], false, true);
+        child.disable_remote_forms();
+        child.restrict_remote_sandbox(rabbithole_engine::script::SANDBOX_NO_MODALS);
+        assert!(!child.allows_remote_response(&ordinary));
+        let mut response = child.loader.load_html("<body>isolated", url(site), VIEW);
+        assert!(child.allows_remote_response(&response));
+        response.x_frame_options = Some("DENY".into());
+        assert!(!child.allows_remote_response(&response));
+        let mut page = child.load_html(r#"<form action="/next"></form><script>
+            var ran = self.origin;
+            function denied(f) {
+                try { f(); return false } catch (e) { return e.name === 'SecurityError' }
+            }
+        </script>"#, url(site), VIEW);
+        assert_eq!(page.client().origin().as_deref(), Some("null"));
+        check(&child, &mut page, r#"ran === 'null' && parent !== self && top === parent &&
+            denied(() => document.cookie) && denied(() => {document.cookie = 'sample=1'}) &&
+            denied(() => localStorage) && denied(() => sessionStorage) &&
+            denied(() => indexedDB.open('sample')) && denied(() => {document.domain = 'test'})"#);
+        let (_, outcome) = child.eval_with_outcome(&mut page, "document.querySelector('form').submit(); window.open('/new','_blank')");
+        assert!(outcome.navigation.is_none() && outcome.new_windows.is_empty());
+    }
+}
+
+#[test]
+fn opaque_frame_root_still_needs_script_permission() {
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(vec![OWNER.into()], true, true);
+    let response = child.loader.load_html("<script>document.title='ran'</script>", url(CHILD), VIEW);
+    assert!(child.allows_remote_response(&response));
+    let page = child.load_html("<title>initial</title><script>document.title='ran'</script>", url(CHILD), VIEW);
+    assert_eq!(page.title, "initial");
+    assert_eq!(page.client().origin().as_deref(), Some("null"));
 }
 
 #[test]
@@ -654,7 +741,7 @@ fn remote_frames_export_only_enforcing_owner_sources_and_inherit_them_in_srcdoc(
 }
 
 #[test]
-fn remote_frames_deny_opaque_documents_before_loading_resources_or_scripts() {
+fn opaque_http_frames_leave_the_owner_before_loading_resources_or_scripts() {
     for shared in [false, true] {
         let (mut owner, broker) = isolated(OWNER);
         owner.shared_frame_agents = shared;
@@ -664,13 +751,43 @@ fn remote_frames_deny_opaque_documents_before_loading_resources_or_scripts() {
             <iframe src="data:text/html,<img src='https://child.test/probe'>"></iframe>
             <iframe sandbox="allow-scripts" src="https://child.test/opaque"></iframe>
             <script>var messages=0;addEventListener('message',()=>messages++)</script>"#, url(OWNER), VIEW);
-        let descriptor = first(&owner, &mut page);
-        assert!(descriptor.origin_sandboxed);
-        owner.remote_frame_loaded(&mut page, descriptor.id, descriptor.navigation);
+        wait(&owner, &mut page, |p| p.remote_frames().len() == 2);
+        let frames = page.remote_frames();
+        assert!(frames.iter().all(|f| f.origin_sandboxed && f.forms_disabled && f.popups_disabled));
+        assert!(frames.iter().any(|f| f.request.url.origin() == OWNER && f.scripts_disabled));
+        assert!(frames.iter().any(|f| f.request.url.origin() == CHILD && !f.scripts_disabled));
+        for descriptor in frames {
+            owner.remote_frame_loaded(&mut page, descriptor.id, descriptor.navigation);
+        }
         wait(&owner, &mut page, |p| !p.frames_loading());
         check(&owner, &mut page, "messages===0 && Array.from(document.querySelectorAll('iframe')).every(f=>f.contentDocument===null)");
         assert!(broker.requests.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn opaque_frame_same_site_form_and_relaxation_need_a_new_document() {
+    let (mut owner, broker) = isolated(OWNER);
+    let mut page = owner.load_html(r#"<iframe name="dest" sandbox="allow-scripts allow-forms" src="/first"></iframe>
+        <form target="dest" method="post" action="/save"><input name=x value=42></form>"#, url(OWNER), VIEW);
+    let first_load = first(&owner, &mut page);
+    assert!(first_load.origin_sandboxed && !first_load.forms_disabled);
+    owner.remote_frame_loaded(&mut page, first_load.id, first_load.navigation);
+    check(&owner, &mut page, "var f=document.querySelector('iframe'); document.querySelector('form').submit(); true");
+    wait(&owner, &mut page, |p| p.remote_frames().iter().any(|f| f.request.method == "POST"));
+    let post = page.remote_frames().remove(0);
+    assert_eq!(post.id, first_load.id);
+    assert_ne!(post.navigation, first_load.navigation);
+    assert!(post.origin_sandboxed);
+    assert_eq!(post.request.body.as_ref().unwrap().data, b"x=42");
+    owner.remote_frame_loaded(&mut page, post.id, post.navigation);
+    check(&owner, &mut page, "f.removeAttribute('sandbox'); f.contentDocument === null");
+    assert!(first(&owner, &mut page).origin_sandboxed);
+    assert!(broker.requests.lock().unwrap().is_empty());
+    check(&owner, &mut page, "f.src='/ordinary'; true");
+    wait(&owner, &mut page, |p| !p.frames_loading() && p.remote_frames().is_empty());
+    check(&owner, &mut page, "f.contentDocument !== null");
+    assert!(broker.requests.lock().unwrap().iter().any(|url| url.ends_with("/ordinary")));
 }
 
 #[test]

@@ -998,12 +998,122 @@ mod process_tests {
                 ),
             )),
             "/b" => ok(page("B", "<p>page b</p>")),
+            path if path.starts_with("/opaque-") => opaque_frame_reply(path, &head, port),
             "/post307" => format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "/landing" => ok(page("Landing", &format!("method={method} body={body}"))),
             "/popup" => ok(page("Popup", "<script>window.opener.postMessage('hi','*');</script>popup")),
             _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
         };
         let _ = conn.write_all(reply.as_bytes());
+    }
+
+    /// Two frames return to the parent's site. One crosses a second site
+    /// on the way. Only the parent has a cookie and an ordinary origin.
+    fn opaque_frame_reply(path: &str, head: &str, port: u16) -> String {
+        let header = |name: &str| head.lines().find_map(|line| {
+            let (field, value) = line.split_once(':')?;
+            field.eq_ignore_ascii_case(name).then(|| value.trim())
+        });
+        let page = |headers: &str, html: &str| format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+        let hop = |host, next| format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{host}:{port}/{next}\r\nSet-Cookie: hop=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        if path != "/opaque-parent" && (header("cookie").is_some() || header("authorization").is_some()) {
+            return page("", "<body>unexpected credentials");
+        }
+        match path {
+            "/opaque-parent" => page("Set-Cookie: parent=kept; Path=/\r\n", r#"<!doctype html>
+                <title>waiting</title><script>
+                var replies = [], bad = 0;
+                addEventListener('message', e => {
+                    const i = e.source === frames[0] ? 0 : e.source === frames[1] ? 1 : -1;
+                    if (e.origin !== 'null' || i < 0) { bad++; return }
+                    if (e.data === 'ready') {
+                        e.source.postMessage('wrong', location.origin);
+                        e.source.postMessage('wrong', '/');
+                        e.source.postMessage('ping', '*');
+                    } else if (e.data === 'pong') {
+                        replies.push(i);
+                        document.title = 'received-' + replies.length;
+                    } else { bad++ }
+                });
+                </script><body>
+                <iframe sandbox="allow-scripts" src="/opaque-child"></iframe>
+                <iframe sandbox="allow-scripts" src="/opaque-away"></iframe>"#),
+            "/opaque-nest-parent" => page("", r#"<!doctype html><title>waiting</title><script>
+                addEventListener('message', e => { document.title = e.data; });
+                </script><body><iframe sandbox="allow-scripts" src="/opaque-nest"></iframe>"#),
+            "/opaque-nest" => page("", r#"<!doctype html><body><iframe src="/opaque-child"></iframe>
+                <script>onload = () => parent.postMessage('nested', '*');</script>"#),
+            "/opaque-away" => hop("localhost", "opaque-back"),
+            "/opaque-back" => hop("127.0.0.1", "opaque-child"),
+            "/opaque-child" | "/opaque-next" => page("Set-Cookie: frame=1; Path=/\r\n", r#"<!doctype html><body>child
+                <script>
+                function denied(f) {
+                    try { f(); return false } catch (e) { return e.name === 'SecurityError' }
+                }
+                addEventListener('message', async e => {
+                    if (e.source !== parent || e.origin !== location.origin) return;
+                    if (e.data === 'next') { location.href = '/opaque-next'; return }
+                    if (e.data !== 'ping') { parent.postMessage('unexpected', '*'); return }
+                    const result = await fetch('/opaque-data', {credentials:'include'});
+                    parent.postMessage(await result.text(), e.origin);
+                });
+                if (self.origin === 'null' && denied(() => document.cookie) &&
+                    denied(() => localStorage) && denied(() => sessionStorage) && denied(() => indexedDB.open('sample')))
+                    parent.postMessage('ready', '*');
+                </script>"#),
+            "/opaque-data" if header("origin") == Some("null") => {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: null\r\nSet-Cookie: response=1; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong".into()
+            }
+            _ => page("", "<body>unexpected request"),
+        }
+    }
+
+    /// The frames of a sandboxed frame stay empty, and it does not wait for them.
+    #[test]
+    fn an_opaque_frame_has_no_frames_and_loads_without_them() {
+        let _host = TestHost::new(ProcessModel::Site, 8);
+        let server = Server::start();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{}/opaque-nest-parent\nwait-load 20", server.port)), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "nested"));
+        assert_eq!(server.count("GET", "/opaque-child"), 0);
+        s.finish();
+    }
+
+    #[test]
+    fn opaque_frames_use_distinct_processes_across_redirects_and_self_navigation() {
+        let _host = TestHost::new(ProcessModel::Site, 8);
+        let server = Server::start();
+        let mut s = Session::new(None, false).unwrap();
+        let url = format!("http://127.0.0.1:{}/opaque-parent", server.port);
+        assert_eq!(s.run_script(&format!("open {url}\nwait-load 20\nexpect-frames 2 20")), 0);
+        let processes = |s: &Session| {
+            let handles = s.app.tab().unwrap().embeds.live_frames().collect::<Vec<_>>();
+            assert_eq!(handles.len(), 2);
+            let mut ids = std::collections::HashSet::new();
+            for (handle, painted) in handles {
+                assert!(painted);
+                assert!(!handle.process_hosts("http://127.0.0.1"));
+                assert_ne!(handle.renderer_pid(), s.active_pid());
+                assert!(ids.insert(handle.renderer_pid().unwrap()));
+            }
+            ids
+        };
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "received-2"));
+        let original = processes(&s);
+        assert_eq!(s.eval("bad===0 && replies.slice().sort().join()==='0,1' && document.querySelector('iframe').contentDocument===null").unwrap(), "true");
+        assert_eq!(server.count("GET", "/opaque-child"), 2);
+        for path in ["/opaque-away", "/opaque-back"] { assert_eq!(server.count("GET", path), 1); }
+        s.eval("frames[0].postMessage('next','*')").unwrap();
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "received-3"));
+        s.expect_frames(2, Duration::from_secs(20)).unwrap();
+        assert_eq!(original.intersection(&processes(&s)).count(), 1);
+        assert_eq!(server.count("GET", "/opaque-next"), 1);
+        assert_eq!(server.count("GET", "/opaque-data"), 3);
+        assert_eq!(s.eval("bad===0 && replies[2]===0 && document.cookie==='parent=kept'").unwrap(), "true");
+        s.finish();
     }
 
     #[test]

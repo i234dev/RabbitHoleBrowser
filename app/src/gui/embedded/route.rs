@@ -139,7 +139,8 @@ pub(super) fn downwards(links: &[Link], owner: Route, id: u64, navigation: u64, 
 /// is insufficient to identify their children as siblings.
 pub(super) fn peers(links: &[Link], a: usize, b: usize) -> bool {
     let (x, y) = (&links[a], &links[b]);
-    x.owner == y.owner && x.ancestors == y.ancestors && x.origin.is_some() && x.origin == y.origin
+    x.owner == y.owner && x.ancestors == y.ancestors
+        && x.origin.as_deref().is_some_and(|origin| origin != "null") && x.origin == y.origin
         && local_count(links, a) == Some(1) && local_count(links, b) == Some(1)
 }
 
@@ -189,6 +190,23 @@ mod tests {
         fn down(&self, links: &[Link], owner: Route, id: u64, nav: u64, desc: u64, proof: u64, hop: u32) -> Option<Plan> {
             downwards(links, owner, id, nav, desc, proof, hop, &|o, t| self.mac(o, t), &|o| self.mask(o))
         }
+    }
+
+    #[test]
+    fn opaque_frames_have_independent_routes_and_no_same_origin_peers() {
+        let ancestors = s(&[A]);
+        let mut links = [link(top(), 2, &ancestors, "null"), link(top(), 3, &ancestors, "null"), link(top(), 4, &ancestors, A)];
+        let h = Handles::new();
+        assert!(!peers(&links, 0, 1));
+        assert!(!peers(&links, 0, 2));
+        let up = h.up(&links, child(2), 0).unwrap();
+        assert_eq!((up.dest, up.from.as_str(), up.to.as_str()), (top(), "null", A));
+        let down = h.down(&links, top(), up.id, up.navigation, 0, 0, 0).unwrap();
+        assert_eq!((down.dest, down.from.as_str(), down.to.as_str()), (child(2), A, "null"));
+        links[0].route = Some(child(5));
+        links[0].origin = None;
+        assert!(h.up(&links, child(2), 0).is_none());
+        assert!(h.down(&links, top(), up.id, up.navigation, 0, 0, 0).is_none());
     }
 
     // Top document A (renderer top) > B (renderer 2) > C (renderer 3).

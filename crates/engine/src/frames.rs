@@ -31,7 +31,7 @@ mod matte;
 mod under;
 pub use under::{RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
 pub(crate) use remote::refuses_embedding;
-pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
+pub use remote::{allows_embedded_headers, allows_frame_response, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
 /// Most frames one document hosts, and deepest nesting.
@@ -2888,7 +2888,8 @@ impl Engine {
                     let result = match self.poll_service_worker_navigation(navigation) {
                         std::task::Poll::Ready(result) => result,
                         std::task::Poll::Pending => {
-                            let remote = navigation.redirected().map(|(url, _)| url.clone()).filter(|url| self.requires_remote_frame(url) || url.leaves_browser());
+                            let remote = navigation.redirected().map(|(url, _)| url.clone())
+                                .filter(|url| self.requires_remote_frame(url, loader.sandbox.opaque_origin) || url.leaves_browser());
                             if let Some(url) = remote {
                                 page.script.console.extend(navigation.take_console());
                                 // As when the browser stops at the redirect.
@@ -2909,7 +2910,7 @@ impl Engine {
                             }
                             if self.frame_isolation.is_some() && !response.url.is_http() {
                                 FrameFetch::document(loaded_frame_document(Err("Unsupported frame response URL".into())))
-                            } else if self.requires_remote_frame(&response.url) {
+                            } else if self.requires_remote_frame(&response.url, loader.sandbox.opaque_origin) {
                                 FrameFetch::Remote(Box::new(Request::get(response.url).from_client(page_client.clone())))
                             } else {
                                 let loader = loader.clone();
@@ -3027,7 +3028,7 @@ impl Engine {
                 Ok(Loaded::Page(p)) => Some(p.url.clone()),
                 _ => None,
             };
-            if let Some(target) = redirected.filter(|url| self.requires_remote_frame(url)) {
+            if let Some(target) = redirected.filter(|url| self.requires_remote_frame(url, frame.sandbox.opaque)) {
                 self.install_remote_frame(page, i, Request::get(target), true, out);
                 return;
             }
@@ -3580,7 +3581,7 @@ impl Engine {
         }
         let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
-            || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {
+            || self.requires_remote_frame(&req.url, sandbox.opaque) && !remote::allowed_remote_payload(&req) {
             frame.stale = false;
             frame.block_navigation(self);
             return;
@@ -3595,7 +3596,7 @@ impl Engine {
     }
 
     fn fetch_frame_request(&self, request: Request, loader: crate::Loader, viewport: Viewport, worker_allowed: bool) -> FrameFetch {
-        if self.requires_remote_frame(&request.url) {
+        if self.requires_remote_frame(&request.url, loader.sandbox.opaque_origin) {
             return FrameFetch::Remote(Box::new(request));
         }
         if worker_allowed && self.service_workers.controls_navigation(&request.url) {

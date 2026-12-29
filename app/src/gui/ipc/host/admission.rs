@@ -121,6 +121,19 @@ mod tests {
     }
 
     #[test]
+    fn each_opaque_frame_uses_its_own_slot_but_can_replace_it_on_navigation() {
+        let slots = [
+            Slot { partition: Some(3), ..slot(A, 10) },
+            Slot { partition: Some(3), ..slot(sites::OPAQUE, 11) },
+        ];
+        let pick = |limit, tab| choose(&slots, Some(sites::OPAQUE), Some(3), limit, tab, 2);
+        assert_eq!(pick(3, 12), Choice::New);
+        assert_eq!(pick(2, 12), Choice::Full);
+        assert_eq!(pick(2, 11), Choice::Replace(1));
+        assert_eq!(choose(&slots[1..], Some(A), Some(3), 1, 12, 2), Choice::Full);
+    }
+
+    #[test]
     fn embedded_sites_never_borrow_a_top_or_another_pages_grant() {
         let slots = [
             Slot { partition: Some(3), ..slot(A, 10) },
