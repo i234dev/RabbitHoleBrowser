@@ -673,6 +673,29 @@ fn realms_of_removed_frames_are_collected_whatever_they_were_doing() {
     assert!(kept.is_empty(), "realms kept after their frame was removed: {kept:?}");
 }
 
+/// The same for a window the page opened and closed.
+#[test]
+fn realms_of_closed_windows_are_collected() {
+    let mut e = engine();
+    e.aux_windows = true;
+    let mut page = load(&mut e, "<p>opener</p>");
+    let live = |page: &mut Page| {
+        let realm = page.script.host.as_mut().expect("script host").realm();
+        realm.gc();
+        realm.gc();
+        realm.live_realm_count()
+    };
+    let r = eval(&e, &mut page, "(function () { const w = window.open(); window.w = w; const s = w.document.createElement('script'); \
+        s.textContent = \"new MutationObserver(() => {}).observe(document, { childList: true, subtree: true }); document.body.append('new');\"; \
+        w.document.body.append(s); return w.document.body.textContent.endsWith('new'); })()");
+    assert_eq!(r, "true");
+    settle(&e, &mut page);
+    assert_eq!(live(&mut page), 2);
+    eval(&e, &mut page, "w.close(); w = null; 0");
+    settle(&e, &mut page);
+    assert_eq!(live(&mut page), 1, "the closed window's realm is kept");
+}
+
 #[test]
 fn realm_of_removed_frame_with_custom_element_definition_is_collected() {
     let mut e = engine();

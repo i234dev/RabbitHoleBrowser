@@ -442,6 +442,11 @@ pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync
 #[cfg(test)]
 pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(Instant, Instant)>)>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether pages were still parked to be freed the last time each tab went
+/// to sleep, of the tabs a test lists here.
+#[cfg(test)]
+pub(crate) static TEST_PARKED: std::sync::Mutex<Vec<(u64, Option<bool>)>> = std::sync::Mutex::new(Vec::new());
+
 /// Notes one sleep for [`TEST_SLEEPS`] when it ends.
 #[cfg(test)]
 struct Asleep { tab: u64, asked: Option<Duration>, at: Instant }
@@ -449,6 +454,9 @@ struct Asleep { tab: u64, asked: Option<Duration>, at: Instant }
 #[cfg(test)]
 impl Asleep {
     fn new(tab: u64, asked: Option<Duration>) -> Asleep {
+        let mut parked = TEST_PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = parked.iter_mut().find(|e| e.0 == tab) { e.1 = Some(rabbithole_js::heap::teardown_pending()); }
+        drop(parked);
         Asleep { tab, asked, at: Instant::now() }
     }
 }
