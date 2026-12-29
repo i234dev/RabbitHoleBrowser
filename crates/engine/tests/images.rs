@@ -176,6 +176,66 @@ fn narrow_images_of_a_strip_are_there_before_they_are_seen() {
     }
 }
 
+/// Strips that a transform moves: the pictures and the backgrounds along them
+/// load as they come near, while it runs.
+#[test]
+fn images_along_a_strip_load_when_a_transform_moves_it() {
+    let slides: String = (0..12).map(|i| format!("<img id=i{i} loading=lazy src='red_20x10.png?{i}' style='flex:none;width:400px;height:300px'>")).collect();
+    let backs: String = (0..12).map(|i| format!("<div style='flex:none;width:400px;height:100px;background:url(blue_40x20.png?{i})'></div>")).collect();
+    let html = format!("<style>body {{ margin: 0 }} .s {{ overflow: hidden; width: 400px }} .t {{ display: flex; width: max-content }}
+        @keyframes away {{ to {{ transform: translateX(-4400px) }} }} @keyframes blink {{ to {{ opacity: 0 }} }}</style>
+        <div class=s><div class=t>{slides}</div></div><div class=s><div class=t>{backs}</div></div>");
+    let all = |js: &str| format!("document.querySelectorAll('.t').forEach(t => {{ {js} }}); 0");
+    for (js, moves) in [
+        ("t.style.transform = 'translateX(-4400px)'", false),
+        ("t.style.transition = 'transform 2s linear'; t.style.transform = 'translate3d(-4400px, 0, 0)'", true),
+        ("t.style.animation = 'away 2s linear forwards'", true),
+        ("t.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-4400px)' }], { duration: 2000, fill: 'forwards' })", true),
+        ("t.style.animation = 'blink 2s linear forwards'", false),
+    ] {
+        let mut engine = engine_without_prefetch();
+        let mut page = engine.load_html(&html, base(), VP);
+        settle(&engine, &mut page);
+        let ids: Vec<NodeId> = (0..12).map(|i| by_id(&page, &format!("i{i}"))).collect();
+        let loaded = |page: &Page| (ids.iter().filter(|n| page.images.contains_key(n)).count(), page.background_images.len());
+        let before = loaded(&page);
+        assert!(before.0 < 8 && before.1 < 8 && !page.images.contains_key(&ids[11]), "{js}: {before:?}");
+        engine.eval_in_page(&mut page, &all(js));
+        // Two seconds and a half, in frames of 50 ms.
+        for _ in 0..50 {
+            engine.start -= std::time::Duration::from_millis(50);
+            let _ = engine.tick(&mut page);
+            let _ = engine.update_rendering(&mut page);
+        }
+        settle(&engine, &mut page);
+        if js.contains("blink") {
+            assert_eq!(loaded(&page), before, "{js}: nothing moved");
+        } else {
+            assert!(page.images.contains_key(&ids[11]), "{js}: the last picture");
+            assert!(page.background_images.keys().any(|k| k.contains("?11")), "{js}: the last background");
+        }
+        if moves {
+            assert_eq!(loaded(&page), (12, 12), "{js}");
+        }
+    }
+}
+
+/// Backgrounds along a strip that scrolls.
+#[test]
+fn backgrounds_along_a_strip_load_when_it_scrolls_to_them() {
+    let backs: String = (0..12).map(|i| format!("<div style='flex:none;width:400px;height:100px;background:url(blue_40x20.png?{i})'></div>")).collect();
+    let mut engine = engine_without_prefetch();
+    let mut page = engine.load_html(&format!("<body style='margin:0'><div id=strip style='display:flex;overflow:auto;width:400px'>{backs}</div></body>"), base(), VP);
+    settle(&engine, &mut page);
+    assert!(page.background_images.len() < 8);
+    let strip = by_id(&page, "strip");
+    for step in 1..=44 {
+        engine.set_element_scroll(&mut page, strip, step as f32 * 100.0, 0.0);
+    }
+    settle(&engine, &mut page);
+    assert_eq!(page.background_images.len(), 12);
+}
+
 /// The scroller is in a shadow tree and the pictures are slotted into it; the
 /// strip has no size until later.
 #[test]

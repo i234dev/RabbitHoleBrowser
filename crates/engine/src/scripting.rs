@@ -3737,6 +3737,8 @@ impl Engine {
         if page.anim.script.is_some() && self.sync_script_animations(page) {
             images_changed = true;
         }
+        self.notify_script_animations(page);
+        self.sync_moved_images(page);
         out.merge(link_out);
         out.merge(resize_out);
         out.merge(scroll_out);

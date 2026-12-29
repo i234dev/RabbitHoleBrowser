@@ -3848,6 +3848,8 @@ pub struct AnimationState {
     script_gen: u64,
     /// Elements with script effects in effect (as last applied).
     script_nodes: std::collections::HashSet<NodeId>,
+    /// Elements whose style script animations changed, for the observers.
+    unseen: Vec<NodeId>,
     /// Keyframes of script effects resolved against their element's style.
     script_frames: HashMap<u64, ScriptFrames>,
     /// Indices of the registry's effects in effect, per element, valid
@@ -4968,12 +4970,14 @@ impl Engine {
                 if let Some(slot) = style_slot(page, node) {
                     *slot = Some(Rc::new(style));
                     page.incr.style_patched(key_node(node));
+                    page.note_moved_images(Some(key_node(node)));
                 }
                 return true;
             }
             if let Some(slot) = page.styles.styles.get_mut(node) {
                 let style = Rc::new(style);
                 let old = slot.replace(style.clone());
+                let moved = old.as_ref().is_some_and(|old| old.transform != style.transform || old.transform3d != style.transform3d || old.motion != style.motion);
                 // A transform or opacity step that moves nothing layout reads
                 // (a spinner) repaints without laying the ancestors out again.
                 let clean = page.incr.layout_current() && !page.incr.has_box_damage();
@@ -4990,6 +4994,12 @@ impl Engine {
                     page.incr.style_patched_paint_only();
                 } else {
                     page.incr.style_patched(node);
+                    if !moved {
+                        page.note_moved_images(None);
+                    }
+                }
+                if moved {
+                    page.note_moved_images(Some(node));
                 }
             }
         }
@@ -5193,6 +5203,8 @@ impl Engine {
                         *slot = Some(base);
                         page.incr.style_patched(key_node(n));
                         crate::incremental::redraw_inline_svg(page, key_node(n));
+                        page.note_moved_images(Some(key_node(n)));
+                        page.anim.unseen.push(key_node(n));
                     }
                 }
                 continue;
@@ -5201,9 +5213,21 @@ impl Engine {
                 let Some(s) = style_of(page, n).cloned() else { continue };
                 page.anim.base.insert(n, s);
             }
-            self.apply_overlay(page, n, now);
+            if self.apply_overlay(page, n, now) {
+                page.anim.unseen.push(key_node(n));
+            }
         }
         page.incr.generation() != before
+    }
+
+    /// Observers look at what script animations moved, wherever their values
+    /// were taken in (a script can read a style in the middle of a task).
+    pub(crate) fn notify_script_animations(&self, page: &mut Page) {
+        let unseen = std::mem::take(&mut page.anim.unseen);
+        let Some(host) = page.script.host.as_mut() else { return };
+        for n in unseen {
+            host.invalidate_animated_box(&page.doc, n, || false);
+        }
     }
 
     /// Style of `node` with its CSS effects and the script effects up to
@@ -5666,6 +5690,7 @@ impl Engine {
                     if let Some(slot) = style_slot(page, *n) {
                         *slot = Some(base);
                         page.incr.style_patched(key_node(*n));
+                        page.note_moved_images(Some(key_node(*n)));
                         crate::incremental::redraw_inline_svg(page, key_node(*n));
                     }
                 }

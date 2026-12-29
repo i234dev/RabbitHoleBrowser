@@ -102,6 +102,31 @@ fn a_frame_moved_by_its_parent_sees_it() {
     assert_eq!(after(&mut e, &mut p, "f.style.marginTop = ''"), "d+");
 }
 
+/// What a clipping box shows of a strip while an animation moves it.
+#[test]
+fn an_observer_sees_the_items_of_a_strip_that_an_animation_moves() {
+    let items: String = (0..8).map(|i| format!("<div class=i id=i{i}></div>")).collect();
+    let body = format!("<style>.s {{ overflow: hidden; width: 300px }} #t {{ display: flex; width: max-content }} .i {{ width: 200px; height: 20px; margin-right: 200px }}
+        @keyframes strip {{ to {{ transform: translateX(-2800px) }} }}</style><div class=s><div id=t>{items}</div></div>");
+    for js in [
+        "t.style.transition = 'transform 2s linear'; t.style.transform = 'translateX(-2800px)'",
+        "t.style.animation = 'strip 2s linear forwards'",
+        "t.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-2800px)' }], { duration: 2000, fill: 'forwards' })",
+    ] {
+        let (mut e, mut p) = load(&body);
+        assert_eq!(after(&mut e, &mut p, "io({}, ...document.querySelectorAll('.i'))"), "i0+ i1- i2- i3- i4- i5- i6- i7-");
+        e.eval_in_page(&mut p, &format!("log.length = 0; {js}; 0"));
+        for _ in 0..50 {
+            e.start -= Duration::from_millis(50);
+            let _ = e.tick(&mut p);
+            let _ = e.update_rendering(&mut p);
+            e.flush_display_list(&mut p);
+        }
+        let seen = e.eval_in_page(&mut p, "log.filter(x => x.endsWith('+')).join(' ')");
+        assert_eq!(seen.trim_matches('\''), "i1+ i2+ i3+ i4+ i5+ i6+ i7+", "{js}");
+    }
+}
+
 /// Images that wait to come near the viewport: by attribute and by an observer.
 #[test]
 fn lazy_pictures_load_when_they_come_near() {

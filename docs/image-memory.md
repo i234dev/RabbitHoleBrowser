@@ -37,6 +37,11 @@ lazy-load intervention):
 | `<picture>`, `srcset` | The same `<img>` element decides. |
 | CSS backgrounds, masks, border images | Fetched when their box is within 1250 px (unchanged); the pre-layout fetch is limited to the first 8. |
 
+Images that wait in a scroll container are looked at again each 250 px it
+scrolls; those in a box that an animation moves (a transition, a CSS or script
+animation, a scroll-driven one), some ten times a second and once more at its
+end. With no image waiting nothing is looked at.
+
 Before the first layout nothing is known about positions, so the pre-layout
 prefetch (used by the command line, not by the GUI worker or the agent, which
 loads after the first layout) is limited to the first 16 images and 8

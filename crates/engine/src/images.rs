@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 /// Lazy images start loading this far (CSS px) outside the viewport.
 const LAZY_MARGIN: f32 = 1250.0;
+
+/// Time between two looks at the images that wait in boxes an animation moves.
+const MOVED_LOOK_MS: f64 = 100.0;
 /// Images without `loading=lazy` load (and keep their pixels) within this
 /// many viewports of the visible area, and at least [`LAZY_MARGIN`].
 const AUTO_MARGIN_VIEWPORTS: f32 = 3.0;
@@ -888,6 +891,13 @@ pub struct ImageState {
     last_sync_scroll: (f32, f32),
     /// Images wait to come near (`Status::Deferred`).
     waiting: bool,
+    /// So do background images.
+    waiting_css: bool,
+    /// Boxes that animations moved since the last look at the waiting images
+    /// (None: nothing moved; empty: anything can have).
+    moved: Option<Vec<NodeId>>,
+    /// Engine ms of that look.
+    moved_look: Option<f64>,
     /// Offsets of the scroll containers at the last look at the waiting
     /// images in them, since the last sync.
     looked: HashMap<NodeId, (f32, f32)>,
@@ -971,6 +981,9 @@ impl Default for ImageState {
             bg_pending: HashMap::new(),
             last_sync_scroll: (0.0, 0.0),
             waiting: false,
+            waiting_css: false,
+            moved: None,
+            moved_look: None,
             looked: HashMap::new(),
         }
     }
@@ -1119,8 +1132,16 @@ pub(crate) fn mask_key(url: &str) -> String {
     format!("{}{url}", rabbithole_layout::MASK_IMAGE_KEY_PREFIX)
 }
 
-fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Image>>, out: &mut Vec<(String, ImageRequest)>) {
-    if out.len() >= 64 { return; }
+/// The CSS images not in `have` of the boxes that touch `view`, where layout
+/// has them or where the transforms on and around them (`moved`, outermost
+/// first) take them. Returns whether there are more of them elsewhere.
+fn collect_backgrounds<'a>(b: &'a LayoutBox, moved: &mut Vec<&'a LayoutBox>, view: &Rect, have: &HashMap<String, Arc<Image>>, out: &mut Vec<(String, ImageRequest)>) -> bool {
+    if out.len() >= 64 { return true; }
+    let transformed = b.style.has_transform();
+    if transformed {
+        moved.push(b);
+    }
+    let mut far = false;
     let mut add = |source: &ImageUrl, mask| {
         let key = layout_key(source, mask);
         if out.len() < 64 && !have.contains_key(key.as_ref()) && !out.iter().any(|(k, _)| k == key.as_ref()) {
@@ -1129,15 +1150,24 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
             }
         }
     };
-    if !b.rect.intersect(view).is_empty() {
+    if !b.rect.intersect(view).is_empty()
+        || !moved.is_empty() && !moved.iter().rev().fold(b.rect, |r, m| m.transformed_bounds(r)).intersect(view).is_empty()
+    {
         style_image_sources(&b.style, &mut add);
-    } else if b.rect.is_empty() && b.rect.y >= view.y && b.rect.y <= view.bottom() {
-        // A replaced element can be empty until its content image arrives.
-        b.style.content.for_each_source(&mut |url| add(url, false));
+    } else {
+        if b.rect.is_empty() && b.rect.y >= view.y && b.rect.y <= view.bottom() {
+            // A replaced element can be empty until its content image arrives.
+            b.style.content.for_each_source(&mut |url| add(url, false));
+        }
+        style_image_sources(&b.style, &mut |source, mask| far = far || !have.contains_key(layout_key(source, mask).as_ref()));
     }
     for c in &b.children {
-        collect_backgrounds(c, view, have, out);
+        far |= collect_backgrounds(c, moved, view, have, out);
     }
+    if transformed {
+        moved.pop();
+    }
+    far
 }
 
 /// The boxes of the wanted elements, and whether they can be seen away from
@@ -1295,9 +1325,28 @@ impl Page {
         if state.events.iter().any(|(node, _, _)| !self.holds_image_event(*node)) {
             return Some(0.0);
         }
-        let at = state.next_poll.filter(|_| state.look.stale()).into_iter().chain(state.next_frame).min()?;
-        let origin = state.clock?;
-        Some(at.saturating_duration_since(origin).as_secs_f64() * 1000.0)
+        let moved = state.moved.as_ref().map(|_| state.moved_look.map_or(0.0, |at| at + MOVED_LOOK_MS));
+        let at = state.next_poll.filter(|_| state.look.stale()).into_iter().chain(state.next_frame).min();
+        let at = at.zip(state.clock).map(|(at, origin)| at.saturating_duration_since(origin).as_secs_f64() * 1000.0);
+        at.into_iter().chain(moved).reduce(f64::min)
+    }
+
+    /// An animation moved the box of `node`, or (None) changed the layout:
+    /// images that wait can be near now.
+    pub(crate) fn note_moved_images(&mut self, node: Option<NodeId>) {
+        let state = &mut self.image_state;
+        if !state.waiting && !state.waiting_css {
+            return;
+        }
+        let Some(node) = node else {
+            state.moved = Some(Vec::new());
+            return;
+        };
+        match &mut state.moved {
+            None => state.moved = Some(vec![node]),
+            // (Empty: already anywhere.)
+            Some(nodes) => if !nodes.is_empty() && !nodes.contains(&node) { nodes.push(node) },
+        }
     }
 
     /// Whether the `load` / `error` event of `node` has to wait. Images are
@@ -1770,9 +1819,10 @@ impl Engine {
         if self.loader.load_images {
             let mut bg = Vec::new();
             let everywhere = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
-            collect_backgrounds(&page.layout.root, if page.image_state.defer_off { &everywhere } else { &view }, &page.background_images, &mut bg);
+            let far = collect_backgrounds(&page.layout.root, &mut Vec::new(), if page.image_state.defer_off { &everywhere } else { &view }, &page.background_images, &mut bg);
+            page.image_state.waiting_css = far;
             if let Some(region) = page.image_state.force_rect {
-                collect_backgrounds(&page.layout.root, &region, &page.background_images, &mut bg);
+                collect_backgrounds(&page.layout.root, &mut Vec::new(), &region, &page.background_images, &mut bg);
             }
             for (key, request) in bg {
                 if page.image_state.bg_pending.contains_key(&key) || !may_use(&request.url) {
@@ -1895,7 +1945,7 @@ impl Engine {
     /// (a strip of pictures, a list with a scrollbar of its own): only the
     /// images still waiting inside it are looked at.
     pub(crate) fn sync_scroller_images(&self, page: &mut Page, node: NodeId, before: (f32, f32)) {
-        if !page.image_state.waiting || page.frame_hidden {
+        if !page.image_state.waiting && !page.image_state.waiting_css || page.frame_hidden {
             return;
         }
         let Some(&at) = page.scroll_offsets.get(&node) else { return };
@@ -1904,12 +1954,38 @@ impl Engine {
             return;
         }
         page.image_state.looked.insert(node, at);
+        self.sync_images_in(page, &[node]);
+    }
+
+    /// The same for the boxes that animations moved. As in Chrome, which looks
+    /// some ten times a second while they run, and once more at their end.
+    pub(crate) fn sync_moved_images(&self, page: &mut Page) {
+        if page.image_state.moved.is_none() {
+            return;
+        }
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        if page.image_state.moved_look.is_some_and(|at| now < at + MOVED_LOOK_MS) {
+            return;
+        }
+        page.image_state.moved_look = Some(now);
+        let nodes = page.image_state.moved.take().unwrap_or_default();
+        if page.frame_hidden {
+            return;
+        }
+        // (The frame about to be painted needs it too.)
+        self.relayout_only(page);
+        self.sync_images_in(page, &nodes);
+    }
+
+    /// Start the images that wait inside `nodes` (none: anywhere) if one of
+    /// them is near.
+    fn sync_images_in(&self, page: &mut Page, nodes: &[NodeId]) {
         let view = Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
         let auto_margin = (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
         let ahead = Rect::new(view.x - LAZY_MARGIN, view.y - LAZY_MARGIN, view.w + 2.0 * LAZY_MARGIN, view.h + 2.0 * LAZY_MARGIN);
-        let near = page.image_state.reqs.iter().any(|(&n, r)| {
+        let near = page.image_state.waiting && page.image_state.reqs.iter().any(|(&n, r)| {
             r.status == Status::Deferred && page.doc.is_connected(n)
-                && std::iter::successors(page.doc.flat_parent(n), |&p| page.doc.flat_parent(p)).any(|p| p == node)
+                && (nodes.is_empty() || std::iter::successors(Some(n), |&p| page.doc.flat_parent(p)).any(|p| nodes.contains(&p)))
                 && if is_lazy(&page.doc, n) {
                     page.layout.box_of(&page.doc, n).is_some_and(|b| !b.rect.intersect(&ahead).is_empty() || b.rect.is_empty() && b.rect.y >= ahead.y && b.rect.y <= ahead.bottom())
                         || page.layout.near_scrollports(&page.doc, n, view, LAZY_MARGIN, page.page_scroll)
@@ -1917,6 +1993,13 @@ impl Engine {
                     page.layout.near_scrollports(&page.doc, n, view, auto_margin, page.page_scroll)
                 }
         });
+        let near = near || page.image_state.waiting_css && self.loader.load_images && {
+            let mut found = Vec::new();
+            collect_backgrounds(&page.layout.root, &mut Vec::new(), &ahead, &page.background_images, &mut found);
+            let loader = self.loader.bound_to_frames_of(page);
+            // (Neither those on their way nor those that failed.)
+            found.iter().any(|(key, request)| !page.image_state.bg_pending.contains_key(key) && !matches!(self.loader.cached_image(&request.key(&loader)), Some(None)))
+        };
         if !near {
             return;
         }
