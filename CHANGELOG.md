@@ -67,9 +67,8 @@ whole number of pixels, such a frame is no longer one pixel too low.
 
 The frames a page removes give back their memory while the page stays open. On a
 page of ours whose own frames change every 2 seconds, 0.2.84 ended before 5
-minutes on a Galaxy S8. A build of this version was still running after 10,
-using 409 MB there and 325 MB on a Galaxy A50 (one run on each phone,
-29 December 2026).
+minutes on a Galaxy S8. This version was still running after 8, using 468 MB
+there and 316 MB on a Galaxy A50 (one run on each phone, 30 December 2026).
 
 Pictures with `loading="lazy"` in a strip that scrolls sideways load as you
 reach them; before, those beyond the first few stayed empty. An empty inline

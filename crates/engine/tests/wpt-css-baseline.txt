@@ -18,12 +18,12 @@ dir css/css-masking 306 386
 dir css/css-nesting 17 17
 dir css/css-overflow 579 719
 dir css/css-position 202 253
-dir css/css-sizing 524 571
+dir css/css-sizing 526 571
 dir css/css-text 1294 1550
 dir css/css-text-decor 291 339
 dir css/css-transforms 772 794
 dir css/css-ui 931 962
-dir css/css-values 154 214
+dir css/css-values 164 214
 dir css/css-writing-modes 1063 1162
 dir css/filter-effects 320 370
 dir css/selectors 229 229
@@ -1034,8 +1034,6 @@ fail css/css-sizing/aspect-ratio/block-aspect-ratio-017.html
 fail css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-001.html
 fail css/css-sizing/aspect-ratio/flex-aspect-ratio-038.html
 fail css/css-sizing/aspect-ratio/flex-aspect-ratio-042.html
-fail css/css-sizing/aspect-ratio/grid-aspect-ratio-017.html
-fail css/css-sizing/aspect-ratio/grid-aspect-ratio-025.html
 fail css/css-sizing/aspect-ratio/grid-aspect-ratio-041.html
 fail css/css-sizing/aspect-ratio/intrinsic-size-010.html
 fail css/css-sizing/aspect-ratio/replaced-element-003.html
@@ -1460,16 +1458,6 @@ fail css/css-values/ic-unit-015.html
 fail css/css-values/lh-unit-001.html
 fail css/css-values/max-unitless-zero-invalid.html
 fail css/css-values/min-max-percentage-length-interpolation.html
-fail css/css-values/urls/cross-origin/url-image-cross-origin-anonymous.sub.html
-fail css/css-values/urls/cross-origin/url-image-cross-origin-use-credentials.sub.html
-fail css/css-values/urls/cross-origin/url-image-set-cross-origin-anonymous.sub.html
-fail css/css-values/urls/cross-origin/url-import-cross-origin-anonymous.sub.html
-fail css/css-values/urls/cross-origin/url-import-cross-origin-use-credentials.sub.html
-fail css/css-values/urls/cross-origin/url-svg-filter-cross-origin-anonymous.sub.html
-fail css/css-values/urls/cross-origin/url-svg-filter-cross-origin-use-credentials.sub.html
-fail css/css-values/urls/integrity/url-image-integrity.sub.html
-fail css/css-values/urls/integrity/url-import-integrity.sub.html
-fail css/css-values/urls/integrity/url-svg-filter-integrity.sub.html
 fail css/css-values/urls/referrer-policy/no-referrer-when-downgrade/url-image-referrer-policy-cross-origin.html
 fail css/css-values/urls/referrer-policy/no-referrer-when-downgrade/url-image-referrer-policy-same-origin.html
 fail css/css-values/urls/referrer-policy/no-referrer/url-image-referrer-policy-cross-origin.html
