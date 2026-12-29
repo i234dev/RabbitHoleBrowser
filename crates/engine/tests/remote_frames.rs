@@ -2630,9 +2630,14 @@ fn an_overlay_with_a_remote_frame_in_it_waits_for_the_user() {
     assert_eq!(engine.remove_overlays(&mut asked, false), Removed { left: Some(Left::Frame), ..Default::default() });
     assert_eq!(engine.remove_overlays(&mut asked, true).hidden, 1);
     // Nor is what such a frame lies on.
-    let mut under = engine.load_html(&format!("{}<iframe src='{CHILD}/x' style='position:fixed;left:100px;top:80px;width:200px;height:100px;z-index:9'></iframe>", page("")), url(OWNER), VIEW);
+    let mut under = engine.load_html(&format!("{}<iframe src='{CHILD}/x' style='position:fixed;left:100px;top:80px;width:200px;height:100px;z-index:9'></iframe>", page("<button>Open the app</button>")), url(OWNER), VIEW);
     first(&engine, &mut under);
     assert_eq!(engine.remove_overlays(&mut under, false), Removed { left: Some(Left::Frame), ..Default::default() });
+    // Nor what has a frame of this process with such a frame in it.
+    let inner = format!("<iframe srcdoc=\"<iframe src='{CHILD}/x' style='width:200px;height:100px'></iframe>\" style='width:300px;height:150px'></iframe>");
+    let mut nested = engine.load_html(&page(&inner), url(OWNER), VIEW);
+    wait(&engine, &mut nested, |p| p.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.doc.find_element("iframe").is_some())));
+    assert_eq!(engine.remove_overlays(&mut nested, false), Removed { left: Some(Left::Frame), ..Default::default() });
     // One that pays is not hidden either way, and one that nobody sees says nothing.
     let mut pays = engine.load_html(&page(&format!("<iframe src='{CHILD}/x' allow='payment' style='width:200px;height:100px'></iframe>")), url(OWNER), VIEW);
     first(&engine, &mut pays);

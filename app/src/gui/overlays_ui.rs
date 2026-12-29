@@ -17,8 +17,9 @@ use super::App;
 pub struct Overlays {
     /// Number of the last question, never used again.
     last: u32,
-    /// The document the tab shows (`FromContent::Committed`).
-    load: u32,
+    /// The document the tab shows: the epoch of its process and its number
+    /// there (`FromContent::Committed`); each process counts from the start.
+    shown: (u64, u32),
     /// The question that has no answer yet.
     asked: Option<u32>,
     /// Something is hidden, or the page freed.
@@ -55,16 +56,20 @@ impl Overlays {
     pub(super) fn new_document(&mut self) {
         let late = self.asked.is_some();
         self.forget();
-        if late { self.notice = Some(Notice { text: "Nothing removed: the page changed", button: None, made: Instant::now() }); }
+        if late { self.say_changed(); }
     }
 
-    /// The number of the document that is now shown.
-    pub(super) fn committed(&mut self, load: u32) {
-        self.load = load;
+    fn say_changed(&mut self) {
+        self.notice = Some(Notice { text: "Nothing removed: the page changed", button: None, made: Instant::now() });
+    }
+
+    /// The document that is now shown.
+    pub(super) fn committed(&mut self, epoch: u64, load: u32) {
+        self.shown = (epoch, load);
     }
 
     fn forget(&mut self) {
-        *self = Overlays { last: self.last, load: self.load, ..Default::default() };
+        *self = Overlays { last: self.last, shown: self.shown, ..Default::default() };
     }
 
     fn ask(&mut self) -> u32 {
@@ -122,14 +127,22 @@ impl App {
     pub(super) fn remove_overlays(&mut self, anyway: bool) {
         if self.active_web_site().is_none() { return; }
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let (ask, load) = (tab.overlays.ask(), tab.overlays.load);
+        // (Another process has the tab, and what is on screen is of the last.)
+        if tab.content.as_ref().is_some_and(|c| c.epoch != tab.overlays.shown.0) {
+            tab.overlays.say_changed();
+            self.request_redraw();
+            return;
+        }
+        let (ask, load) = (tab.overlays.ask(), tab.overlays.shown.1);
         tab.send(ToContent::RemoveOverlays { ask, load, anyway });
     }
 
     pub(super) fn show_overlays(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         tab.overlays.forget();
-        tab.send(ToContent::ShowOverlays { load: tab.overlays.load });
+        if tab.content.as_ref().is_none_or(|c| c.epoch == tab.overlays.shown.0) {
+            tab.send(ToContent::ShowOverlays { load: tab.overlays.shown.1 });
+        }
         self.request_redraw();
     }
 
@@ -233,6 +246,30 @@ mod tests {
         assert!(!app.tabs[idx].overlays.removed);
         app.tabs[idx].new_document();
         assert!(app.overlay_bar(area).is_none(), "nothing was asked of that one");
+    }
+
+    /// The first document of every process has the same number.
+    #[test]
+    fn a_wish_for_the_page_of_the_last_process_is_not_sent_to_the_next() {
+        use crate::gui::content::ContentHandle;
+        let mut app = app("overlays-process");
+        let (idx, area) = (app.active, app.chrome().page_area());
+        let wishes = |sent: Vec<ToContent>| sent.into_iter().filter(|m| matches!(m, ToContent::RemoveOverlays { load: 1, .. } | ToContent::ShowOverlays { load: 1 })).count();
+        let (first, sent) = ContentHandle::detached(7, 1, None);
+        app.tabs[idx].content = Some(first);
+        app.tabs[idx].overlays.committed(1, 1);
+        app.remove_overlays(false);
+        app.show_overlays();
+        assert_eq!(wishes(sent()), 2);
+        let (second, sent) = ContentHandle::detached(7, 2, None);
+        app.tabs[idx].content = Some(second);
+        app.remove_overlays(false);
+        assert!(app.overlay_bar(area).unwrap().1.starts_with("Nothing removed") && app.tabs[idx].overlays.asked.is_none());
+        app.show_overlays();
+        assert_eq!(wishes(sent()), 0);
+        app.tabs[idx].overlays.committed(2, 1);
+        app.remove_overlays(false);
+        assert_eq!(wishes(sent()), 1);
     }
 
     #[test]

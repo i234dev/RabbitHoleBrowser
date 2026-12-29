@@ -119,31 +119,50 @@ fn ancestors(doc: &Document, n: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     std::iter::successors(Some(n), |&n| doc.flat_parent(n))
 }
 
-/// Are there more elements below `root` than are looked at?
-fn is_too_large(doc: &Document, root: NodeId) -> bool {
-    let mut stack = vec![root];
-    let mut seen = 0;
-    while let Some(n) = stack.pop() {
-        seen += 1;
-        if seen > NODES { return true; }
-        stack.extend(doc.flat_children(n));
+/// Are there more elements below `root`, and in the frames there, than are
+/// looked at?
+fn is_too_large(page: &Page, root: NodeId) -> bool {
+    fn count(page: &Page, root: NodeId, seen: &mut usize) {
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            *seen += 1;
+            if *seen > NODES { return; }
+            if let Some(child) = frame_page(page, n) { count(child, Document::ROOT, seen); }
+            stack.extend(page.doc.flat_children(n));
+        }
     }
-    false
+    let mut seen = 0;
+    count(page, root, &mut seen);
+    seen > NODES
 }
 
-/// A frame of another process, or one still to come, that takes some room.
+/// The page in the frame `n`, when it is in this process.
+fn frame_page(page: &Page, n: NodeId) -> Option<&Page> {
+    if !matches!(page.doc.tag(n), Some("iframe" | "frame")) { return None; }
+    page.frames.get(n).and_then(|c| c.page.as_deref())
+}
+
+/// A frame of another process, or one still to come, that takes some room;
+/// or one with such a frame in it.
 fn is_unreadable(page: &Page, n: NodeId) -> bool {
     matches!(page.doc.tag(n), Some("iframe" | "frame")) && rendered(page, n) && page.layout_rect_of(n).is_some_and(|r| r.w * r.h >= 2000.0)
-        && page.frames.get(n).is_none_or(|c| c.is_elsewhere())
+        && (page.frames.get(n).is_none_or(|c| c.is_elsewhere())
+            || frame_page(page, n).is_some_and(|p| p.doc.body().is_some_and(|b| any_below(&p.doc, b, |n| is_unreadable(p, n)))))
 }
 
-/// Does `test` hold for `root` or for something rendered below it?
-fn any_below(doc: &Document, root: NodeId, mut test: impl FnMut(NodeId) -> bool) -> bool {
+/// Does `test` hold for `root` or for something rendered below it? Of a tree
+/// that is too large it is not known: false.
+fn any_below(doc: &Document, root: NodeId, test: impl FnMut(NodeId) -> bool) -> bool {
+    any_of(doc, root, NODES, test)
+}
+
+/// The same with `most` elements looked at.
+fn any_of(doc: &Document, root: NodeId, most: usize, mut test: impl FnMut(NodeId) -> bool) -> bool {
     let mut stack = vec![root];
     let mut seen = 0;
     while let Some(n) = stack.pop() {
         seen += 1;
-        if seen > NODES { return false; }
+        if seen > most { return false; }
         if doc.element(n).is_some() && test(n) { return true; }
         stack.extend(doc.flat_children(n));
     }
@@ -156,7 +175,12 @@ fn fills(page: &Page, n: NodeId, root: NodeId) -> bool {
     area(root) > 0.0 && area(n) * 2.0 >= area(root)
 }
 
-/// A field for a password or a payment, or a frame that may take one.
+/// Is there a field for a password or a payment below `root`, or a frame
+/// that may take one? However large it is: such a thing is never hidden.
+fn asks_sign_in(page: &Page, root: NodeId) -> bool {
+    any_of(&page.doc, root, usize::MAX, |n| is_sign_in(page, n))
+}
+
 fn is_sign_in(page: &Page, n: NodeId) -> bool {
     let doc = &page.doc;
     let has = |name: &str, words: &[&str]| doc.attr(n, name).is_some_and(|v| {
@@ -166,7 +190,7 @@ fn is_sign_in(page: &Page, n: NodeId) -> bool {
         Some("input") => has("type", &["password"]) || has("autocomplete", &["username", "current-password", "new-password", "one-time-code"])
             || doc.attr(n, "autocomplete").is_some_and(|v| v.split_ascii_whitespace().any(|w| w.to_ascii_lowercase().starts_with("cc-"))),
         Some("iframe" | "frame") => has("allow", &["payment"])
-            || page.frames.get(n).and_then(|c| c.page.as_deref()).is_some_and(|p| p.doc.body().is_some_and(|b| any_below(&p.doc, b, |n| is_sign_in(p, n)))),
+            || frame_page(page, n).is_some_and(|p| p.doc.body().is_some_and(|b| asks_sign_in(p, b))),
         _ => false,
     }
 }
@@ -288,7 +312,7 @@ impl Look {
             // whose styles lock it, does not.
             if bar.is_some_and(|bottom| !(bottom && low_sheet)) { continue; }
             if layer.points * 4 < POINTS && dimmed == 0 && bar.is_none() && modal != Some(layer.root) { continue; }
-            if any_below(&page.doc, layer.root, |n| is_sign_in(page, n)) { return Err(Left::SignIn); }
+            if asks_sign_in(page, layer.root) { return Err(Left::SignIn); }
             if holds_typed(page, layer.root) { return Err(Left::Typed); }
             // (A backdrop that came in the click may be all that was seen of it.)
             let opened = page.overlays_are_current() && page.overlays.opened.iter().any(|&o| {
@@ -299,7 +323,7 @@ impl Look {
                 self.kept = true;
                 continue;
             }
-            if !anyway && is_too_large(&page.doc, layer.root) { return Err(Left::Large); }
+            if !anyway && is_too_large(page, layer.root) { return Err(Left::Large); }
             if !anyway && any_below(&page.doc, layer.root, |n| is_unreadable(page, n)) { return Err(Left::Frame); }
             chosen.push(layer.root);
         }

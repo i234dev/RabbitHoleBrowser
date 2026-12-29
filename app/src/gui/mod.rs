@@ -3342,7 +3342,7 @@ impl App {
                 }
             }
             FromContent::Committed { load, url, title, push_history, source, opaque } => {
-                self.tabs[idx].overlays.committed(load);
+                self.tabs[idx].overlays.committed(epoch, load);
                 // The old picture may stay up: its touch areas are not the
                 // new document's.
                 if let Some(frame) = self.tabs[idx].frame.as_mut() {

@@ -131,6 +131,23 @@ fn a_dialog_stays_when_the_user_opened_it_or_wrote_in_it() {
     assert_eq!(e.remove_overlays(&mut page, false).hidden, 1);
 }
 
+/// All that was seen to come in the click is the backdrop beside the dialog.
+#[test]
+fn a_dialog_beside_the_backdrop_the_user_opened_stays() {
+    let both = "<div id=shade style='display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:8'></div>\
+        <div id=box style='display:none;position:fixed;left:10%;right:10%;top:30%;height:15%;background:#fff;z-index:9'><p>Order the posts?</p><button>Close</button></div>\
+        <button id=both style='position:absolute;left:200px;top:0;width:120px;height:40px' onclick=\"shade.style.display = box.style.display = 'block'\">Order</button>";
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}{both}", page!("dialog-press")));
+    e.click_at(&mut page, 260.0, 20.0, M);
+    assert_eq!(eval(&e, &mut page, "box.style.display"), "block");
+    untouched(&e, &mut page, Some(Left::Opened), "a dialog and its backdrop");
+    // The same, opened by the page.
+    let mut page = load(&mut e, &format!("{}{both}", page!("dialog-press")));
+    eval(&e, &mut page, "both.click()");
+    assert_eq!(e.remove_overlays(&mut page, false).hidden, 2);
+}
+
 #[test]
 fn a_header_and_a_button_at_a_corner_stay_when_a_sheet_goes() {
     let bars = "<div id=top style='position:fixed;top:0;left:0;right:0;height:50px;background:#eee;z-index:200'>Forum</div>\
@@ -234,6 +251,10 @@ fn what_is_too_large_to_look_at_waits_for_the_user() {
     let mut page = load(&mut e, &format!("{}{SHEET}{many}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));
     untouched(&e, &mut page, Some(Left::Large), "a large sheet");
     assert_eq!(e.remove_overlays(&mut page, true), Removed { hidden: 1, freed: true, ..Default::default() });
+    // A password before all that is found, whatever the user says.
+    let asks = SHEET.replace("<p>", "<input type=password><p>");
+    let mut page = load(&mut e, &format!("{}{asks}{many}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));
+    assert_eq!(e.remove_overlays(&mut page, true), Removed { left: Some(Left::SignIn), ..Default::default() });
 }
 
 #[test]
