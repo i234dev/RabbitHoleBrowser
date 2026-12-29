@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- A modal dialog the page opens by itself and does not let go. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Modal</title>
+<style>
+  body { margin: 0; font: 16px/20px sans-serif }
+  p { margin: 0 0 20px }
+  dialog { width: 80%; height: 40% }
+</style>
+<main id="list"></main>
+<script>
+  for (let i = 1; i <= 60; i++) {
+    const p = document.createElement('p');
+    p.innerHTML = `<a href="#post${i}">Post ${i}</a>: what the people of the forum wrote about it today, in one line or two.`;
+    document.getElementById('list').append(p);
+  }
+</script>
+<dialog id="ask"><p>Go on in the app</p><button>Open the app</button></dialog>
+<script>
+  const ask = document.getElementById('ask');
+  ask.addEventListener('cancel', e => e.preventDefault());
+  ask.showModal();
+</script>

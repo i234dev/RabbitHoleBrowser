@@ -1,0 +1,23 @@
+<!doctype html>
+<!-- A dialog in which the user writes. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Typed text</title>
+<style>
+  body { margin: 0; font: 16px/20px sans-serif }
+  p { margin: 0 0 20px }
+  .dim { position: fixed; inset: 0; background: rgba(0, 0, 0, .5); display: none; z-index: 5 }
+  .dim.on { display: block }
+  .box { position: absolute; left: 10%; right: 10%; top: 25%; height: 50%; background: #fff }
+  body.stop-scroll { overflow: hidden }
+</style>
+<main id="list"></main>
+<script>
+  for (let i = 1; i <= 60; i++) {
+    const p = document.createElement('p');
+    p.innerHTML = `<a href="#post${i}">Post ${i}</a>: what the people of the forum wrote about it today, in one line or two.`;
+    document.getElementById('list').append(p);
+  }
+</script>
+<div class="dim on"><div class="box" role="dialog"><p>Leave your e-mail</p><input id="mail" type="email"></div></div>
+<script>document.body.classList.add('stop-scroll');</script>
