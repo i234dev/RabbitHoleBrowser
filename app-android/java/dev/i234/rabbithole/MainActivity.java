@@ -358,17 +358,14 @@ public class MainActivity extends RendererActivity {
         }
     }
 
-    /** Relaunch the app shortly after this process ends (last resort). */
+    /**
+     * Relaunch the app when this process, which ends at once, is gone (last
+     * resort). To be called while the app is in front (see RestartActivity).
+     */
     public void scheduleRestart() {
         try {
-            Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
-            if (launch == null) {
-                return;
-            }
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-            int flags = PendingIntent.FLAG_CANCEL_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
-            PendingIntent pi = PendingIntent.getActivity(this, 4103, launch, flags);
-            ((android.app.AlarmManager) getSystemService(Context.ALARM_SERVICE)).set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 500, pi);
+            startActivity(new Intent(this, RestartActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_NO_ANIMATION | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS));
         } catch (RuntimeException e) {
             // The user can start the app again from the launcher.
         }

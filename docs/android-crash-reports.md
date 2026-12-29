@@ -60,6 +60,16 @@ rewritten when events change and when the peak memory grew by 16 MB.
 OEM killer); `about:crashes?exit` calls `exit(3)`. Also `?panic`, `?segv`,
 `?abort`, `?tabpanic`.
 
+## Restart after a fault
+
+When the browser's thread panics with the app in front, the process saves the
+report, opens `RestartActivity` (a process of its own, not exported, not in the
+recent apps) and ends. That activity shows the launch screen until the process
+is gone and opens the launcher activity, which restores the session. A second
+panic before the user touched the page does not restart; the next launch shows
+the home page with the tabs asleep. Nothing restarts from a private window or
+when the app was not in front.
+
 ## Back key and relaunch
 
 `MainActivity.onBackPressed` (the Back key and the back gesture) is routed to
