@@ -6827,6 +6827,60 @@ fn request_target_space_is_checked_once_and_survives_cloning() {
     assert_eq!(out, vec!["local local local 1", "unknown loopback", "TypeError"]);
 }
 
+/// A request that named no target space says "unknown": no reason to refuse it
+/// as the init of another one, in the page or in a worker.
+#[test]
+fn a_request_can_be_the_init_of_another() {
+    let (mut env, mut host) = setup("<body></body>");
+    env.fetches.insert("https://example.test/two".into(), (200, "text/plain".into(), "answer".into()));
+    let script = r#"(async () => {
+        const at = 'https://example.test/', out = [];
+        const from = () => new Request(at + 'one', { method: 'PUT', headers: { 'x-a': '1' }, body: 'one' });
+        const r = new Request(at + 'two', from());
+        out.push(r.url === at + 'two', r.method, r.headers.get('x-a'), r.targetAddressSpace, await r.text());
+        for (const v of ['local', 'loopback', 'public', 'unknown'])
+          out.push(new Request(at, new Request(at, { targetAddressSpace: v })).targetAddressSpace);
+        for (const v of ['', 'Unknown', 'other', null])
+          try { new Request(at, { targetAddressSpace: v }); out.push('taken'); } catch (e) { out.push(e.name); }
+        out.push(await (await fetch(at + 'two', from())).text());
+        out.push(await (await fetch(at + 'two', { targetAddressSpace: 'unknown' })).text());
+        await fetch(at + 'two', { targetAddressSpace: 'other' }).then(() => out.push('taken'), e => out.push(e.name));
+        return out.join(' ');
+    })()"#;
+    env.fetches.insert("https://example.test/dir/w.js".into(), (200, "text/javascript".into(), format!("{script}.then(t => postMessage(t), e => postMessage(String(e)));")));
+    let want = "true PUT 1 unknown one local loopback public unknown TypeError TypeError TypeError TypeError answer answer TypeError";
+    let page = run(&mut env, &mut host, &format!("{script}.then(t => console.log(t), e => console.log(String(e)));"));
+    assert_eq!(page, [want]);
+    let before = env.logs.len();
+    run(&mut env, &mut host, "new Worker('/dir/w.js').onmessage = e => console.log(e.data);");
+    for turn in 1..=10 {
+        host.run_timers(&mut env, 1000.0 + 10.0 * turn as f64);
+        host.run_jobs(&mut env);
+    }
+    let worker: Vec<_> = env.logs[before..].iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(worker, [want]);
+}
+
+/// What is sent: "unknown" is the same request as one without the option, so
+/// the address it reaches decides if it needs the permission. A named space
+/// stays with the request that brings it.
+#[test]
+fn a_target_space_from_an_init_request_goes_with_the_fetch() {
+    let (mut env, mut host) = setup("<body></body>");
+    env.background_requests = Some(Vec::new());
+    run(&mut env, &mut host, r#"
+        const bare = new Request('/bare'), local = new Request('/local', { targetAddressSpace: 'local' });
+        const loopback = new Request('/loopback', { targetAddressSpace: 'loopback' });
+        for (const init of [undefined, bare, { targetAddressSpace: 'unknown' }, local, loopback]) {
+          fetch('/direct', init); fetch(new Request('/made', init));
+        }
+    "#);
+    let sent = env.background_requests.take().unwrap();
+    let spaces: Vec<_> = sent.iter().map(|(r, _)| r.target_address_space).collect();
+    use rabbithole_net::local_network::AddressSpace::{Local, Loopback};
+    assert_eq!(spaces, [None, None, None, None, None, None, Some(Local), Some(Local), Some(Loopback), Some(Loopback)]);
+}
+
 #[test]
 fn request_init_priority_is_accepted_but_not_exposed() {
     let out = logs_of(

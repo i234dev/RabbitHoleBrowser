@@ -2022,13 +2022,13 @@ fn target_space_name(space: Option<AddressSpace>) -> &'static str {
 
 fn request_target_space(realm: &mut Realm, init: &Value, input: &Value) -> JsResult<Option<AddressSpace>> {
     let mut value = dict_value(realm, init, "targetAddressSpace")?;
-    let inherited = value.is_undefined();
-    if inherited {
+    if value.is_undefined() {
         let Some(id) = request_id(realm, input) else { return Ok(None) };
         value = request_slot(realm, id, "targetAddressSpace");
     }
     match realm.to_rust_string(value)?.as_str() {
-        "unknown" if inherited => Ok(None),
+        // The value of a request that named none; one passed as the init brings it.
+        "unknown" => Ok(None),
         "public" => Ok(Some(AddressSpace::Public)),
         "local" => Ok(Some(AddressSpace::Local)),
         "loopback" => Ok(Some(AddressSpace::Loopback)),
