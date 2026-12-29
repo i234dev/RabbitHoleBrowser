@@ -3,7 +3,7 @@
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
 use crate::access::AccessPolicy;
-use crate::local_network::{AddressSpace, Check, Peer, DENIED};
+use crate::local_network::{AddressSpace, Check, Peer, DENIED, NOBODY};
 use crate::auth::{AuthQuestion, Challenge, Credentials, Sent, Space};
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
@@ -2438,6 +2438,8 @@ impl Fetcher {
             if let (Some(check), Lookup::Fresh(e) | Lookup::StaleWhileRevalidate(e) | Lookup::Revalidate(e, _)) = (check, &found) {
                 if !e.peer.is_some_and(|peer| peer.still_describes(url)) {
                     found = Lookup::Miss;
+                } else if e.peer.is_some_and(|peer| crate::transport::asks_for_nobody(url, peer, check)) {
+                    return Err(FetchError::Other(NOBODY.into()));
                 } else if !check.permits_peer(e.peer) {
                     return Err(FetchError::Other(DENIED.into()));
                 }

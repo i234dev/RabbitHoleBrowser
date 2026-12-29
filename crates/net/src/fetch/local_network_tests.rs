@@ -2,7 +2,7 @@
 //! wall-clock sleeps or remote hosts are required.
 use super::*;
 use crate::local_network::{LocalNetwork, Permission};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 fn url(text: &str) -> Url { Url::parse_absolute(text).unwrap() }
 
@@ -212,4 +212,178 @@ fn explicit_local_target_is_a_constraint_and_never_a_grant() {
         }
         grants.0.store(false, SeqCst);
     }
+}
+
+/// A user who is asked: `answer` says what happens then.
+struct User<F> {
+    asked: AtomicUsize,
+    known: Mutex<Option<bool>>,
+    answer: F,
+}
+
+impl<F: Fn() -> bool + Send + Sync> Permission for User<F> {
+    fn decision(&self, _: &str, _: AddressSpace) -> Option<bool> { *self.known.lock().unwrap() }
+    fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, _: &crate::local_network::PermissionScope) -> bool {
+        if let Some(known) = self.decision(origin, space) { return known; }
+        if !may_prompt { return false; }
+        self.asked.fetch_add(1, SeqCst);
+        let answer = (self.answer)();
+        *self.known.lock().unwrap() = Some(answer);
+        answer
+    }
+}
+
+fn visited<F: Fn() -> bool + Send + Sync + 'static>(answer: F) -> (Fetcher, LocalNetwork, Arc<User<F>>) {
+    let user = Arc::new(User { asked: AtomicUsize::new(0), known: Mutex::new(None), answer });
+    let policy = LocalNetwork::new(user.clone());
+    policy.delivered(&url("https://page.test/"), Some("192.0.2.1".parse().unwrap()), true, true);
+    let mut fetcher = Fetcher::isolated();
+    fetcher.local_network = Some(policy.clone());
+    fetcher.block_trackers = false;
+    (fetcher, policy, user)
+}
+
+fn from_page(address: &str) -> Request {
+    Request::get(url(address)).from_client(Initiator::of(&url("https://page.test/"))).with_dest(Destination::Image)
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// What each connection to a local server sent, up to the end of its headers.
+fn listen(listener: std::net::TcpListener) -> Arc<Mutex<Vec<Vec<u8>>>> {
+    use std::io::{Read as _, Write as _};
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || for mut conn in listener.incoming().flatten() {
+        let (mut got, mut byte) = (Vec::new(), [0; 1]);
+        while !got.ends_with(b"\r\n\r\n") && matches!(conn.read(&mut byte), Ok(1)) { got.push(byte[0]); }
+        let answers = !got.is_empty();
+        log.lock().unwrap().push(got);
+        if answers { let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Type: image/png\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); }
+    });
+    seen
+}
+
+fn until(mut done: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        if std::time::Instant::now() > end { return false; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn why<T>(result: Result<T, FetchError>) -> String {
+    match result { Err(FetchError::Other(why)) => why, Err(other) => format!("other: {other}"), Ok(_) => "an answer".into() }
+}
+
+#[test]
+fn nobody_at_the_address_is_no_question() {
+    let (fetcher, _, user) = visited(|| true);
+    let port = free_port();
+    for host in ["localhost", "127.0.0.1"] {
+        let address = format!("http://{host}:{port}/");
+        assert_eq!(why(fetcher.request(&from_page(&address))), NOBODY);
+        let socket = url(&address.replace("http", "ws"));
+        let page = Initiator::of(&url("https://page.test/"));
+        let error = crate::websocket::connect_raw(&fetcher, &socket, &[], &page, &crate::client::CancelToken::new()).err().unwrap();
+        assert_eq!(error, NOBODY);
+    }
+    assert_eq!((user.asked.load(SeqCst), *user.known.lock().unwrap()), (0, None), "asked, or remembered");
+}
+
+#[test]
+fn a_server_sees_an_empty_connection_before_the_answer_and_the_request_after() {
+    for allow in [true, false] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://127.0.0.1:{}/x", listener.local_addr().unwrap().port());
+        let seen = listen(listener);
+        let at_question = seen.clone();
+        let (fetcher, _, user) = visited(move || {
+            assert!(until(|| !at_question.lock().unwrap().is_empty()));
+            assert_eq!(*at_question.lock().unwrap(), [Vec::<u8>::new()], "something was sent");
+            allow
+        });
+        let result = fetcher.request(&from_page(&address));
+        assert_eq!(user.asked.load(SeqCst), 1);
+        if allow {
+            assert_eq!(result.unwrap().body, b"ok");
+            assert!(seen.lock().unwrap()[1].starts_with(b"GET /x "));
+        } else {
+            assert_eq!(why(result), DENIED);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+        // What the user said counts from then on: no more empty connections.
+        let _ = fetcher.request(&from_page(&format!("{address}?again")));
+        assert_eq!((user.asked.load(SeqCst), seen.lock().unwrap().iter().filter(|got| got.is_empty()).count()), (1, 1));
+    }
+}
+
+#[test]
+fn a_server_that_leaves_while_the_user_is_asked_is_an_ordinary_failure() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    let held = Mutex::new(Some(listener));
+    let (fetcher, _, user) = visited(move || { held.lock().unwrap().take(); true });
+    assert!(matches!(fetcher.request(&from_page(&address)), Err(FetchError::Io(_))));
+    assert_eq!(user.asked.load(SeqCst), 1);
+}
+
+#[test]
+fn a_stored_answer_asks_only_while_its_server_is_there() {
+    let (fetcher, _, user) = visited(|| false);
+    let address = format!("https://public-name.test:{}/", free_port());
+    store(&fetcher, &address, Some("127.0.0.1"), None);
+    assert_eq!(why(fetcher.run_hops(&ask(&address), false)), NOBODY);
+    assert_eq!(user.asked.load(SeqCst), 0);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("https://public-name.test:{}/", listener.local_addr().unwrap().port());
+    let _seen = listen(listener);
+    store(&fetcher, &address, Some("127.0.0.1"), None);
+    assert_eq!(why(fetcher.run_hops(&ask(&address), false)), DENIED);
+    assert_eq!(user.asked.load(SeqCst), 1);
+}
+
+#[test]
+fn a_page_that_tries_many_ports_runs_out_of_connections() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let served = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    let seen = listen(listener);
+    let (fetcher, policy, user) = visited(|| false);
+    let ports: Vec<_> = (0..60).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let addresses: Vec<_> = ports.iter().map(|l| format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port())).collect();
+    drop(ports);
+    std::thread::scope(|scope| for some in addresses.chunks(6) {
+        let fetcher = &fetcher;
+        scope.spawn(move || for address in some { assert_eq!(why(fetcher.request(&from_page(address))), NOBODY); });
+    });
+    // Too many already: one that does serve looks the same, also to a frame.
+    let mut frame = fetcher.clone();
+    frame.local_network = Some(policy.child());
+    for fetcher in [&fetcher, &frame] { assert_eq!(why(fetcher.request(&from_page(&served))), NOBODY); }
+    assert_eq!((user.asked.load(SeqCst), seen.lock().unwrap().len()), (0, 0));
+    policy.delivered(&url("https://page.test/"), Some("192.0.2.1".parse().unwrap()), true, true);
+    assert_eq!(why(fetcher.request(&from_page(&served))), DENIED);
+    assert_eq!(user.asked.load(SeqCst), 1);
+}
+
+#[test]
+fn a_page_that_leaves_connects_no_more() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    let seen = listen(listener);
+    let (fetcher, policy, user) = visited(|| true);
+    let check = policy.request(&Initiator::of(&url("https://page.test/")), false, None);
+    let turns: Vec<_> = (1..=2).map(|port| check.probe(([127, 0, 0, 1], port).into()).expect("a turn")).collect();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| fetcher.request(&from_page(&address)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished(), "two at once");
+        policy.forget_document();
+        assert!(waiting.join().unwrap().is_err());
+    });
+    drop(turns);
+    assert_eq!((user.asked.load(SeqCst), seen.lock().unwrap().len()), (0, 0));
 }
