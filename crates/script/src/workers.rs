@@ -521,7 +521,7 @@ impl ScriptHost {
                     break;
                 }
                 w.gc_last = Some(now);
-                w.gc_check = w.host.realm().gc_between_tasks(deadline);
+                w.gc_check = w.host.realm().gc_idle(deadline);
             }
         }
     }

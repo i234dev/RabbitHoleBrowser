@@ -2114,18 +2114,6 @@ impl Realm {
         self.gc_idle_pending()
     }
 
-    /// [`Realm::gc_idle`] between two tasks of a heap whose code may run
-    /// under natives that forbid collecting from start to end (a worker's
-    /// message handlers). It has no other safe point, so the limit to the
-    /// growth between cycles holds here too, whatever the deadline.
-    pub fn gc_between_tasks(&mut self, deadline: std::time::Instant) -> bool {
-        if self.gc_idle_slices_work() && self.can_move_storage() && self.gc_emergency(crate::alloc::thread_bytes_in_use()) {
-            self.gc_slice(crate::heap::GcBudget::unlimited(), false);
-            return self.gc_idle_pending();
-        }
-        self.gc_idle(deadline)
-    }
-
     /// Ask for one full collection in idle time even if the heap is not
     /// past its trigger: the next `gc_idle` calls run a cycle and then
     /// shrink the object table (what `gc_and_shrink` does, without the
@@ -2841,28 +2829,6 @@ mod gc_pacing_tests {
         assert!(r.heap.try_get(born).is_some());
         assert!(r.heap.try_get(dead).is_none());
         assert!(!r.gc_emergency(r.gc_bytes_base));
-    }
-
-    #[test]
-    fn a_heap_without_safe_points_is_collected_between_its_tasks() {
-        let mut r = incremental();
-        r.gc();
-        r.gcx.hard_growth = 64 * crate::heap::SLOT_BYTES;
-        let before = r.heap.gc_cycles;
-        let dead = r.new_object();
-        // A task that allocates past the limit under a blocked native.
-        r.gc_block = 1;
-        for _ in 0..64 {
-            r.new_object();
-            r.maybe_gc();
-        }
-        assert!(!r.gc_between_tasks(Instant::now()));
-        assert_eq!(r.heap.gc_cycles, before);
-        r.gc_block = 0;
-        // No time at all: the limit comes first.
-        r.gc_between_tasks(Instant::now());
-        assert_eq!(r.heap.gc_cycles, before.wrapping_add(1));
-        assert!(r.heap.try_get(dead).is_none());
     }
 
     #[test]
