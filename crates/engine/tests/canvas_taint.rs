@@ -1003,7 +1003,7 @@ fn hostile_workers_receive_no_tainted_pixels() {
 }
 
 /// A network broker's answer of status 0 (an opaque one) to a CORS image
-/// request grants nothing, whatever it brings.
+/// request grants nothing, whatever it brings: the image is not even shown.
 #[test]
 fn a_status_zero_answer_grants_nothing() {
     use rabbithole_net::{BrokeredResponse, BrokeredSocket, FetchError, NetworkBroker, RedirectCheck, Request, Response, ResponseType, Url};
@@ -1034,7 +1034,7 @@ fn a_status_zero_answer_grants_nothing() {
         }
         engine.eval_in_page(&mut page, "out")
     };
-    assert_eq!((verdict(200), verdict(0)), ("'read'".to_string(), "'no'".to_string()));
+    assert_eq!((verdict(200), verdict(0)), ("'read'".to_string(), "'error'".to_string()));
 }
 
 /// A page that replaces `ImageData` and the accessors of its prototype changes
