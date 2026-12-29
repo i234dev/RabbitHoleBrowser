@@ -39,6 +39,8 @@ const MIN_FRAME_AGE: Duration = Duration::from_secs(5);
 /// how often it looks.
 const PLACE_WAIT: Duration = Duration::from_secs(1);
 const PLACE_LOOK: Duration = Duration::from_millis(16);
+/// How often a frame the full pool refused looks for a free place.
+const BLOCKED_LOOK: Duration = Duration::from_secs(2);
 const FRAME_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an owner has to show the frame element fullscreen.
 const FULLSCREEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -322,6 +324,8 @@ pub(super) struct Tree {
     departures: Departures,
     input: input::Input,
     display: view::Display,
+    /// The user has just pressed a refused frame to open it.
+    asked: bool,
 }
 
 fn next_epoch(app: &mut App) -> u64 {
@@ -675,7 +679,7 @@ impl Tree {
         self.enforce_budget(app, idx, Some(pos), 1);
         // Match Host::start. Only ordinary documents can join a renderer.
         if !embedding.origin_sandboxed && idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
-            app.make_room_for_frame(tab, epoch, &site, self.partition);
+            app.make_room_for_frame(tab, epoch, &site, self.partition, self.may_cost());
         }
         let mut config = if embedding.origin_sandboxed {
             // The one document owns the resources. Nothing is retained in
@@ -1110,23 +1114,24 @@ impl Tree {
         for pos in restore { self.restore(app, idx, pos); }
     }
 
-    /// Frames that may be released now: distant (over a screen and a half
-    /// from the viewport), root-owned, committed, started over five seconds
-    /// ago, with no state a reload would lose (input, own scroll, focus, media,
-    /// messages exchanged with the owner, a URL the page changed, a one-time
-    /// token) and no frames of their own. `near`: of a tab behind, distant or
-    /// not. Position, distance, request.
-    fn release_candidates(&self, skip: Option<usize>, near: bool) -> Vec<(usize, f32, Request)> {
+    /// Frames that may be released now: root-owned, committed, started over
+    /// five seconds ago and with no frames of their own. `Give` says what else.
+    /// Position, distance, request.
+    fn release_candidates(&self, skip: Option<usize>, give: Give) -> Vec<(usize, f32, Request)> {
         let now = Instant::now();
         let mut found = Vec::new();
         for (pos, node) in self.nodes.iter().enumerate() {
-            if Some(pos) == skip || node.waiting.is_some() || !(node.distant || near) || node.owner.tab & CHILD != 0 { continue; }
+            if Some(pos) == skip || node.waiting.is_some() || !(node.distant || give != Give::Distant) || node.owner.tab & CHILD != 0 { continue; }
             let Some(doc) = node.document.as_ref() else { continue };
-            if doc.state.holds_user_work() || now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
+            if doc.state.audible || doc.state.typed && give < Give::Typed || now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
+            // It is loading (a form it sent, perhaps) or fills the window.
+            if give >= Give::Touched && (node.load.deadline.is_some() || node.fullscreen != Fullscreen::None) { continue; }
             if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
             let Some(request) = doc.retry.clone().filter(|_| doc.url.is_some()) else { continue };
             let moved = doc.url.as_ref().is_none_or(|u| doc.first_url.as_ref().is_none_or(|f| f.to_string() != u.to_string()));
-            if reload_loses_state(doc.touched.get(), doc.scroll, doc.state.focused || doc.state.editing, doc.state.media, moved, token_like(&request.url)) { continue; }
+            let (touched, scroll, focused) = if give >= Give::Touched { (false, (0.0, 0.0), false) }
+                else { (doc.touched.get(), doc.scroll, doc.state.focused || doc.state.editing) };
+            if give != Give::Unsaved && reload_loses_state(touched, scroll, focused, doc.state.media, moved, token_like(&request.url)) { continue; }
             found.push((pos, node.distance, request));
         }
         found
@@ -1149,26 +1154,47 @@ impl Tree {
 
     /// Memory pressure: release every candidate.
     fn evict_far(&mut self, app: &App, idx: usize) -> usize {
-        self.release_all(app, idx, false)
-    }
-
-    /// The tab is behind and its frames' processes are wanted: release every
-    /// frame that can load again as it was.
-    pub(super) fn release_behind(&mut self, app: &App, idx: usize) -> usize {
-        self.release_all(app, idx, true)
-    }
-
-    /// The same for its sandboxed frames alone.
-    pub(super) fn release_opaque(&mut self, app: &App, idx: usize) -> usize {
-        let mut candidates = self.release_candidates(None, true);
-        candidates.retain(|(pos, ..)| self.nodes[*pos].spec.origin_sandboxed);
+        let candidates = self.release_candidates(None, Give::Distant);
         let count = candidates.len();
         for (pos, _, request) in candidates { self.release_frame(app, idx, pos, request, "pressure"); }
         count
     }
 
-    fn release_all(&mut self, app: &App, idx: usize, near: bool) -> usize {
-        let candidates = self.release_candidates(None, near);
+    /// The tab is behind and a process of its frames is wanted: release the
+    /// frames of one, if all of them may go. The others keep what they hold.
+    pub(super) fn release_process(&mut self, app: &App, idx: usize, give: Give) -> bool {
+        let unit = self.process_to_release(give);
+        for (pos, request) in &unit { self.release_frame(app, idx, *pos, request.clone(), "pressure"); }
+        !unit.is_empty()
+    }
+
+    /// The frames of one site in a page share a process; a sandboxed one has
+    /// its own.
+    fn process_to_release(&self, give: Give) -> Vec<(usize, Request)> {
+        let candidates = self.release_candidates(None, give);
+        let shares = |a: usize, b: usize| {
+            let site = |i: usize| self.nodes[i].document.as_ref().and_then(|d| d.handle.site());
+            a == b || !self.nodes[a].spec.origin_sandboxed && !self.nodes[b].spec.origin_sandboxed && site(a) == site(b)
+        };
+        let live: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].document.is_some()).collect();
+        let whole = candidates.iter().find(|(pos, ..)| live.iter().all(|&i| !shares(*pos, i) || candidates.iter().any(|(c, ..)| *c == i)));
+        let Some(&(first, ..)) = whole else { return Vec::new() };
+        candidates.into_iter().filter(|(pos, ..)| shares(first, *pos)).map(|(pos, _, request)| (pos, request)).collect()
+    }
+
+    /// What tabs behind may lose for a frame of this page. Not what the user
+    /// wrote for one more advertisement: only for the first frame, or when the
+    /// user presses the refused one.
+    fn may_cost(&self) -> Give {
+        if self.asked { Give::Unsaved }
+        else if self.nodes.iter().all(|n| n.document.is_none()) { Give::Typed }
+        else { Give::Touched }
+    }
+
+    /// The same for its sandboxed frames alone.
+    pub(super) fn release_opaque(&mut self, app: &App, idx: usize) -> usize {
+        let mut candidates = self.release_candidates(None, Give::Untouched);
+        candidates.retain(|(pos, ..)| self.nodes[*pos].spec.origin_sandboxed);
         let count = candidates.len();
         for (pos, _, request) in candidates { self.release_frame(app, idx, pos, request, "pressure"); }
         count
@@ -1180,7 +1206,7 @@ impl Tree {
         let live = self.nodes.iter().enumerate().filter(|(i, n)| Some(*i) != skip && n.document.is_some()).count();
         let excess = (live + extra).saturating_sub(frame_budget(super::memlog::total_ram_kb()));
         if excess == 0 { return; }
-        let candidates = self.release_candidates(skip, false);
+        let candidates = self.release_candidates(skip, Give::Distant);
         let chosen = farthest_first(candidates.iter().map(|(pos, d, _)| (*pos, *d)).collect(), excess);
         for pos in chosen {
             if let Some((_, _, request)) = candidates.iter().find(|(p, _, _)| *p == pos) {
@@ -1410,13 +1436,15 @@ impl App {
             self.with_embeds(idx, |tree, app| refused = tree.start_waiting(app, idx, now));
             if refused && idx == self.active { self.request_redraw(); }
         }
+        let blocked = !self.in_background && self.retry_blocked_frame();
         for idx in 0..self.tabs.len() {
             if !self.tabs[idx].embeds.nodes.iter().any(|n| n.fullscreen_deadline.is_some_and(|end| end <= now)) { continue; }
             self.with_embeds(idx, |tree, app| tree.expire_fullscreen(app, idx, now));
         }
         self.tabs.iter().flat_map(|tab| &tab.embeds.nodes)
             .flat_map(|n| [n.load.deadline, n.fullscreen_deadline, n.waiting.as_ref().map(|_| now + PLACE_LOOK)]).flatten()
-            .chain(self.tabs.iter().filter_map(|tab| tab.embeds.exit_deadline(now))).min()
+            .chain(self.tabs.iter().filter_map(|tab| tab.embeds.exit_deadline(now)))
+            .chain(blocked.then_some(now + BLOCKED_LOOK)).min()
     }
 
     /// Take the tree out while handling the event so starting or closing
@@ -1503,6 +1531,14 @@ pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
 
 #[cfg(test)]
 impl Tree {
+    /// As if the user had pressed its frames, written in them or let them sound.
+    pub(in crate::gui) fn used_for_test(&mut self, typed: bool, audible: bool) {
+        for doc in self.nodes.iter_mut().filter_map(|n| n.document.as_mut()) {
+            doc.touched.set(true);
+            (doc.state.typed, doc.state.audible) = (typed, audible);
+        }
+    }
+
     /// A tree holding one loaded frame document (tests of what the tree sends its frames).
     pub(in crate::gui) fn with_frame_for_test(handle: ContentHandle) -> Tree {
         use rabbithole_engine::{gfx::Rect, RemoteAnchor};
@@ -1545,6 +1581,25 @@ fn next_far(was: bool, distance: f32, viewport_height: f32) -> bool {
 /// Distant (evictable): over a screen and a half away; back within a screen.
 fn next_distant(was: bool, distance: f32, viewport_height: f32) -> bool {
     if was { distance > viewport_height } else { distance > viewport_height * 1.5 }
+}
+
+/// Which frames give their places, each step with those of the one before.
+/// None of them is one that sounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Give {
+    /// Over a screen and a half from the viewport, with no state a reload
+    /// would lose (input, own scroll, focus, media, messages exchanged with the
+    /// owner, a URL the page changed, a one-time token).
+    Distant,
+    /// Of a tab behind, distant or not.
+    Untouched,
+    /// The user pressed or scrolled them, or they and their page talked.
+    Touched,
+    /// Also what the user wrote in them is lost.
+    Typed,
+    /// Any but those: a page the frame went on to, a payment half done, a
+    /// call without sound. They start again from their first address.
+    Unsaved,
 }
 
 /// A reload would lose something the user or the page did.
@@ -1713,16 +1768,76 @@ mod tests {
         let doc = node.document.as_mut().unwrap();
         doc.started = Instant::now() - MIN_FRAME_AGE;
         doc.retry = Some(Request::get(doc.url.clone().unwrap()));
-        assert_eq!(tree.release_candidates(None, false).len(), 1);
+        assert_eq!(tree.release_candidates(None, Give::Distant).len(), 1);
         // On the screen of a tab behind: only when its place is wanted.
         tree.nodes[0].distant = false;
-        assert!(tree.release_candidates(None, false).is_empty());
-        assert_eq!(tree.release_candidates(None, true).len(), 1);
+        assert!(tree.release_candidates(None, Give::Distant).is_empty());
+        assert_eq!(tree.release_candidates(None, Give::Untouched).len(), 1);
         tree.nodes[0].distant = true;
         for typed in [true, false] {
             tree.nodes[0].document.as_mut().unwrap().state = PageState { typed, audible: !typed, ..PageState::default() };
-            assert!(tree.release_candidates(None, false).is_empty() && tree.release_candidates(None, true).is_empty());
+            assert!(tree.release_candidates(None, Give::Distant).is_empty() && tree.release_candidates(None, Give::Untouched).is_empty());
         }
+    }
+
+    #[test]
+    fn frames_with_user_state_give_their_places_in_order() {
+        let (handle, _rx) = ContentHandle::detached(CHILD | 1, 1, None);
+        let mut tree = Tree::with_frame_for_test(handle);
+        let node = &mut tree.nodes[0];
+        node.load.deadline = None;
+        let doc = node.document.as_mut().unwrap();
+        doc.started = Instant::now() - MIN_FRAME_AGE;
+        doc.retry = Some(Request::get(doc.url.clone().unwrap()));
+        let given = |tree: &Tree| [Give::Distant, Give::Untouched, Give::Touched, Give::Typed, Give::Unsaved].map(|g| tree.release_candidates(None, g).len());
+        assert_eq!(given(&tree), [0, 1, 1, 1, 1]);
+        let doc = tree.nodes[0].document.as_mut().unwrap();
+        doc.touched.set(true);
+        doc.scroll = (0.0, 40.0);
+        assert_eq!(given(&tree), [0, 0, 1, 1, 1]);
+        tree.nodes[0].document.as_mut().unwrap().state.typed = true;
+        assert_eq!(given(&tree), [0, 0, 0, 1, 1]);
+        tree.nodes[0].document.as_mut().unwrap().state.media = true;
+        assert_eq!(given(&tree), [0, 0, 0, 0, 1], "a silent call");
+        tree.nodes[0].document.as_mut().unwrap().state.media = false;
+        tree.nodes[0].load.deadline = Some(Instant::now());
+        assert_eq!(given(&tree), [0; 5], "it is sending a form");
+        tree.nodes[0].load.deadline = None;
+        tree.nodes[0].fullscreen = Fullscreen::Shown;
+        assert_eq!(given(&tree), [0; 5]);
+        tree.nodes[0].fullscreen = Fullscreen::None;
+        tree.nodes[0].document.as_mut().unwrap().state.audible = true;
+        assert_eq!(given(&tree), [0; 5]);
+    }
+
+    /// Frames of one site share a process: one that has to stay keeps both,
+    /// and otherwise both go and those of other processes stay.
+    #[test]
+    fn frames_give_whole_processes_one_at_a_time() {
+        let frame = |n: u64| {
+            let (handle, _rx) = ContentHandle::detached(CHILD | n, n, None);
+            let mut node = Tree::with_frame_for_test(handle).nodes.remove(0);
+            node.load.deadline = None;
+            let doc = node.document.as_mut().unwrap();
+            doc.started = Instant::now() - MIN_FRAME_AGE;
+            doc.retry = Some(Request::get(doc.url.clone().unwrap()));
+            doc.state.typed = true;
+            node
+        };
+        let (handle, _rx) = ContentHandle::detached(CHILD | 9, 9, None);
+        let mut tree = Tree::with_frame_for_test(handle);
+        tree.nodes = vec![frame(1), frame(2), frame(3), frame(4)];
+        for sandboxed in [2, 3] { tree.nodes[sandboxed].spec.origin_sandboxed = true; }
+        let unit = |tree: &Tree| tree.process_to_release(Give::Typed).into_iter().map(|(pos, _)| pos).collect::<Vec<_>>();
+        assert_eq!(unit(&tree), [0, 1]);
+        tree.nodes[1].document.as_mut().unwrap().state.audible = true;
+        assert_eq!(unit(&tree), [2], "the first alone would leave its process");
+        assert_eq!(tree.may_cost(), Give::Touched);
+        tree.asked = true;
+        assert_eq!(tree.may_cost(), Give::Unsaved);
+        tree.asked = false;
+        for node in &mut tree.nodes { node.document = None; }
+        assert_eq!(tree.may_cost(), Give::Typed);
     }
 
     #[test]

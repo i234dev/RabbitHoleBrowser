@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{app_links, sites, App, ContentHandle, Request, ToContent, Url};
+use super::{app_links, embedded::Give, sites, App, ContentHandle, Request, ToContent, Url};
 
 /// How long a freed renderer may take to leave the pool before the next
 /// victim is tried.
@@ -178,13 +178,13 @@ impl App {
         }
     }
 
-    /// Release the frames of a tab behind that can load again as they were.
+    /// Release the frames of one process of a tab behind, if `give` lets them go.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    fn release_frames_behind(&mut self, idx: usize) -> bool {
+    fn release_frames_behind(&mut self, idx: usize, give: Give) -> bool {
         let mut tree = std::mem::take(&mut self.tabs[idx].embeds);
-        let released = tree.release_behind(self, idx);
+        let released = tree.release_process(self, idx, give);
         self.tabs[idx].embeds = tree;
-        released > 0
+        released
     }
 
     /// Sandboxed frames have a share of their own. No page is discarded for
@@ -206,9 +206,10 @@ impl App {
     /// An embedded document of the active page found its pool full: discard
     /// the least recently used background tabs that keep cross-site frames
     /// (each page's frames have processes of their own) until it can start.
-    /// The tree of the active tab is detached by the caller.
+    /// The tree of the active tab is detached by the caller. `cost`: the most
+    /// a frame behind may lose for it.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    pub(super) fn make_room_for_frame(&mut self, tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
+    pub(super) fn make_room_for_frame(&mut self, tab: u64, epoch: u64, key: &str, partition: u64, cost: Give) -> bool {
         if !self.evict_on_full {
             return false;
         }
@@ -219,11 +220,21 @@ impl App {
                 .map(|(i, _)| i);
             let Some(idx) = victim else {
                 // Tabs with the user's work keep their page, not the frames
-                // that have no part in it: those load again when shown.
+                // that have no part in it: those load again when shown. What
+                // the user wrote in a frame goes when nothing else is left: a
+                // sign-in or a payment in front could not open for ever.
                 let mut order: Vec<usize> = (0..self.tabs.len()).filter(|&i| i != self.active && !self.tabs[i].discarded).collect();
                 order.sort_by_key(|&i| self.tabs[i].last_used);
-                return order.into_iter().any(|i| self.release_frames_behind(i)
-                    && sites::wait_until(EVICTION_WAIT, || sites::can_start_frame(tab, epoch, key, partition)));
+                let gives = [Give::Untouched, Give::Touched, Give::Typed, Give::Unsaved].into_iter().filter(|g| *g <= cost);
+                for (give, &i) in gives.flat_map(|give| order.iter().map(move |i| (give, i))) {
+                    while self.release_frames_behind(i, give) {
+                        if sites::wait_until(EVICTION_WAIT, || sites::can_start_frame(tab, epoch, key, partition)) { return true; }
+                        // Slow to go: nobody else gives anything up for it.
+                        // The refused frame opens when the place is free.
+                        if sites::frame_place_is_coming(tab, epoch, key, partition) { return false; }
+                    }
+                }
+                return false;
             };
             let id = self.tabs[idx].id;
             #[cfg(target_os = "android")]

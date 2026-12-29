@@ -126,7 +126,9 @@ impl Tree {
 
     pub(super) fn retry(&mut self, app: &mut App, idx: usize) {
         if let Some((pos, request)) = self.take_retry() {
+            self.asked = true;
             self.launch(app, idx, pos, request, 0);
+            self.asked = false;
         }
     }
 }
@@ -151,6 +153,26 @@ impl App {
             }
             self.canvas.pop_clip();
         }
+    }
+
+    /// A place came free, perhaps by closing another tab: the first refused
+    /// frame of the page in front takes it, without a press. True while one
+    /// still waits. (The place of a sandboxed one stays empty.)
+    pub(super) fn retry_blocked_frame(&mut self) -> bool {
+        let (idx, epoch) = (self.active, self.next_epoch);
+        let Some(tree) = self.tabs.get_mut(idx).map(|t| &mut t.embeds) else { return false };
+        let blocked = |n: &Node| n.document.is_none() && !n.spec.origin_sandboxed
+            && n.stopped.as_ref().is_some_and(|s| s.kind == Kind::ProcessLimit && s.retry.is_some());
+        let free = |n: &Node| n.stopped.as_ref().and_then(|s| s.retry.as_ref())
+            .is_some_and(|request| sites::can_start_frame(0, epoch, &sites::key_for_url(&request.url), tree.partition));
+        if let Some(pos) = tree.nodes.iter().position(|n| blocked(n) && free(n)) {
+            if let Some(request) = tree.nodes[pos].stopped.take().and_then(|s| s.retry) {
+                tree.display.invalidate();
+                self.with_embeds(idx, |tree, app| tree.launch(app, idx, pos, request, 0));
+                self.request_redraw();
+            }
+        }
+        self.tabs[idx].embeds.nodes.iter().any(blocked)
     }
 
     /// Called after a pointer release was routed through the active tab.

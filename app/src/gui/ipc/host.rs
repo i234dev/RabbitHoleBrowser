@@ -1020,14 +1020,14 @@ pub fn frame_left(tab: u64, epoch: u64) {
     }
 }
 
-/// A sandboxed frame has no place now, but will when the processes that
-/// such frames have already left are gone.
-pub fn opaque_place_is_coming(tab: u64, epoch: u64, partition: u64) -> bool {
+/// A frame has no place now, but will when the processes that frames have
+/// already left are gone.
+pub fn frame_place_is_coming(tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
     let host = host();
     let mut procs = lock(&host.procs);
     procs.retain(|p| !p.closing.load(Ordering::SeqCst));
     let slots: Vec<_> = procs.iter().map(|p| p.slot()).filter(|s| !admission::leaving(s)).collect();
-    slots.len() < procs.len() && admission::choose(&slots, Some(sites::OPAQUE), Some(partition), host.limit, tab, epoch) != Choice::Full
+    slots.len() < procs.len() && admission::choose(&slots, Some(key), Some(partition), host.limit, tab, epoch) != Choice::Full
 }
 
 /// Start a tab in a renderer process: an existing one that hosts its site key

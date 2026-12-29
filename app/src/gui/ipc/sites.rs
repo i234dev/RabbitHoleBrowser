@@ -56,10 +56,15 @@ pub fn frame_left(tab: u64, epoch: u64) {
 
 /// Whether a sandboxed frame only has to wait for processes that are leaving.
 pub fn opaque_place_is_coming(tab: u64, epoch: u64, partition: u64) -> bool {
+    frame_place_is_coming(tab, epoch, OPAQUE, partition)
+}
+
+/// The same for a frame with this key.
+pub fn frame_place_is_coming(tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    return super::host::opaque_place_is_coming(tab, epoch, partition);
+    return super::host::frame_place_is_coming(tab, epoch, key, partition);
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
-    { let _ = (tab, epoch, partition); false }
+    { let _ = (tab, epoch, key, partition); false }
 }
 
 /// Let one more page have a process than the limit allows: every tab that has

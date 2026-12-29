@@ -1266,6 +1266,48 @@ newtab http://127.0.0.1:{p}/opaque-quiet\nwait-load 20\nexpect-frames 2 20")), 0
         s.finish();
     }
 
+    /// Tabs behind with the user's text keep their page. Their frames give
+    /// their places to the page in front: those only pressed first, those
+    /// written in last, those that sound never. A refused frame opens by
+    /// itself when a place comes free.
+    #[test]
+    fn used_frames_behind_do_not_block_a_frame_in_front_for_ever() {
+        let _host = TestHost::new(ProcessModel::Site, 3);
+        let server = Server::start();
+        let open = format!("newtab http://127.0.0.1:{}/opaque-plain\nwait-load 20", server.port);
+        let mut s = Session::new(None, false).unwrap();
+        s.app.evict_on_full = true;
+        let frames = |s: &Session| s.app.tabs.iter().map(|t| t.embeds.live_frames().count()).collect::<Vec<_>>();
+        // The page holds text; the frame was pressed, and perhaps more.
+        let used = |s: &mut Session, typed, audible| {
+            let tab = s.app.tabs.last_mut().unwrap();
+            tab.state.typed = true;
+            tab.embeds.used_for_test(typed, audible);
+        };
+        assert_eq!(s.run_script(&format!("{}\nexpect-frames 1 20", open.replacen("newtab", "open", 1))), 0);
+        used(&mut s, true, false);
+        for audible in [false, true] {
+            assert_eq!(s.run_script(&format!("{open}\nexpect-frames 1 20")), 0);
+            used(&mut s, false, audible);
+        }
+        // (A young frame is never released.)
+        s.pump(Duration::from_millis(5500));
+        assert_eq!(s.run_script(&format!("{open}\nexpect-frames 1 20")), 0);
+        assert_eq!(frames(&s), [1, 0, 1, 1], "the pressed one, not the oldest");
+        used(&mut s, false, true);
+        assert_eq!(s.run_script(&format!("{open}\nexpect-frames 1 20")), 0);
+        assert_eq!(frames(&s), [0, 0, 1, 1, 1], "the written one");
+        used(&mut s, false, true);
+        assert_eq!(s.run_script(&open), 0);
+        s.pump(Duration::from_millis(1500));
+        assert_eq!(frames(&s), [0, 0, 1, 1, 1, 0]);
+        assert!(s.app.tabs.iter().all(|t| !t.discarded));
+        s.app.close_tab_keep_app(2);
+        assert!(s.pump_until(Duration::from_secs(20), |s| { s.app.check_embedded_loads(); frames(s) == [0, 0, 1, 1, 1] }), "{:?}", frames(&s));
+        assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+
     #[test]
     fn opaque_frames_use_distinct_processes_across_redirects_and_self_navigation() {
         // With four places the two frames fill theirs: each hop waits.
