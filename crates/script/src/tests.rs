@@ -888,6 +888,8 @@ fn dispatch_event_from_script_and_custom_events() {
 fn collection_runs_inside_dispatch_event_listeners() {
     let (mut env, mut host) = setup(r#"<div id="d"><span id="s"></span></div>"#);
     host.realm().gc_threshold = 1000;
+    // (The room that a busy script gets between two cycles is of another size.)
+    host.realm().gc_headroom_enabled = false;
     let out = run(
         &mut env,
         &mut host,

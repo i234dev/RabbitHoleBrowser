@@ -797,6 +797,8 @@ fn collection_runs_inside_call_apply_and_reflect() {
     // array-like arguments read through getters survive it.
     let mut realm = Realm::new();
     realm.gc_threshold = 1000;
+    // (The room that a busy script gets between two cycles is of another size.)
+    realm.gc_headroom_enabled = false;
     let src = "function work() { var s = 0; for (var i = 0; i < 200000; i++) { var o = { a: [i] }; s += o.a[0] & 1; } return s + arguments[0].v; }
                var args = { length: 1, get 0() { return { v: 7 }; } };
                [Reflect.apply(work, null, args), Function.prototype.apply.call(work, null, args), Reflect.apply(Function.prototype.call, work, [null, { v: 1 }])].join()";
