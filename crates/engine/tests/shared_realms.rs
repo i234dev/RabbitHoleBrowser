@@ -619,6 +619,60 @@ fn realms_of_removed_frames_are_collected_without_explicit_collections() {
     assert!(live <= 45, "{live} realms alive after making 80 frames");
 }
 
+/// What a document was doing when its frame went must not keep its realm:
+/// the first of these is a page that changes something as it loads.
+#[test]
+fn realms_of_removed_frames_are_collected_whatever_they_were_doing() {
+    // Takes requests and never answers.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || server.incoming().collect::<Vec<_>>());
+    let documents = [
+        ("load change", "<p id=p>a</p><script>addEventListener('load', () => { p.textContent = 'b'; });</script>"),
+        ("load insertion", "<ul id=u></ul><script>addEventListener('load', () => { u.appendChild(document.createElement('li')); });</script>"),
+        ("late change", "<p id=p>a</p><script>addEventListener('load', () => setTimeout(() => { p.textContent = 'b'; }, 20));</script>"),
+        ("observer", "<p id=p>a</p><script>new MutationObserver(() => { p.title = 'c'; }).observe(p, { childList: true }); setInterval(() => { p.textContent = 'b'; }, 5);</script>"),
+        ("animation frame", "<p id=p>a</p><script>const f = () => { p.textContent = 'b'; requestAnimationFrame(f); }; f();</script>"),
+        ("slot", "<div id=h><b></b></div><script>h.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>'; h.shadowRoot.addEventListener('slotchange', () => {}); addEventListener('load', () => h.append(document.createElement('i')));</script>"),
+        ("custom element", "<x-a></x-a><script>customElements.define('x-a', class extends HTMLElement { disconnectedCallback() { this.gone = 1; } }); addEventListener('load', () => document.querySelector('x-a').remove());</script>"),
+        ("pending import", "<script>import('/never.js').then(() => {});</script>"),
+        ("pending fetch", "<script>fetch('/never.txt').then(r => r.text()).then(() => {});</script>"),
+        ("pending promise", "<script>(async () => { await new Promise(() => {}); })();</script>"),
+        ("nested", "<p id=p>a</p><iframe srcdoc=\"<p id=q>a</p><script>addEventListener('load', () => { q.textContent = 'b'; })</script>\"></iframe><script>addEventListener('load', () => { p.textContent = 'b'; });</script>"),
+        ("removes itself", "<p id=p>a</p><script>addEventListener('load', () => { p.textContent = 'b'; frameElement.remove(); });</script>"),
+        ("navigates", "<p id=p>a</p><script>addEventListener('load', () => { p.textContent = 'b'; location = 'about:blank'; });</script>"),
+        ("unload handler", "<p id=p>a</p><script>addEventListener('unload', () => { p.textContent = 'b'; });</script>"),
+    ];
+    let mut kept = Vec::new();
+    for (name, document) in documents {
+        let mut e = engine();
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let html = format!("<body><script>const f = document.createElement('iframe'); f.srcdoc = {}; document.body.append(f);</script>", js_str(document).replace("</", "<\\/"));
+        let mut page = e.load_html(&html, url, Viewport { width: 800.0, height: 600.0 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        while std::time::Instant::now() < deadline {
+            e.tick(&mut page);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let live = |page: &mut Page| {
+            let realm = page.script.host.as_mut().expect("script host").realm();
+            realm.gc();
+            realm.gc();
+            realm.live_realm_count()
+        };
+        // (Those two have left their document already.)
+        if name != "removes itself" && name != "navigates" {
+            assert!(live(&mut page) > 1, "{name}: the frame made no realm");
+        }
+        eval(&e, &mut page, "f.remove()");
+        settle(&e, &mut page);
+        if live(&mut page) != 1 {
+            kept.push(name);
+        }
+    }
+    assert!(kept.is_empty(), "realms kept after their frame was removed: {kept:?}");
+}
+
 #[test]
 fn realm_of_removed_frame_with_custom_element_definition_is_collected() {
     let mut e = engine();

@@ -788,14 +788,18 @@ impl HostState {
 
     pub(crate) fn schedule_mutation_job(&mut self, realm: &mut Realm) {
         if !self.mutation_job_queued {
-            let job = self.mutation_job.get_or_insert_with(|| {
+            let root_array = self.root_array;
+            let job = *self.mutation_job.get_or_insert_with(|| {
                 let f = realm.new_native_function("", 0, crate::observers::notify_mutations);
                 // The job keeps its observers rooted and the records as Rust values (node ids and strings)
                 // until they are turned into the arguments of the callback: the collector may run in the callbacks.
                 realm.set_gc_safe(f);
-                realm.root_object(f)
+                add_root(realm, root_array, &Value::Object(f));
+                f
             });
-            realm.enqueue_callback(job.value(), Value::Undefined, Vec::new());
+            let job = Value::Object(job);
+            realm.heap.shade_value(&job);
+            realm.enqueue_callback(job, Value::Undefined, Vec::new());
             self.mutation_job_queued = true;
         }
     }

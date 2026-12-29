@@ -429,7 +429,9 @@ pub struct HostState {
     /// Select wrappers with a queued selectedcontent update.
     pub pending_selectedcontent_updates: HashSet<ObjectId>,
     /// Lazily created native callback shared by mutation notification jobs.
-    pub mutation_job: Option<rabbithole_js::Root>,
+    /// `root_array` keeps it: a `Root` of this state would keep the realm
+    /// of a removed frame, whose collection is what drops this state.
+    pub mutation_job: Option<ObjectId>,
     pub mutation_job_queued: bool,
     pub observer_links: Option<rabbithole_js::SymbolId>,
     /// Custom elements whose constructor already ran.

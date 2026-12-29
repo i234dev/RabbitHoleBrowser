@@ -99,6 +99,11 @@ struct WaitingImport {
 }
 
 impl ModuleState {
+    /// The `import()`s still waiting, for a document that goes away.
+    pub(crate) fn take_imports(&mut self) -> impl Sized + use<> {
+        std::mem::take(&mut self.imports)
+    }
+
     /// How long (ms) until there may be something to do for the modules on
     /// their way, by what was last seen of the network's results. What
     /// arrives during a turn of the event loop waits for the next one.
