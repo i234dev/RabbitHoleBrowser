@@ -364,6 +364,11 @@ impl Tree {
         })
     }
 
+    /// Whether a sandboxed frame has a process of its own here.
+    pub(super) fn has_opaque_frames(&self) -> bool {
+        self.nodes.iter().any(|n| n.spec.origin_sandboxed && n.document.is_some())
+    }
+
     fn position(&self, route: Route) -> Option<usize> {
         self.nodes.iter().position(|node| node.route() == Some(route))
     }
@@ -575,6 +580,10 @@ impl Tree {
         self.enforce_budget(app, idx, Some(pos), 1);
         // Match Host::start. Only ordinary documents can join a renderer.
         let key = if embedding.origin_sandboxed { sites::OPAQUE } else { site.as_str() };
+        let partition = self.partition;
+        if embedding.origin_sandboxed && !sites::can_start_frame(tab, epoch, key, partition) && sites::opaque_place_is_coming(tab, epoch, partition) {
+            sites::wait_until(placeholder::RELEASE_WAIT, || sites::can_start_frame(tab, epoch, key, partition));
+        }
         if idx == app.active && !sites::can_start_frame(tab, epoch, key, self.partition) {
             app.make_room_for_frame(tab, epoch, key, self.partition);
         }

@@ -1005,6 +1005,16 @@ pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool 
     host.admit(&procs, Some(key), Some(partition), tab, epoch) != Choice::Full
 }
 
+/// A sandboxed frame has no place now, but will when the processes that
+/// such frames have already left are gone.
+pub fn opaque_place_is_coming(tab: u64, epoch: u64, partition: u64) -> bool {
+    let host = host();
+    let mut procs = lock(&host.procs);
+    procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+    let slots: Vec<_> = procs.iter().map(|p| p.slot()).filter(|s| !admission::leaving(s)).collect();
+    slots.len() < procs.len() && admission::choose(&slots, Some(sites::OPAQUE), Some(partition), host.limit, tab, epoch) != Choice::Full
+}
+
 /// Start a tab in a renderer process: an existing one that hosts its site key
 /// (site model), or a new one. `rx` is the tab's inbox, the registry's route
 /// to it. Returns the renderer's pid.

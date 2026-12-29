@@ -9,7 +9,7 @@ use crate::gui::ipc::sites;
 use rabbithole_engine::net::Request;
 
 /// How long a released frame process may take to leave the pool.
-const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Painting and tap-to-retry are Android only; the records are kept everywhere.
 pub(super) const PLACEHOLDERS: bool = cfg!(target_os = "android");
@@ -96,12 +96,16 @@ impl Tree {
     /// a refusal cannot loop; the freed process leaves the pool shortly.
     pub(super) fn retry_one_blocked(&mut self, app: &mut App, idx: usize) {
         if !PLACEHOLDERS { return; }
-        let Some(pos) = self.nodes.iter().position(|n| n.document.is_none()
-            && n.stopped.as_ref().is_some_and(|s| s.kind == Kind::ProcessLimit && s.retry.is_some())) else { return };
-        let Some(request) = self.nodes[pos].stopped.take().and_then(|s| s.retry) else { return };
-        let site = sites::key_for_url(&request.url);
+        // A sandboxed frame over its share must not keep the place from the others.
+        let blocked: Vec<(usize, String)> = self.nodes.iter().enumerate().filter(|(_, n)| n.document.is_none()).filter_map(|(pos, n)| {
+            let request = n.stopped.as_ref().filter(|s| s.kind == Kind::ProcessLimit)?.retry.as_ref()?;
+            Some((pos, if n.spec.origin_sandboxed { sites::OPAQUE.to_owned() } else { sites::key_for_url(&request.url) }))
+        }).collect();
+        let Some(&(mut pos, _)) = blocked.first() else { return };
         let partition = self.partition;
-        sites::wait_until(RELEASE_WAIT, || sites::can_start_frame(0, app.next_epoch, &site, partition));
+        sites::wait_until(RELEASE_WAIT, || blocked.iter().find(|(_, key)| sites::can_start_frame(0, app.next_epoch, key, partition))
+            .inspect(|(free, _)| pos = *free).is_some());
+        let Some(request) = self.nodes[pos].stopped.take().and_then(|s| s.retry) else { return };
         self.display.invalidate();
         self.launch(app, idx, pos, request, 0);
     }

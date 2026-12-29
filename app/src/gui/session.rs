@@ -1045,6 +1045,17 @@ mod process_tests {
                 </script><body><iframe sandbox="allow-scripts" src="/opaque-nest"></iframe>"#),
             "/opaque-nest" => page("", r#"<!doctype html><body><iframe src="/opaque-child"></iframe>
                 <script>onload = () => parent.postMessage('nested', '*');</script>"#),
+            // Three sandboxed frames for two places, then one with a site.
+            "/opaque-ads" => page("", &r#"<!doctype html><title>waiting</title><script>
+                var heard = [];
+                addEventListener('message', e => { heard.push(e.data); });
+                onload = () => { document.title = 'loaded'; };
+                </script><body><iframe sandbox="allow-scripts" src="/opaque-ad?1"></iframe>
+                <iframe sandbox="allow-scripts" src="/opaque-ad?2"></iframe>
+                <iframe sandbox="allow-scripts" src="/opaque-ad?3"></iframe>
+                <iframe src="http://localhost:PORT/opaque-sign-in"></iframe>"#.replace("PORT", &port.to_string())),
+            path if path.starts_with("/opaque-ad?") => page("", "<!doctype html><body>ad<script>parent.postMessage('ad', '*');</script>"),
+            "/opaque-sign-in" => page("", "<!doctype html><body>sign in<script>parent.postMessage('sign-in', '*');</script>"),
             "/opaque-away" => hop("localhost", "opaque-back"),
             "/opaque-back" => hop("127.0.0.1", "opaque-child"),
             "/opaque-child" | "/opaque-next" => page("Set-Cookie: frame=1; Path=/\r\n", r#"<!doctype html><body>child
@@ -1079,6 +1090,20 @@ mod process_tests {
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{}/opaque-nest-parent\nwait-load 20", server.port)), 0);
         assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "nested"));
         assert_eq!(server.count("GET", "/opaque-child"), 0);
+        s.finish();
+    }
+
+    /// Sandboxed frames take half of the places: the next one stays empty, the
+    /// page still ends its load and a frame with a site opens.
+    #[test]
+    fn sandboxed_frames_leave_room_for_a_sign_in_frame() {
+        let _host = TestHost::new(ProcessModel::Site, 4);
+        let server = Server::start();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{}/opaque-ads\nwait-load 20", server.port)), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "loaded"));
+        s.expect_frames(3, Duration::from_secs(20)).unwrap();
+        assert_eq!(s.eval("heard.slice().sort().join()").unwrap(), "ad,ad,sign-in");
         s.finish();
     }
 
