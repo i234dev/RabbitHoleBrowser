@@ -1140,14 +1140,17 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
     }
 }
 
-fn collect_rects(b: &LayoutBox, want: &HashSet<NodeId>, out: &mut HashMap<NodeId, Rect>) {
+/// The boxes of the wanted elements, and whether they can be seen away from
+/// there: they are, or are in, a scroller or a moved box.
+fn collect_rects(b: &LayoutBox, moved: bool, want: &HashSet<NodeId>, out: &mut HashMap<NodeId, (Rect, bool)>) {
+    let moved = moved || b.scroll_container || b.fixed || b.style.position == rabbithole_style::Position::Sticky || b.style.has_transform();
     if let Some(n) = b.node {
         if want.contains(&n) && !out.contains_key(&n) {
-            out.insert(n, b.rect);
+            out.insert(n, (b.rect, moved));
         }
     }
     for c in &b.children {
-        collect_rects(c, want, out);
+        collect_rects(c, moved, want, out);
     }
 }
 
@@ -1589,7 +1592,7 @@ impl Engine {
             .collect();
         let mut rects = HashMap::new();
         if !want.is_empty() {
-            collect_rects(&page.layout.root, &want, &mut rects);
+            collect_rects(&page.layout.root, false, &want, &mut rects);
         }
         let view = Rect::new(page.page_scroll.0 - LAZY_MARGIN, page.page_scroll.1 - LAZY_MARGIN, vp.width + 2.0 * LAZY_MARGIN, vp.height + 2.0 * LAZY_MARGIN);
         // Images far from the visible area wait for scrolling (see
@@ -1609,7 +1612,7 @@ impl Engine {
         let mut csp: Option<Vec<rabbithole_net::csp::Policy>> = None;
         let mut blobs = HashMap::new();
         for n in nodes {
-            let layout_w = rects.get(&n).map(|r| r.w);
+            let layout_w = rects.get(&n).map(|(r, _)| r.w);
             // (Dangling markup: not fetched.)
             let preload = page.doc.is_element(n, "link");
             let choice = if preload {
@@ -1680,11 +1683,10 @@ impl Engine {
             page.image_state.skipped.remove(&n);
             let lazy = scripting && is_lazy(&page.doc, n);
             if lazy && !script_nodes.contains(&n) && page.doc.is_connected(n) {
-                let near = !page.frame_hidden && rects.get(&n).is_some_and(|r| {
+                let near = !page.frame_hidden && rects.get(&n).is_some_and(|&(r, moved)| {
                     !r.intersect(&view).is_empty() || r.is_empty() && r.y >= view.y && r.y <= view.bottom()
-                })
-                    // A sticky or transformed box can be far from its place in the flow.
-                    || !page.frame_hidden && page.layout.near_scrollports(&page.doc, n, auto_view, LAZY_MARGIN, page.page_scroll);
+                        || moved && page.layout.near_scrollports(&page.doc, n, auto_view, LAZY_MARGIN, page.page_scroll)
+                });
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     page.image_state.reqs.insert(n, Req { url: key, cors, density, status: Status::Deferred, delays_load: false, removed: false });
@@ -1834,17 +1836,17 @@ impl Engine {
                 let wanted: HashSet<NodeId> = fetch_nodes.iter().filter(|(_, k)| started.contains(k)).map(|(n, _)| *n).collect();
                 let mut boxes = HashMap::new();
                 if !wanted.is_empty() {
-                    collect_rects(&page.layout.root, &wanted, &mut boxes);
+                    collect_rects(&page.layout.root, false, &wanted, &mut boxes);
                 }
                 let dpr = self.device_pixel_ratio.max(1.0);
                 for (n, k) in &fetch_nodes {
-                    let Some(r) = boxes.get(n).filter(|r| r.w > 0.0 || r.h > 0.0) else { continue };
+                    let Some((r, _)) = boxes.get(n).filter(|(r, _)| r.w > 0.0 || r.h > 0.0) else { continue };
                     let e = hints.entry(k.clone()).or_insert((0.0, 0.0));
                     *e = (e.0.max(r.w * dpr), e.1.max(r.h * dpr));
                 }
                 // One use of the URL without a size is as big as anything.
                 for (n, k) in &fetch_nodes {
-                    if !boxes.get(n).is_some_and(|r| r.w > 0.0 || r.h > 0.0) {
+                    if !boxes.get(n).is_some_and(|(r, _)| r.w > 0.0 || r.h > 0.0) {
                         hints.remove(k);
                     }
                 }
