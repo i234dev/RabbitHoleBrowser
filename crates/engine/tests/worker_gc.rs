@@ -194,7 +194,9 @@ fn run(framed: bool, stress: bool) {
     // Messages after the churn still see the state.
     say(&mut engine, &mut page, framed, "ping", &|t| t.ends_with("pong 6 6"));
     // (A cycle can be under way when the churn ends: a slow machine needs more
-    // ticks to finish it.)
+    // ticks to finish it. Known: on a heavily loaded machine this fails once in some hundreds
+    // of runs. A slow last cycle keeps what was made while it ran, and nothing
+    // starts another one until the worker works again.)
     let started = Instant::now();
     let h = loop {
         let h = worker_heap(&engine, &mut page);
