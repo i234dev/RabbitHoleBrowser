@@ -171,6 +171,29 @@ fn expiring_a_press_gives_no_activation_even_if_its_release_arrives_late() {
 }
 
 #[test]
+fn a_held_press_waits_for_a_slow_owner_and_another_takes_its_place() {
+    let ms = std::time::Duration::from_millis;
+    let (mut tab, _, children, owner) = leaving(1);
+    click(&tab, 60.0);
+    tab.embeds.input.exit.age(ms(2500));
+    tab.finish_fullscreen_press();
+    assert!(children[0]().is_empty());
+    left(&mut tab);
+    tab.finish_fullscreen_press();
+    got_click(&children[0], 60.0);
+    assert!(owner().is_empty());
+    // Long after the exit nothing more is held, nor is the first press delivered.
+    let (mut tab, _, children, _) = leaving(1);
+    click(&tab, 60.0);
+    tab.embeds.input.exit.age(ms(1500));
+    click(&tab, 70.0);
+    assert!(tab.embeds.exiting_frame().is_none());
+    left(&mut tab);
+    tab.finish_fullscreen_press();
+    assert!(!children[0]().iter().any(|m| matches!(m, ToContent::PointerDown { x, .. } if *x == 60.0)));
+}
+
+#[test]
 fn a_moved_covered_replaced_or_abandoned_player_gets_no_click() {
     for change in ["moved", "owner", "sibling", "document", "paused", "drag", "scroll"] {
         let (mut tab, routes, children, owner) = leaving(1);

@@ -9,7 +9,12 @@ use rabbithole_engine::Modifiers;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+/// How long after the exit a press is still held for the player.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
+/// How long a held press waits: an owner that lays a heavy page out again takes
+/// longer than that. Another press takes its place. (Less than
+/// `tab::ACTIVATION`, so it still allows what a press allows.)
+const PRESS_KEPT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 struct End {
@@ -49,11 +54,23 @@ impl Exit {
 
     fn live(&self, now: Instant) -> Option<(Route, Instant)> {
         let (route, until) = self.player.get()?;
+        let until = self.held.get().map_or(until, |press| until.max(press.down.at + PRESS_KEPT));
         if now >= until {
             self.clear();
             return None;
         }
         Some((route, until))
+    }
+
+    /// As if all of it had happened `by` earlier.
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        self.player.set(self.player.get().map(|(route, until)| (route, until - by)));
+        self.held.set(self.held.get().map(|mut press| {
+            press.down.at -= by;
+            if let Some(up) = &mut press.up { up.at -= by; }
+            press
+        }));
     }
 }
 
@@ -113,12 +130,14 @@ impl Tree {
         }
         if exit.player.get().is_none() { return false; }
         let now = Instant::now();
+        // It takes the place of one still held, and is held itself only soon
+        // after the exit.
+        if let ToContent::PointerDown { .. } = msg { exit.held.set(None); }
         if exit.live(now).is_none() {
             return matches!(msg, ToContent::PointerUp { .. }) && input.press.get().is_none();
         }
         match *msg {
             ToContent::PointerDown { x, y, button, mods, click_count } => {
-                exit.held.set(None);
                 let Some((_, point)) = self.exit_point((x, y), scroll) else {
                     // With no ownership proof, stale pixels must not enable
                     // a popup or a fullscreen request in any document.
