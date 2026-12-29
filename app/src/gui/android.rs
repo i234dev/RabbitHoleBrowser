@@ -159,6 +159,14 @@ pub(super) struct WindowGeometry {
     pub rect: (i32, i32, i32, i32),
 }
 
+/// Tell the record, once per gesture, why the page did not follow a finger that
+/// went down on it (see `pull::Why`): no address and nothing of the page.
+fn pull_refused(f: &Finger, why: &str) {
+    if f.pos.y > f.start.y {
+        crash::event(format_args!("pull refused: {why}"));
+    }
+}
+
 impl App {
     /// Native width and height queries can cross a process boundary. Read
     /// them once for input, hit testing, chrome, layout and presentation.
@@ -325,6 +333,9 @@ impl App {
                         f.dragging = true;
                         self.touch.finger = Some(f);
                         self.start_drag_route(f.start, f.on_page, f.popup, f.vertical);
+                        if f.from_top {
+                            pull_refused(&f, "StalePress"); // (The page was never told of the finger.)
+                        }
                     }
                 } else if f.touching && f.crossed && !f.dragging && !f.page_owned {
                     self.touch.finger = Some(f);
@@ -375,6 +386,9 @@ impl App {
                 }
                 self.touch.finger = None;
                 crash::event(format_args!("touch up {:.0},{:.0} dragging={}", pos.x, pos.y, f.dragging));
+                if f.dragging && std::mem::take(&mut self.touch.asks_pull) {
+                    pull_refused(&f, "NoAnswer");
+                }
                 let double_taps = self.touch.gesture.as_ref().is_none_or(|g| g.double_taps());
                 if f.touching && !f.consumed {
                     self.finish_touch(Phase::End, touch.id, pos);
@@ -627,6 +641,9 @@ impl App {
                 self.touch.finger = Some(f);
                 self.start_drag_route(f.start, f.on_page, f.popup, f.vertical);
                 self.touch.asks_pull = f.from_top;
+                if f.on_page && !f.from_top && self.page_at_top() {
+                    pull_refused(&f, "NotAtTop as it went down");
+                }
                 // Catch up with the movement held while the page was asked.
                 let (dx, dy) = ((f.pos.x - f.last.x) as f32, (f.pos.y - f.last.y) as f32);
                 if dx != 0.0 || dy != 0.0 {
@@ -694,7 +711,9 @@ impl App {
         match drag.verdict() {
             pull::Verdict::Pull => self.begin_pull(reduced_motion()),
             pull::Verdict::Ask => self.touch.asks_pull = true,
-            pull::Verdict::No(_) => {}
+            pull::Verdict::No(_) => {
+                if let Some(why) = drag.refused() { pull_refused(f, &format!("{why:?}")); }
+            }
         }
     }
 

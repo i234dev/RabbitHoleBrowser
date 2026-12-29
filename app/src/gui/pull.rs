@@ -87,6 +87,8 @@ pub enum Why {
     Fingers,
     Scroller,
     Overscroll,
+    /// The page does not let itself be scrolled.
+    Locked,
     Held,
     Fullscreen,
     Covered,
@@ -101,7 +103,8 @@ impl Drag {
             (!self.from_top, Why::NotAtTop),
             (!self.browsers, Why::PageOwned),
             (self.paired, Why::Fingers),
-            (self.kept || self.locked, Why::Overscroll),
+            (self.kept, Why::Overscroll),
+            (self.locked, Why::Locked),
             (self.holds, Why::Held),
             (self.fullscreen, Why::Fullscreen),
             (self.covered, Why::Covered),
@@ -113,6 +116,15 @@ impl Drag {
         }
         // A page too busy to answer can still be pulled where nothing but it scrolls.
         if self.pulls_page.is_none() && (self.over_scroller || self.in_frame) { Verdict::Ask } else { Verdict::Pull }
+    }
+
+    /// What the record says of a finger that went down and pulled nothing.
+    /// (One that goes up scrolls: nobody expects a pull of it.)
+    pub fn refused(&self) -> Option<Why> {
+        match self.verdict() {
+            Verdict::No(why) if self.dy > 0.0 => Some(why),
+            _ => None,
+        }
     }
 }
 
@@ -463,7 +475,7 @@ mod tests {
             (Drag { paired: true, ..good() }, Why::Fingers),
             (Drag { pulls_page: Some(false), ..good() }, Why::Scroller),
             (Drag { kept: true, ..good() }, Why::Overscroll),
-            (Drag { locked: true, ..good() }, Why::Overscroll),
+            (Drag { locked: true, ..good() }, Why::Locked),
             (Drag { holds: true, ..good() }, Why::Held),
             (Drag { fullscreen: true, ..good() }, Why::Fullscreen),
             (Drag { covered: true, ..good() }, Why::Covered),
@@ -481,6 +493,15 @@ mod tests {
         assert_eq!(Drag { in_frame: true, ..silent }.verdict(), Verdict::Ask);
         assert_eq!(Drag { over_scroller: true, ..good() }.verdict(), Verdict::Pull, "the page said it is at its top");
         assert_eq!(Drag { over_scroller: true, dy: -1.0, ..silent }.verdict(), Verdict::No(Why::Direction));
+    }
+
+    #[test]
+    fn a_refusal_is_told_only_of_a_finger_that_goes_down() {
+        assert_eq!(good().refused(), None);
+        assert_eq!(Drag { locked: true, ..good() }.refused(), Some(Why::Locked));
+        assert_eq!(Drag { dx: 300.0, ..good() }.refused(), Some(Why::Direction));
+        assert_eq!(Drag { dy: -40.0, locked: true, ..good() }.refused(), None);
+        assert_eq!(Drag { over_scroller: true, pulls_page: None, ..good() }.refused(), None, "still asking");
     }
 
     #[test]
@@ -604,7 +625,7 @@ mod tests {
         assert_eq!(forbids(&a), Verdict::No(Why::Overscroll));
         a.tabs[at].state.overscroll_kept = false;
         a.tabs[at].state.scroll_lock_y = true;
-        assert_eq!(forbids(&a), Verdict::No(Why::Overscroll));
+        assert_eq!(forbids(&a), Verdict::No(Why::Locked));
         a.tabs[at].state.scroll_lock_y = false;
         a.page_fullscreen = true;
         assert_eq!(forbids(&a), Verdict::No(Why::Fullscreen));
