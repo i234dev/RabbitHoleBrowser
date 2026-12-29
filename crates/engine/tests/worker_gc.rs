@@ -202,6 +202,7 @@ fn run(framed: bool, stress: bool) {
         let _ = engine.tick(&mut page);
         std::thread::sleep(Duration::from_millis(5));
     };
+    eprintln!("the garbage of a busy worker is gone {:?} after its work: live {}", started.elapsed(), h["live_objects"]);
     let live = h["live_objects"].as_u64().unwrap();
     // (Nobody gives this worker idle time, so what the collector lets a busy
     // script allocate between two cycles may still be there: see `gc_headroom`.

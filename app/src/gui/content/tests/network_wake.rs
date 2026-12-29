@@ -158,19 +158,31 @@ fn a_page_whose_network_is_silent_does_not_run() {
     for (name, html) in &cases {
         for shown in [true, false] {
             let tab = unique_tab();
+            let opened = std::time::Instant::now();
             let h = open(tab, &sink, html);
             line(&rx, tab, "ready", LIMIT).unwrap_or_else(|| panic!("{name}: the page did not start"));
             h.send(ToContent::SetActive(shown));
-            tabs.push((name, shown, tab, h));
+            tabs.push((name, shown, tab, h, opened));
         }
     }
-    // The collector's work and the settling of the page end first.
-    std::thread::sleep(Duration::from_secs(6));
-    let before: Vec<u64> = tabs.iter().map(|t| turns(t.2)).collect();
-    std::thread::sleep(Duration::from_secs(4));
-    let busy: Vec<String> = tabs.iter().zip(before).map(|((name, shown, tab, _), n)| (name, shown, turns(*tab) - n))
-        .filter(|&(_, _, n)| n > 4)
-        .map(|(name, shown, n)| format!("{name} ({}): {n} turns in 4 s", if *shown { "shown" } else { "hidden" })).collect();
+    // Each page is watched from second 6 to second 10 of its own: the
+    // collector's work and the settling of the page end first, and at second 15
+    // the network gives up the request, which wakes the page once. (A loaded
+    // machine takes seconds to open them all.)
+    let mut looks: Vec<_> = tabs.iter().enumerate()
+        .flat_map(|(i, t)| [6, 10].map(|at| (t.4 + Duration::from_secs(at), i))).collect();
+    looks.sort();
+    let mut before = vec![None; tabs.len()];
+    let mut busy = Vec::new();
+    for (at, i) in looks {
+        std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+        let (name, shown, tab, ..) = &tabs[i];
+        let now = (turns(*tab), std::time::Instant::now());
+        let Some((n, since)) = before[i].replace(now) else { continue };
+        if now.0 - n > 4 {
+            busy.push(format!("{name} ({}): {} turns in {:?}", if *shown { "shown" } else { "hidden" }, now.0 - n, now.1 - since));
+        }
+    }
     assert!(busy.is_empty(), "{busy:#?}");
 }
 
