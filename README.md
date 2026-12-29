@@ -152,7 +152,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.84)
+## Status (v0.2.85)
 
 This release brings pinch and double-tap zoom and a dark theme to Android,
 where switching to another app after scrolling a long page no longer ends the
