@@ -360,6 +360,10 @@ pub enum ToContent {
     /// fling, a wheel animation), or no longer does: only then do scrollers
     /// snap and fire `scrollend`.
     ScrollHeld(bool),
+    /// The finger let go of an inner scroller with a flick that carries it
+    /// (dx, dy) CSS px further: one that snaps goes to its position by itself
+    /// and leaves out the steps that follow. Zero: a finger stops the flick.
+    ScrollFling { dx: f32, dy: f32 },
     /// The browser took the finger's gesture (a pan): the page sees
     /// `pointercancel`; touch events go on without a way to cancel them.
     TouchPointerCancel { id: u32, mods: Modifiers },

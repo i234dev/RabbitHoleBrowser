@@ -78,6 +78,40 @@ impl Engine {
         }
     }
 
+    /// The finger lets go with a flick that would carry the scrollers it moves
+    /// `(dx, dy)` further. One that snaps goes at once to where it lands: the
+    /// snap position nearest to that point, but always beyond where it is, and
+    /// not past an area with `scroll-snap-stop: always` (CSS Scroll Snap 1
+    /// §5.2). True if one did: the steps of the flick are not for it any more.
+    pub fn fling_user_scroll(&self, page: &mut Page, dx: f32, dy: f32) -> bool {
+        let mut taken = false;
+        if !page.user_scrolls.list.is_empty() {
+            self.flush_display_list(page);
+        }
+        for s in page.user_scrolls.list.clone() {
+            // (The embedder moves the page itself.)
+            let Some(node) = s.node.filter(|n| page.doc.is_connected(*n)) else { continue };
+            let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node).filter(|(b, ..)| b.scroll_container) else { continue };
+            let at = b.scroll_offset;
+            let by = axes.to_layout((dx, dy));
+            // What snaps beyond the end is the last position.
+            let end = (at.0 + by.0, at.1 + by.1);
+            let ahead = self.snap_position(page, s.node, end, Some(at));
+            let to = self.snap_position(page, s.node, ahead, Some(s.from));
+            if to == end || ((to.0 - at.0).abs() <= 0.5 && (to.1 - at.1).abs() <= 0.5) {
+                continue;
+            }
+            self.animate_to_snap(page, s.node, at, to);
+            taken = true;
+        }
+        for frame in page.frames.children.iter_mut() {
+            if let Some(child) = frame.page.as_mut() {
+                taken |= self.fling_user_scroll(child, dx, dy);
+            }
+        }
+        taken
+    }
+
     /// A step of the user moved `node` away from `from`.
     pub(crate) fn note_user_scroll(&self, page: &mut Page, node: Option<NodeId>, from: (f32, f32)) {
         let at = self.start.elapsed().as_secs_f64() * 1000.0;

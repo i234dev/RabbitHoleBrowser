@@ -789,6 +789,8 @@ struct Worker {
     /// The UI shows pages through a compositor that moves and fades animated layers itself
     /// (`ToContent::Compositor`; tests and benchmarks may force it with `RH_GPU_FAKE_COMPOSITOR=1`).
     compositor: bool,
+    /// A flick was handed to a snapping scroller (`ToContent::ScrollFling`).
+    flung: bool,
     anim_follow: Option<AnimFollow>,
     layer_cache: Vec<CachedLayer>,
     /// The fixed runs the mobile layer budget last turned down.
@@ -994,6 +996,7 @@ impl Worker {
             layer_tiles,
             numbers: super::numbers::Numbers::new(generations.clone()),
             compositor: fake_compositor(),
+            flung: false,
             anim_follow: None,
             layer_cache: Vec::new(),
             #[cfg(any(test, target_os = "android"))]
@@ -1930,8 +1933,13 @@ impl Worker {
             }
             ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
             ToContent::ScrollHeld(held) => {
+                if !held { self.flung = false; }
                 if let Some(page) = self.page.as_mut() { self.engine.hold_user_scroll(page, held); }
             }
+            ToContent::ScrollFling { dx, dy } => {
+                self.flung = (dx, dy) != (0.0, 0.0) && self.page.as_mut().is_some_and(|page| self.engine.fling_user_scroll(page, dx, dy));
+            }
+            ToContent::TouchScroll { .. } if self.flung => {}
             ToContent::PointerMove { x, y, mods } => self.pointer_move(x, y, mods),
             ToContent::PointerLeave { mods } => self.pointer_leave(mods),
             ToContent::PointerDown { x, y, button, mods, click_count } => self.pointer_down(x, y, button, mods, click_count),

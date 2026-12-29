@@ -182,3 +182,39 @@ fn a_layout_change_does_not_pull_a_scroll_from_under_the_finger() {
     assert_eq!(settle(&e, &mut page), "port:scrollsnapchange,port:scrollend");
     assert_eq!(eval(&e, &mut page, "String(port.scrollLeft)"), "290");
 }
+
+/// A flick over a snapping scroller goes on in its direction, however weak it
+/// is, and as far as its speed carries it.
+#[test]
+fn a_flick_lands_on_a_snap_position_ahead() {
+    let strip = |stop: &str| {
+        let slide = format!("<div style='flex:none;width:300px;scroll-snap-align:start{stop}'></div>");
+        format!("<div id=port style='width:300px;height:100px;overflow:auto;display:flex;scroll-snap-type:x mandatory'>{}</div>", slide.repeat(6))
+    };
+    let flick = |stop: &str, drag: f32, more: f32| {
+        let (e, mut page) = load(&strip(stop));
+        e.hold_user_scroll(&mut page, true);
+        assert!(e.scroll_at(&mut page, 20., 20., drag, 0.));
+        assert!(e.fling_user_scroll(&mut page, more, 0.), "{stop} {drag} {more}");
+        e.hold_user_scroll(&mut page, false);
+        assert_eq!(settle(&e, &mut page).matches("port:scrollend").count(), 1);
+        eval(&e, &mut page, "port.scrollLeft")
+    };
+    // Weak ones: the nearest position is behind.
+    assert_eq!(flick("", 40., 30.), "300");
+    assert_eq!(flick("", 80., 700.), "900");
+    assert_eq!(flick("", 80., 9000.), "1500", "the end");
+    assert_eq!(flick("", 200., -90.), "0", "back");
+    for more in [30., 700., 9000.] {
+        assert_eq!(flick(";scroll-snap-stop:always", 80., more), "300");
+    }
+}
+
+#[test]
+fn a_flick_leaves_a_scroller_that_does_not_snap_to_the_embedder() {
+    let (e, mut page) = load(PLAIN);
+    e.hold_user_scroll(&mut page, true);
+    assert!(e.scroll_at(&mut page, 20., 20., 0., 25.));
+    assert!(!e.fling_user_scroll(&mut page, 0., 400.));
+    assert_eq!(eval(&e, &mut page, "port.scrollTop"), "25");
+}

@@ -1868,6 +1868,7 @@ impl Encode for ToContent {
             ToContent::TouchPointerCancel { id, mods } => { w.tag(44); id.encode(w); mods.encode(w); }
             ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
             ToContent::ScrollHeld(on) => { w.tag(51); on.encode(w); }
+            ToContent::ScrollFling { dx, dy } => { w.tag(64); dx.encode(w); dy.encode(w); }
             ToContent::VisualViewport { scale, x, y, pinching } => { w.tag(52); scale.encode(w); x.encode(w); y.encode(w); pinching.encode(w); }
             ToContent::Sharpen { scale, seen } => { w.tag(54); scale.encode(w); seen.encode(w); }
             ToContent::BlockAt { x, y } => { w.tag(53); x.encode(w); y.encode(w); }
@@ -2000,6 +2001,7 @@ impl Decode for ToContent {
             44 => ToContent::TouchPointerCancel { id: u32::decode(r)?, mods: Modifiers::decode(r)? },
             45 => ToContent::Compositor(bool::decode(r)?),
             51 => ToContent::ScrollHeld(bool::decode(r)?),
+            64 => ToContent::ScrollFling { dx: f32::decode(r)?, dy: f32::decode(r)? },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             46 => ToContent::RemoteSiblings {
                 origin: super::embedding::read_origin(r)?,
@@ -2255,7 +2257,7 @@ mod tests {
             T::Resize(_) => 9, T::SetActive(_) => 10, T::Scroll { .. } => 11, T::PointerMove { .. } => 12,
             T::PointerLeave { .. } => 13, T::PointerDown { .. } => 14, T::PointerUp { .. } => 15, T::Wheel { .. } => 16,
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
-            T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Ime { .. } => 60, T::Eval(_) => 25,
+            T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Ime { .. } => 60, T::ScrollFling { .. } => 64, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::RestoreForm { .. } => 58, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39, T::CloseRequest => 63,
@@ -2383,6 +2385,7 @@ mod tests {
             T::EditField(FieldEdit::Paste("ñ".into())),
             T::Ime { field: 3, session: 4, n: 5, edit: ImeEdit::Recompose { start: -4, end: 0 } },
             T::CloseRequest,
+            T::ScrollFling { dx: 3.0, dy: -4.0 },
         ]
     }
 
@@ -2764,7 +2767,7 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59, 60, 63]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59, 60, 63, 64]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
         assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49, 50]).collect::<Vec<_>>());
     }

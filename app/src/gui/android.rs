@@ -290,7 +290,9 @@ impl App {
                         self.click_waiting_tap(event_loop);
                     }
                 }
-                self.touch.fling = None;
+                if self.touch.fling.take().is_some() && self.touch.route == TouchRoute::Content {
+                    self.send_active(ToContent::ScrollFling { dx: 0.0, dy: 0.0 });
+                }
                 self.touch.page_pos = None; // (That of the last gesture, on another page perhaps.)
                 self.touch.samples.clear();
                 self.scroll_anim = None;
@@ -441,6 +443,10 @@ impl App {
                     if f.on_page && !unpaired {
                         if let Some(v) = release_velocity(&self.touch.samples, now) {
                             crash::event(format_args!("fling start v={:.0},{:.0} route={}", v.0, v.1, self.touch.route.name()));
+                            if self.touch.route == TouchRoute::Content {
+                                let s = self.page_scale() * self.visual().scale / touch::FLING_TAU;
+                                self.send_active(ToContent::ScrollFling { dx: -v.0 / s, dy: -v.1 / s });
+                            }
                             self.touch.fling = Some((v, now));
                             self.touch.finger = None;
                             self.cursor = f.start;
