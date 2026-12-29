@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn eval(h: &ContentHandle, rx: &Received, tab: u64, js: &str) -> String {
+    h.send(ToContent::Eval(js.to_string()));
+    match wait_for(rx, tab, Duration::from_secs(10), |m| matches!(m, FromContent::EvalResult(_))) {
+        Some((_, FromContent::EvalResult(r))) => r,
+        _ => panic!("no evaluation result"),
+    }
+}
+
 #[test]
 fn pages_of_removed_frames_are_freed_without_a_navigation() {
     let tab = unique_tab();
