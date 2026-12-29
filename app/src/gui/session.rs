@@ -15,10 +15,11 @@
 //! wait-load [SECONDS] | wait SECONDS
 //! click X Y            (CSS viewport coordinates, real pointer events)
 //! wheel X Y DX DY      (CSS viewport pixels, positive right/down, no wait)
-//! click-text TEXT      (script click on the first link or button with that text)
+//! click-text TEXT      (script click on the first link or button with that text; waits up to 20 seconds for it)
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! key-now NAME         (same key, no event loop turn before the next command)
-//! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
+//! eval JS | expect-eval JS EXPECTED | expect-tabs N
+//! expect-url SUBSTRING     (wait up to 20 seconds for the address)
 //! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
 //! wait-tabs N              (wait up to 20 seconds for N open tabs)
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
@@ -53,6 +54,8 @@ const FRAME: Duration = Duration::from_millis(16);
 const PAGE_GONE: &str = "the page went away before it answered";
 /// Time a click, key or navigation gets to start a load before `wait-load`.
 const SETTLE: Duration = Duration::from_millis(600);
+/// How long `click-text` and `expect-url` wait for what they name.
+const PATIENCE: Duration = Duration::from_secs(20);
 /// The longest wait for the start page.
 const START_PAGE: Duration = Duration::from_secs(20);
 
@@ -451,14 +454,18 @@ impl Session {
                      if(s.indexOf(t)>=0){{e.click();return 'clicked';}}}}return 'notfound';}})({})",
                     js_string(arg)
                 );
-                if let Some(tab) = self.app.tab() { tab.presses.grant(); }
-                let r = self.eval(&js)?;
-                self.pump(SETTLE);
-                if r.contains("clicked") {
-                    Ok(String::new())
-                } else {
-                    Err(format!("no link or button with the text {arg:?}"))
+                // A slow machine may not have the page yet.
+                let deadline = Instant::now() + PATIENCE;
+                loop {
+                    if let Some(tab) = self.app.tab() { tab.presses.grant(); }
+                    if self.eval(&js)?.contains("clicked") { break; }
+                    if Instant::now() >= deadline {
+                        return Err(format!("no link or button with the text {arg:?}"));
+                    }
+                    self.pump(FRAME);
                 }
+                self.pump(SETTLE);
+                Ok(String::new())
             }
             "type" => {
                 need("the text")?;
@@ -528,12 +535,9 @@ impl Session {
             }
             "expect-url" => {
                 need("a text")?;
-                let url = self.app.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).unwrap_or_default();
-                if url.contains(arg) {
-                    Ok(url)
-                } else {
-                    Err(format!("url is {url}"))
-                }
+                let url = |s: &Session| s.app.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).unwrap_or_default();
+                let there = url(self).contains(arg) || self.pump_until(PATIENCE, |s| url(s).contains(arg));
+                if there { Ok(url(self)) } else { Err(format!("url is {}", url(self))) }
             }
             "expect-tabs" | "wait-tabs" => {
                 let n: usize = arg.parse().map_err(|_| format!("{cmd} needs a number"))?;
@@ -2948,7 +2952,7 @@ mod initiator_tests {
         let (app, other) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
         let failed = s.run_script(&format!(
             "open {app}/set\nwait-load\nopen {other}/start\nwait-load\nclick-text go\nwait-load\nexpect-url /target\nopen {app}/other\nwait-load\nback\nwait-load\nexpect-url /target\nreload\nwait-load\n\
-             open {other}/start\nwait-load\nclick 50 150\nwait 2\ntab 0\nclick-text open\nwait 2\nexpect-tabs 3\ntab 0"
+             open {other}/start\nwait-load\nclick 50 150\nwait 2\ntab 0\nclick-text open\nwait-tabs 3\ntab 0"
         ));
         // The link menu's "open in new tab".
         let failed = failed + s.run_script(&format!("open {other}/start\nwait-load"));
@@ -3878,7 +3882,7 @@ mod internal_page_link_tests {
         let mut s = Session::new(None, false).unwrap();
         let mut broken = Vec::new();
         let mut follow = |from: &str, text: &str, to: &str| {
-            let script = format!("open {from}\nwait-load 20\nwait 1\nclick-text {text}\nwait 1.5\nexpect-url {to}");
+            let script = format!("open {from}\nwait-load 20\nexpect-url {from}\nclick-text {text}\nexpect-url {to}");
             if s.run_script(&script) != 0 { broken.push(format!("{from} -> {to}")); }
         };
         for page in ["settings", "history", "bookmarks", "downloads", "crashes", "media", "home"] {
