@@ -97,6 +97,8 @@ pub struct FieldMarks {
     /// The field, or the frame it is in.
     pub node: NodeId,
     pub caret: Option<Rect>,
+    /// What is selected of a control. (The page paints the rest of a selection.)
+    pub selected: Vec<Rect>,
     /// The line under the word being composed, in pieces.
     pub composed: Vec<Rect>,
     pub color: Color,
@@ -105,8 +107,9 @@ pub struct FieldMarks {
 /// They hold until the layout changes (see `IncrementalState`) or what they are about does.
 #[derive(Debug)]
 pub(crate) struct KnownMarks {
-    /// The field, the caret, the composed word, and the state of the document.
-    about: (NodeId, BoundaryPoint, Option<(NodeId, usize, usize)>, u64),
+    /// The field, the caret, where its selection starts and whether it is on the lower
+    /// of two lines, the composed word, and the state of the document.
+    about: (NodeId, BoundaryPoint, (usize, bool), Option<(NodeId, usize, usize)>, u64),
     marks: Option<FieldMarks>,
 }
 
@@ -122,12 +125,12 @@ pub(crate) struct Composition {
     text: String,
 }
 
-fn units(text: &str) -> usize {
+pub(crate) fn units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
 /// The byte at UTF-16 offset `at` of `text`, before a character it splits.
-fn byte_at(text: &str, at: usize) -> usize {
+pub(crate) fn byte_at(text: &str, at: usize) -> usize {
     let mut seen = 0;
     for (byte, c) in text.char_indices() {
         if seen + c.len_utf16() > at {
@@ -188,7 +191,7 @@ impl Page {
 
     /// The field the keyboard writes in: the focused control, or the editable
     /// element around the focus.
-    fn ime_field(&self) -> Option<NodeId> {
+    pub(crate) fn ime_field(&self) -> Option<NodeId> {
         let doc = &self.doc;
         let focused = self.state.focused.filter(|&n| doc.is_connected(n) && !doc.is_inert(n));
         if let Some(control) = focused.filter(|&n| matches!(doc.tag(n), Some("input" | "textarea" | "select" | "button"))) {
@@ -201,7 +204,7 @@ impl Page {
         }
     }
 
-    fn is_control(&self, field: NodeId) -> bool {
+    pub(crate) fn is_control(&self, field: NodeId) -> bool {
         matches!(self.doc.tag(field), Some("input" | "textarea"))
     }
 
@@ -343,29 +346,59 @@ impl Page {
     fn own_marks(&self) -> Option<FieldMarks> {
         let field = self.ime_field()?;
         let control = self.is_control(field);
-        let point = if control {
-            BoundaryPoint { node: field, offset: self.doc.control_selection(field).end }
-        } else {
-            self.doc.selection()?.focus()
-        };
+        let point = self.caret_point(field)?;
+        let anchor = if control {
+            let s = self.doc.control_selection(field);
+            if point.offset == s.end { s.start } else { s.end }
+        } else { 0 };
         let composed = self.composition().map(|c| (c.node, c.start, c.end));
-        let about = (field, point, composed, self.doc.epoch());
+        let about = (field, point, (anchor, self.caret_is_below(point)), composed, self.doc.epoch());
         if let Some(known) = self.incr.field_marks.borrow().as_ref().filter(|known| known.about == about) {
             return known.marks.clone();
         }
-        let marks = self.find_marks(field, control, point, composed);
+        let marks = self.find_marks(field, control, point, anchor, composed);
         self.incr.field_marks.replace(Some(KnownMarks { about, marks: marks.clone() }));
         marks
     }
 
-    fn find_marks(&self, field: NodeId, control: bool, point: BoundaryPoint, composed: Option<(NodeId, usize, usize)>) -> Option<FieldMarks> {
+    /// The end of the selection of `field` that moves.
+    fn caret_point(&self, field: NodeId) -> Option<BoundaryPoint> {
+        if !self.is_control(field) { return Some(self.doc.selection()?.focus()); }
+        let s = self.doc.control_selection(field);
+        Some(BoundaryPoint { node: field, offset: if s.direction == rabbithole_dom::ControlDirection::Backward { s.start } else { s.end } })
+    }
+
+    /// The caret, also where a box that scrolls hides it, and the innermost node it is in.
+    pub(crate) fn caret_in_layout(&self) -> Option<(NodeId, Rect)> {
+        let field = self.ime_field()?;
+        let point = self.caret_point(field)?;
+        let caret = if !self.is_control(field) {
+            self.host_caret(field, point)
+        } else if self.control_kind(field) == ControlKind::TextArea {
+            self.textarea_caret(&self.fonts, field, byte_at(&self.control_text(field), point.offset))
+        } else {
+            self.control_caret(field, point.offset, self.rect_of(field)?)
+        };
+        Some((point.node, caret?))
+    }
+
+    fn find_marks(&self, field: NodeId, control: bool, point: BoundaryPoint, anchor: usize, composed: Option<(NodeId, usize, usize)>) -> Option<FieldMarks> {
         let shown = self.rect_of(field)?;
         let color = self.styles.get(field)?.color;
-        let caret = if control { self.control_caret(field, point.offset, shown) } else { self.host_caret(field, point) };
+        let mut caret = if control { self.control_caret(field, point.offset, shown) } else { self.host_caret(field, point) };
+        // Text that runs to the left begins at the right edge, and nothing
+        // shows beyond that of the page or of its frame.
+        let edge = self.page_scroll.0 + self.viewport.width;
+        if let Some(r) = caret.as_mut().filter(|r| r.x <= edge + 0.5 && r.right() > edge) {
+            r.x = edge - r.w;
+        }
         let words = composed.map_or_else(Vec::new, |(node, start, end)| if control { self.control_boxes(field, start, end, shown) } else { self.text_boxes(node, start, end) });
         // As Chrome: a thin line at the foot of the text, a little shorter than it.
         let composed = words.into_iter().map(|r| Rect::new(r.x + 1.0, r.bottom() - 1.0, (r.w - 2.0).max(1.0), 1.0)).collect();
-        Some(FieldMarks { node: field, caret, composed, color })
+        let selected = if control && anchor != point.offset {
+            self.control_boxes(field, anchor.min(point.offset), anchor.max(point.offset), shown)
+        } else { Vec::new() };
+        Some(FieldMarks { node: field, caret, selected, composed, color })
     }
 
     fn control_caret(&self, field: NodeId, at: usize, shown: Rect) -> Option<Rect> {
@@ -386,17 +419,16 @@ impl Page {
         let boxes = if self.control_kind(field) == ControlKind::TextArea {
             self.textarea_selection(&self.fonts, field, a, b)
         } else {
-            let (Some(x0), Some(x1)) = (self.caret_x(&self.fonts, field, a), self.caret_x(&self.fonts, field, b)) else { return Vec::new() };
             let size = self.styles.get(field).map_or(16.0, |s| s.font_size);
             let h = (size * 1.3).min(shown.h);
-            vec![Rect::new(shown.x + x0, shown.y + (shown.h - h) / 2.0, x1 - x0, h)]
+            self.control_spans(&self.fonts, field, a, b).into_iter().map(|(x0, x1)| Rect::new(shown.x + x0, shown.y + (shown.h - h) / 2.0, x1 - x0, h)).collect()
         };
         boxes.into_iter().map(|r| r.intersect(&shown)).filter(|r| !r.is_empty()).collect()
     }
 
     fn host_caret(&self, field: NodeId, point: BoundaryPoint) -> Option<Rect> {
         self.doc.editing_host(point.node).filter(|&host| host == field)?;
-        self.point_box(point).or_else(|| {
+        self.point_box(point, self.caret_is_below(point)).or_else(|| {
             // An empty line: at the start of its block.
             let near = self.doc.children(point.node).nth(point.offset).filter(|&n| self.rect_of(n).is_some_and(|r| r.h > 0.0));
             let node = near.unwrap_or(if self.doc.is_text(point.node) { self.doc.parent(point.node)? } else { point.node });
@@ -425,7 +457,7 @@ impl Engine {
         let child = page.document_in(node)?;
         let (marks, frame) = (self.field_marks(child)?, page.frame_content_rect(node)?);
         let place = |r: Rect| Some(r.translate(frame.x - child.page_scroll.0, frame.y - child.page_scroll.1).intersect(&frame)).filter(|r| !r.is_empty());
-        Some(FieldMarks { node, caret: marks.caret.and_then(place), composed: marks.composed.into_iter().filter_map(place).collect(), ..marks })
+        Some(FieldMarks { node, caret: marks.caret.and_then(place), selected: marks.selected.into_iter().filter_map(place).collect(), composed: marks.composed.into_iter().filter_map(place).collect(), ..marks })
     }
 
     /// The marks of a field of `page` itself, not of one in a frame of it.

@@ -57,7 +57,7 @@ public class MainActivity extends RendererActivity {
 
     private static native void nativeImeEdit(long session, int n, int what, String text, int a, int b);
 
-    private static native void nativeImeKey(long session, int key, boolean down);
+    private static native void nativeImeKey(long session, int key, int meta, boolean down);
 
     /** An edit of the on-screen keyboard. */
     static void imeEdit(long session, int n, int what, String text, int a, int b) {
@@ -68,9 +68,9 @@ public class MainActivity extends RendererActivity {
         }
     }
 
-    static void imeKey(long session, int key, boolean down) {
+    static void imeKey(long session, int key, int meta, boolean down) {
         try {
-            nativeImeKey(session, key, down);
+            nativeImeKey(session, key, meta, down);
         } catch (UnsatisfiedLinkError e) {
             // As above.
         }

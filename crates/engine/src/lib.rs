@@ -12,6 +12,7 @@ pub mod census;
 pub mod memreport;
 pub mod consent;
 mod carousel;
+pub mod caret_keys;
 mod content_visibility;
 mod cosmetic;
 pub mod diff;

@@ -86,3 +86,19 @@ fn the_system_is_told_little_and_nothing_of_a_password() {
     let told = of_buffer(&b, b.text.len(), false);
     assert_eq!((told.before.chars().count(), told.whole), (256, (false, true)));
 }
+
+#[test]
+fn the_cursor_keys_of_the_keyboard_are_those_of_a_real_one() {
+    let shift = Modifiers { shift: true, ..Default::default() };
+    assert_eq!(system_key(21, 0), Some(("ArrowLeft", Modifiers::default())));
+    assert_eq!(system_key(22, 0x41), Some(("ArrowRight", shift)));
+    assert_eq!(system_key(123, 0x1000), Some(("End", Modifiers { ctrl: true, ..Default::default() })));
+    // (What writes keeps to what it did.)
+    assert_eq!(system_key(67, 0x1), Some(("Backspace", Modifiers::default())));
+    assert_eq!(system_key(62, 0), None);
+    let mut b = TextBuffer::new("one two");
+    for (key, mods, caret, selected) in [("ArrowLeft", Modifiers::default(), 6, None), ("ArrowLeft", shift, 5, Some((5, 6))), ("Home", Modifiers::default(), 0, None), ("ArrowDown", shift, 7, Some((0, 7)))] {
+        step_buffer(&mut b, key, mods);
+        assert_eq!((b.caret, b.selection()), (caret, selected), "{key}");
+    }
+}

@@ -4524,7 +4524,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             return;
         };
         let fonts = self.ctx.fonts;
-        let x_at = |b: usize| -> f32 {
+        let advance = |b: usize| -> f32 {
             let b = b.min(text.len());
             if b >= text.len() && b > 0 {
                 return rect.w.max(fonts.measure(font, size, text) + letter_spacing * text.chars().count() as f32 + crate::tree::word_spacing_before(text, text.len(), word_spacing));
@@ -4534,6 +4534,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 return 0.0;
             }
             fonts.measure(font, size, prefix) + letter_spacing * prefix.chars().count() as f32 + crate::tree::word_spacing_before(prefix, prefix.len(), word_spacing)
+        };
+        // From the left edge to each end of a part, whichever way it runs.
+        let leftwards = crate::selection::runs_leftwards(text);
+        let ends = |b0: usize, b1: usize| -> (f32, f32) {
+            let (a, b) = (advance(b0), advance(b1));
+            if leftwards { (rect.right() - b.min(rect.w), rect.right() - a) } else { (rect.x + a, rect.x + b) }
         };
         let originating = src.and_then(|t| self.ctx.doc.flat_parent(t).or_else(|| self.ctx.doc.parent(t)));
         // Resolved colors per overlay: (background, text color, shadows,
@@ -4566,14 +4572,15 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let pad = rect.h.max(size) * 2.0 + 64.0;
         let (top, height) = (rect.y - pad, rect.h + 2.0 * pad);
         let span = |b0: usize, b1: usize| -> (f32, f32) {
-            let x0 = if b0 == 0 { rect.x - pad } else { rect.x + x_at(b0) };
-            let x1 = if b1 >= text.len() { rect.right() + pad } else { rect.x + x_at(b1) };
-            (x0, x1)
+            let (x0, x1) = ends(b0, b1);
+            let (first, last) = (b0 <= crate::selection::direction_mark(text), b1 >= text.len());
+            let (left, right) = if leftwards { (last, first) } else { (first, last) };
+            (if left { rect.x - pad } else { x0 }, if right { rect.right() + pad } else { x1 })
         };
         // Backgrounds, lowest highlight first.
         for (&(b0, b1, _), st) in ranges.iter().zip(&styles) {
             let Some(bg) = st.as_ref().and_then(|s| s.background).filter(|c| !c.is_transparent()) else { continue };
-            let (x0, x1) = (rect.x + x_at(b0), rect.x + x_at(b1));
+            let (x0, x1) = ends(b0, b1);
             if x1 > x0 {
                 self.list.push(DisplayItem::Rect { rect: Rect::new(x0, rect.y, x1 - x0, rect.h), color: bg, radius: 0.0 });
                 if let Some(decorations) = decorations {
@@ -4682,7 +4689,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 continue;
             }
             let dc = dcolor.or(h.color).unwrap_or(Color::BLACK);
-            let (x0, x1) = (rect.x + x_at(b0), rect.x + x_at(b1));
+            let (x0, x1) = ends(b0, b1);
             let m = fonts.metrics(font, size);
             let w = (size / 14.0).max(1.0);
             let mut line = |y: f32| self.list.push(DisplayItem::Line { x0, y0: y, x1, y1: y, width: w, color: dc, style });

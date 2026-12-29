@@ -246,9 +246,9 @@ final class TextInputView extends View {
         public boolean sendKeyEvent(KeyEvent event) {
             if (!live()) return false;
             int code = event.getKeyCode();
-            if (code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_FORWARD_DEL || code == KeyEvent.KEYCODE_ENTER) {
+            if (code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_FORWARD_DEL || code == KeyEvent.KEYCODE_ENTER || moves(code)) {
                 if (event.getAction() != KeyEvent.ACTION_MULTIPLE) {
-                    MainActivity.imeKey(own, code, event.getAction() == KeyEvent.ACTION_DOWN);
+                    MainActivity.imeKey(own, code, event.getMetaState(), event.getAction() == KeyEvent.ACTION_DOWN);
                 }
                 return true;
             }
@@ -260,9 +260,26 @@ final class TextInputView extends View {
             return super.sendKeyEvent(event);
         }
 
+        /** The keys (and the gestures) of a keyboard that move the caret. */
+        private boolean moves(int code) {
+            switch (code) {
+                case KeyEvent.KEYCODE_DPAD_UP:
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                case KeyEvent.KEYCODE_MOVE_HOME:
+                case KeyEvent.KEYCODE_MOVE_END:
+                case KeyEvent.KEYCODE_PAGE_UP:
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         private void key(int code) {
-            MainActivity.imeKey(own, code, true);
-            MainActivity.imeKey(own, code, false);
+            MainActivity.imeKey(own, code, 0, true);
+            MainActivity.imeKey(own, code, 0, false);
         }
 
         private int clamp(int at) {

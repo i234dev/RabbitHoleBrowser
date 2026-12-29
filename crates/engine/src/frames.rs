@@ -452,6 +452,9 @@ impl FrameMark {
     }
 }
 
+/// Over the selected text of a control. (As the browser's own window has it.)
+const SELECTED: Color = Color::rgba(0x1a, 0x73, 0xe8, 70);
+
 /// Draw `marks` over the straight-alpha pixels of a picture `width` wide.
 fn draw_marks(marks: &[FrameMark], rgba: &mut [u8], width: u32) {
     for FrameMark { area: (x0, y0, x1, y1), color } in marks {
@@ -2833,7 +2836,8 @@ impl Engine {
             let area = (x.clamp(0.0, pw) as u32, y.clamp(0.0, ph) as u32, right.clamp(0.0, pw) as u32, bottom.clamp(0.0, ph) as u32);
             (area.0 < area.2 && area.1 < area.3).then_some(FrameMark { area, color })
         };
-        marks.composed.iter().filter_map(|&r| place(r, marks.color)).chain(marks.caret.and_then(|r| place(r, ink))).collect()
+        let selected = marks.selected.iter().filter_map(|&r| place(r, SELECTED));
+        selected.chain(marks.composed.iter().filter_map(|&r| place(r, marks.color))).chain(marks.caret.and_then(|r| place(r, ink))).collect()
     }
 
     /// (old, new) images of the frames of `page` changed since they were
@@ -3864,6 +3868,7 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
     }
     if let Some(edit) = engine.clipboard_key_default(page, key, m, paste)
         .or_else(|| engine.editable_key_default(page, key, m))
+        .or_else(|| engine.caret_key_default(page, key, m))
         .or_else(|| engine.document_selection_key_default(page, key, m)) {
         out.merge(edit);
         return out;
@@ -3896,23 +3901,29 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
         out.merge(edit);
         return out;
     }
+    // (The kinds of input whose selection scripts cannot see.)
+    if page.doc.attr(focused, "readonly").is_some() { return out; }
     let mut text = page.control_text(focused);
+    let selection = page.doc.control_selection(focused);
+    let (mut from, mut to) = (crate::ime::byte_at(&text, selection.start), crate::ime::byte_at(&text, selection.end));
     let data = match key {
         "Backspace" => {
-            text.pop();
+            if from == to { from = rabbithole_layout::selection::letter_before(&text, from); }
             None
         }
-        "Enter" if page.doc.is_element(focused, "textarea") => {
-            text.push('\n');
-            Some("\n".to_string())
+        "Delete" => {
+            if from == to { to = rabbithole_layout::selection::letter_after(&text, to); }
+            None
         }
-        k if k.chars().count() == 1 => {
-            text.push_str(k);
-            Some(k.to_string())
-        }
+        k if k.chars().count() == 1 => Some(k.to_string()),
         _ => return out,
     };
+    if data.is_none() && from == to { return out; }
+    let new = data.as_deref().unwrap_or("");
+    text.replace_range(from..to, new);
     page.set_control_text(focused, &text);
+    let caret = crate::ime::units(&text[..from + new.len()]);
+    page.doc.set_control_selection(focused, caret, caret, rabbithole_dom::ControlDirection::None);
     engine.restyle(page);
     out.relayout = true;
     let o = engine.dispatch_event(page, focused, "input", crate::scripting::input_init(data.as_deref()));

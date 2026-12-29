@@ -1210,6 +1210,15 @@ impl App {
         }
     }
 
+    /// On macOS Option goes by words where text is written, not through the history.
+    fn alt_moves_the_caret(&self) -> bool {
+        if !cfg!(target_os = "macos") || self.ui_focus != UiFocus::Page { return false; }
+        let Some(tab) = self.tab() else { return false };
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if tab.embeds.captures_keyboard() { return true; }
+        tab.state.editing || tab.state.focused
+    }
+
     /// Scroll keys handled on the UI thread when the page cannot react
     /// to them (no key listeners, nothing focused): instant even while
     /// the page is busy, and animated.
@@ -1406,8 +1415,8 @@ impl App {
                 }
                 return;
             }
-            Key::Named(NamedKey::ArrowLeft) if alt => return self.go_history(-1),
-            Key::Named(NamedKey::ArrowRight) if alt => return self.go_history(1),
+            Key::Named(NamedKey::ArrowLeft) if alt && !self.alt_moves_the_caret() => return self.go_history(-1),
+            Key::Named(NamedKey::ArrowRight) if alt && !self.alt_moves_the_caret() => return self.go_history(1),
             Key::Named(NamedKey::Home) if alt => {
                 let home = self.settings.homepage.clone();
                 return self.navigate_tab(idx, &home, true);

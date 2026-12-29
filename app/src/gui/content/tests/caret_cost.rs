@@ -7,10 +7,10 @@ use super::*;
 const PARAGRAPHS: usize = 20_000;
 
 /// Thirty paints that scroll and thirty that change a color, over a long
-/// editable document; `write`: with the caret in its middle.
-fn cost(tab: u64, write: bool) -> super::super::worker::PaintStats {
-    let text: String = (0..PARAGRAPHS).map(|n| format!("<p>Paragraph {n} of a long text")).collect();
-    let focus = if write { "e.focus();getSelection().collapse(e.children[10000].firstChild,4);" } else { "" };
+/// editable document; `write`: with the caret in its middle, there.
+fn cost(tab: u64, write: Option<&str>) -> super::super::worker::PaintStats {
+    let text: String = (0..PARAGRAPHS).map(|n| if n == 10_001 { "<p><br>".to_string() } else { format!("<p>Paragraph {n} of a long text") }).collect();
+    let focus = write.map_or(String::new(), |at| format!("e.focus();getSelection().collapse({at});"));
     let html = format!("<!doctype html><body style='margin:0;font:16px/20px sans-serif'><b id=b style='position:absolute;top:0;left:0'>mark</b><div id=e contenteditable style='outline:0'>{text}</div><script>{focus}</script>");
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
@@ -36,18 +36,23 @@ fn cost(tab: u64, write: bool) -> super::super::worker::PaintStats {
     spent.partial_area -= before.partial_area;
     spent.tiles_rastered -= before.tiles_rastered;
     spent.skipped -= before.skipped;
-    println!("COST write={write} full={} partial={} area={} tiles={} skipped={}", spent.full, spent.partial, spent.partial_area, spent.tiles_rastered, spent.skipped);
+    println!("COST write={write:?} full={} partial={} area={} tiles={} skipped={}", spent.full, spent.partial, spent.partial_area, spent.tiles_rastered, spent.skipped);
     spent.caret_looks -= before.caret_looks;
-    println!("COST write={write} caret_looks={}", spent.caret_looks);
+    println!("COST write={write:?} caret_looks={}", spent.caret_looks);
     spent
 }
 
 #[test]
 fn a_long_document_is_not_looked_through_for_the_caret() {
-    assert_eq!(cost(37_301, false).caret_looks, 0);
+    assert_eq!(cost(37_301, None).caret_looks, 0);
     // Its paragraph has one piece of text. A color is a change: it is found again.
-    let spent = cost(37_302, true);
-    assert!(spent.caret_looks <= spent.full + spent.partial, "{} pieces of text for {} paints", spent.caret_looks, spent.full + spent.partial);
+    // So has an empty one, whose line is looked at instead; before a paragraph is where it starts,
+    // and behind all of them where the last one ends.
+    for (tab, at) in [(37_302, "e.children[10000].firstChild,4"), (37_303, "e.children[10001],0"), (37_304, "e,10000"), (37_305, "e,e.childNodes.length")] {
+        let spent = cost(tab, Some(at));
+        let paints = spent.full + spent.partial;
+        assert!(spent.caret_looks > 0 && spent.caret_looks <= 2 * paints, "{at}: {} lines and pieces of text for {paints} paints", spent.caret_looks);
+    }
 }
 
 /// Where the caret is in the pixels of an 800 px wide view: left, top, height.
@@ -327,5 +332,38 @@ fn the_caret_goes_where_its_frame_is_drawn() {
     let at: Vec<_> = moved[1..5].iter().map(|px| caret(px, "moving")).collect();
     for (n, by) in [(1, (60, 30)), (2, (20, 70)), (3, (40, 0))] {
         assert_eq!((at[n].0, at[n].1, at[n].3), (at[0].0 + by.0, at[0].1 + by.1, at[0].3), "move {n}: {at:?}");
+    }
+}
+
+/// The caret is seen to go with the keys, in the fields of a frame and in the page.
+#[test]
+fn the_keys_move_the_caret_in_the_picture() {
+    let (sink, rx) = sink();
+    for (tab, html, focus) in [
+        (37_351, in_a_frame("<input id=i value=abcd>"), "f.contentWindow.i.focus()"),
+        (37_352, in_a_frame("<textarea id=i>abcd</textarea>"), "f.contentWindow.i.focus()"),
+        (37_353, in_a_frame("<div id=i contenteditable>abcd</div>"), "f.contentWindow.i.focus()"),
+        (37_354, "<!doctype html><body style='margin:20px;font:16px/20px monospace;color:red'><div id=i contenteditable style='outline:0'>abcd</div>".to_string(), "i.focus()"),
+    ] {
+        let h = spawn(tab, &sink);
+        load(&h, &html);
+        let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(60), is_frame) else { panic!("first frame") };
+        // (The document of the frame may come after the first frame of the page.)
+        if let Some(f) = settle(&h, &rx, tab) { last = f; }
+        h.send(ToContent::Eval(focus.into()));
+        let mut after = |key: &str| {
+            for pressed in [true, false] {
+                h.send(ToContent::Key(KeyInput { key: key.into(), code: key.into(), pressed, ..Default::default() }));
+            }
+            if let Some(f) = settle(&h, &rx, tab) { last = f; }
+            caret_at(&present(&last, (0.0, 0.0), DEV1)).unwrap_or_else(|| panic!("{html}: no caret after {key}"))
+        };
+        let start = after("Home");
+        let second = after("ArrowRight");
+        assert!(second.0 > start.0 + 6 && second.0 < start.0 + 14 && second.1 == start.1, "{html}: {start:?} to {second:?}");
+        let end = after("End");
+        assert!(end.0 > second.0 + 18, "{html}: {second:?} to {end:?}");
+        assert!(after("ArrowLeft").0 < end.0 - 6, "{html}");
+        assert_eq!(after("ArrowUp"), start, "{html}");
     }
 }

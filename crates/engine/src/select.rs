@@ -30,7 +30,7 @@ pub(crate) fn line_runs(line: &rabbithole_layout::LineBox) -> impl Iterator<Item
     line.fragments.iter().filter_map(run_of)
 }
 
-fn run_of(f: &rabbithole_layout::tree::Fragment) -> Option<TextRun> {
+pub(crate) fn run_of(f: &rabbithole_layout::tree::Fragment) -> Option<TextRun> {
     match &f.kind {
         FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden: false, src, .. } if !text.is_empty() => Some(TextRun {
             rect: f.rect,
@@ -71,11 +71,17 @@ pub(crate) fn box_text(b: &LayoutBox) -> String {
 /// X offset (from the run's left edge) of the character boundary at
 /// byte index `idx`.
 pub(crate) fn x_at(fonts: &FontContext, run: &TextRun, idx: usize) -> f32 {
+    rabbithole_layout::selection::from_left(&run.text, run.rect.w, advance_to(fonts, run, idx))
+}
+
+/// The width of the text of `run` before byte `idx`.
+fn advance_to(fonts: &FontContext, run: &TextRun, idx: usize) -> f32 {
+    let mark = rabbithole_layout::selection::direction_mark(&run.text);
     let prefix = &run.text[..boundary_before(&run.text, idx)];
-    if prefix.is_empty() {
+    if prefix.len() <= mark {
         return 0.0;
     }
-    fonts.measure(run.font, run.size, prefix) + run.letter_spacing * prefix.chars().count() as f32 + rabbithole_layout::tree::word_spacing_before(prefix, prefix.len(), run.word_spacing)
+    fonts.measure(run.font, run.size, prefix) + run.letter_spacing * prefix[mark..].chars().count() as f32 + rabbithole_layout::tree::word_spacing_before(prefix, prefix.len(), run.word_spacing)
 }
 
 /// Caret offsets can outlive an edit or refer to a different display string.
@@ -90,6 +96,8 @@ fn boundary_before(text: &str, idx: usize) -> usize {
 
 /// Byte index of the character boundary nearest to x (run-relative).
 pub(crate) fn index_at(fonts: &FontContext, run: &TextRun, x: f32) -> usize {
+    // (Measured from the side the text begins at.)
+    let x = rabbithole_layout::selection::from_left(&run.text, run.rect.w, x);
     if x <= 0.0 {
         return 0;
     }
@@ -97,7 +105,7 @@ pub(crate) fn index_at(fonts: &FontContext, run: &TextRun, x: f32) -> usize {
     let mut best_d = (x - run.rect.w).abs();
     let mut prev = 0.0;
     for (i, ch) in run.text.char_indices() {
-        let next = x_at(fonts, run, i + ch.len_utf8());
+        let next = advance_to(fonts, run, i + ch.len_utf8());
         let mid = (prev + next) / 2.0;
         let d = (x - mid).abs();
         if x < mid {
@@ -189,7 +197,7 @@ impl Page {
                     let e = if i + qc.len() < chars.len() { chars[i + qc.len()].0 } else { run.text.len() };
                     let x0 = run.rect.x + x_at(fonts, &run, s);
                     let x1 = run.rect.x + x_at(fonts, &run, e);
-                    out.push(Rect::new(x0, run.rect.y, (x1 - x0).max(1.0), run.rect.h));
+                    out.push(Rect::new(x0.min(x1), run.rect.y, (x1 - x0).abs().max(1.0), run.rect.h));
                     i += qc.len();
                 } else {
                     i += 1;
@@ -204,9 +212,14 @@ impl Page {
     pub fn caret_x(&self, fonts: &FontContext, control: NodeId, byte_idx: usize) -> Option<f32> {
         let mut runs = Vec::new();
         collect_runs(self.layout.box_of(&self.doc, control)?, &mut runs);
-        let run = runs.into_iter().find(|r| r.node == Some(control))?;
         let bx = self.rect_of(control)?.x;
-        let display_idx = if crate::forms::control_kind(&self.doc, control) == crate::forms::ControlKind::Password {
+        let secret = crate::forms::control_kind(&self.doc, control) == crate::forms::ControlKind::Password;
+        // Text of both directions is in pieces.
+        if !secret && runs.iter().any(|r| r.node == Some(control) && rabbithole_layout::selection::direction_mark(&r.text) > 0) {
+            return Some(self.textarea_caret(fonts, control, byte_idx)?.x - bx);
+        }
+        let run = runs.into_iter().find(|r| r.node == Some(control))?;
+        let display_idx = if secret {
             // Layout masks each source character with a bullet. Source byte
             // offsets (e.g. 1 for ASCII) cannot index that three-byte glyph.
             let value = self.doc.control_value(control).unwrap_or("");
@@ -446,7 +459,7 @@ impl Page {
             let Some((b0, b1)) = rabbithole_layout::selection::selected_bytes(&run.text, offs, s as u32, e as u32) else { continue };
             let x0 = run.rect.x + x_at(fonts, &run, b0);
             let x1 = run.rect.x + x_at(fonts, &run, b1);
-            out.push((Rect::new(x0, run.rect.y, (x1 - x0).max(1.0), run.rect.h), run, b0, b1));
+            out.push((Rect::new(x0.min(x1), run.rect.y, (x1 - x0).abs().max(1.0), run.rect.h), run, b0, b1));
         }
         out
     }
@@ -464,8 +477,9 @@ impl Page {
         found.into_iter().filter_map(|(f, offs)| Some((run_of(f)?, offs))).collect()
     }
 
-    /// The caret at `point`, next to a character of its text that shows.
-    pub(crate) fn point_box(&self, point: BoundaryPoint) -> Option<Rect> {
+    /// The caret at `point`, next to a character of its text that shows;
+    /// `below`: where a line ends and the next begins, at the latter.
+    pub(crate) fn point_box(&self, point: BoundaryPoint, below: bool) -> Option<Rect> {
         let runs = self.node_runs(point.node);
         let at = point.offset as u32;
         let side = |from: u32, to: u32, end: bool| runs.iter().find_map(|(run, offs)| {
@@ -473,8 +487,11 @@ impl Page {
             Some(Rect::new(run.rect.x + x_at(&self.fonts, run, if end { b } else { a }), run.rect.y, 1.0, run.rect.h))
         });
         // (Behind the character before it, so that it stays on the line typed on.)
-        let last = |(run, _): &(TextRun, Vec<u32>)| Rect::new(run.rect.right(), run.rect.y, 1.0, run.rect.h);
-        at.checked_sub(1).and_then(|before| side(before, at, true)).or_else(|| side(at, at + 1, false)).or_else(|| runs.last().map(last))
+        let last = |(run, _): &(TextRun, Vec<u32>)| Rect::new(run.rect.x + x_at(&self.fonts, run, run.text.len()), run.rect.y, 1.0, run.rect.h);
+        let behind = || at.checked_sub(1).and_then(|before| side(before, at, true));
+        let ahead = || side(at, at + 1, false);
+        let beside = if below { ahead().or_else(behind) } else { behind().or_else(ahead) };
+        beside.or_else(|| self.stop_box(point)).or_else(|| runs.last().map(last))
     }
 
     /// The boxes of the text of `node` from `start` to `end`, one to a run.
@@ -482,7 +499,7 @@ impl Page {
         self.node_runs(node).iter().filter_map(|(run, offs)| {
             let (a, b) = rabbithole_layout::selection::selected_bytes(&run.text, offs, start as u32, end as u32)?;
             let (x0, x1) = (x_at(&self.fonts, run, a), x_at(&self.fonts, run, b));
-            Some(Rect::new(run.rect.x + x0, run.rect.y, x1 - x0, run.rect.h))
+            Some(Rect::new(run.rect.x + x0.min(x1), run.rect.y, (x1 - x0).abs(), run.rect.h))
         }).collect()
     }
 
@@ -493,7 +510,8 @@ impl Page {
         let mut text = String::new();
         let mut last_bottom: Option<f32> = None;
         for (_, run, b0, b1) in runs {
-            let part = &run.text[b0..b1];
+            // (Not the mark that gives a fragment its direction.)
+            let part = &run.text[b0.max(rabbithole_layout::selection::direction_mark(&run.text)).min(b1)..b1];
             if let Some(lb) = last_bottom {
                 if run.rect.y >= lb - 1.0 {
                     while text.ends_with(' ') {

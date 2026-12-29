@@ -193,7 +193,8 @@ fn arrows_home_and_end_move_by_the_lines_of_a_textarea() {
     key(&h, "Tab", false);
     let at = |h: &ContentHandle| eval(h, &rx, "[t.selectionStart, t.selectionEnd].join()").trim().trim_matches('\'').to_string();
     assert_eq!(eval(&h, &rx, "t.setSelectionRange(2, 2), document.activeElement.id").trim(), "'t'");
-    for (name, shift, expected) in [("End", false, "4,4"), ("ArrowDown", false, "5,5"), ("ArrowDown", false, "6,6"), ("End", false, "10,10"),
+    // (Down keeps to the column that End left it at, through an empty line.)
+    for (name, shift, expected) in [("End", false, "4,4"), ("ArrowDown", false, "5,5"), ("ArrowDown", false, "10,10"), ("End", false, "10,10"),
         ("Home", false, "6,6"), ("ArrowUp", true, "5,6"), ("ArrowUp", false, "0,0")] {
         key(&h, name, shift);
         assert_eq!(at(&h), expected, "{name}");

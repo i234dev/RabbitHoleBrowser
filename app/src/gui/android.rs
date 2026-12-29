@@ -935,10 +935,10 @@ extern "system" fn native_ime_edit<'l>(mut env: EnvUnowned<'l>, _class: JClass<'
 }
 
 /// `MainActivity.nativeImeKey`: the keys that write nothing (`KeyEvent`'s codes).
-extern "system" fn native_ime_key<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, session: i64, key: i32, down: bool) {
+extern "system" fn native_ime_key<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, session: i64, key: i32, meta: i32, down: bool) {
     env.with_env(|_env| -> jni::errors::Result<()> {
-        let key = match key { 67 => "Backspace", 112 => "Delete", _ => "Enter" };
-        wake(UserEvent::Task(Box::new(move |app| app.ime_key(session as u64, key, down))));
+        let Some((key, mods)) = super::ime::system_key(key, meta) else { return Ok(()) };
+        wake(UserEvent::Task(Box::new(move |app| app.ime_key(session as u64, key, mods, down))));
         Ok(())
     })
     .resolve::<ThrowRuntimeExAndDefault>()
@@ -1172,7 +1172,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativePrivateReady"), jni_str!("(JZ)V"), native_private_ready as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeImeEdit"), jni_str!("(JIILjava/lang/String;II)V"), native_ime_edit as *mut c_void),
-                NativeMethod::from_raw_parts(jni_str!("nativeImeKey"), jni_str!("(JIZ)V"), native_ime_key as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeImeKey"), jni_str!("(JIIZ)V"), native_ime_key as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),
             ]
         };

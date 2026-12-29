@@ -42,6 +42,8 @@ struct SelectionPress {
 #[derive(Debug, Clone, Default)]
 pub struct PointerState {
     pub(crate) controls: crate::control_input::ControlInput,
+    /// Where a key left the caret.
+    pub(crate) caret_place: Option<crate::caret_keys::CaretPlace>,
     /// The word an on-screen keyboard is composing.
     pub(crate) composition: Option<crate::ime::Composition>,
     /// Element under the pointer (target of the last move).
@@ -1573,11 +1575,47 @@ impl Engine {
         }
     }
 
+    /// The caret goes where a text control of a frame is pressed; twice
+    /// selects a word there and three times everything.
+    fn press_in_control(&self, page: &mut Page, control: NodeId, (x, y): (f32, f32), shift: bool, count: u8, out: &mut ScriptOutcome) {
+        use rabbithole_dom::ControlDirection;
+        let text = page.control_text(control);
+        let at = page.control_index_at(control, x, y);
+        let old = page.doc.control_selection(control);
+        let units = |byte: usize| crate::ime::units(&text[..byte]);
+        let (anchor, focus) = match count {
+            0 | 1 if shift => (if old.direction == ControlDirection::Backward { old.end } else { old.start }, units(at)),
+            0 | 1 => (units(at), units(at)),
+            2 => {
+                let begins = at < text.len() && text[..at].ends_with(char::is_whitespace);
+                let start = if begins { at } else { crate::caret_keys::word_before(&text, at) };
+                (units(start), units(crate::caret_keys::word_after(&text, start)))
+            }
+            _ => (0, units(text.len())),
+        };
+        let direction = match focus.cmp(&anchor) {
+            std::cmp::Ordering::Less => ControlDirection::Backward,
+            std::cmp::Ordering::Equal => ControlDirection::None,
+            std::cmp::Ordering::Greater => ControlDirection::Forward,
+        };
+        page.doc.set_control_selection(control, anchor.min(focus), anchor.max(focus), direction);
+        out.relayout = true;
+        let new = page.doc.control_selection(control);
+        if (new.start, new.end, new.direction) != (old.start, old.end, old.direction) {
+            self.dispatch_into(page, out, control, "selectionchange", EventInit::simple(true, false));
+        }
+    }
+
     fn begin_pointer_selection(&self, page: &mut Page, at: (f32, f32), target: NodeId, shift: bool, count: u8, out: &mut ScriptOutcome) {
-        if page.control_of(target).is_some_and(|control| matches!(page.control_kind(control), ControlKind::Text | ControlKind::Password | ControlKind::TextArea | ControlKind::Other | ControlKind::Select)) {
+        let (dx, dy) = (at.0 + page.page_scroll.0, at.1 + page.page_scroll.1);
+        if let Some(control) = page.control_of(target).filter(|&c| matches!(page.control_kind(c), ControlKind::Text | ControlKind::Password | ControlKind::TextArea | ControlKind::Other | ControlKind::Select)) {
+            // (The embedder places the caret in the fields of its own page.)
+            // (A listener may have sent the focus elsewhere.)
+            if page.frame_depth > 0 && page.state.focused == Some(control) && page.takes_text(control) {
+                self.press_in_control(page, control, (dx, dy), shift, count, out);
+            }
             return;
         }
-        let (dx, dy) = (at.0 + page.page_scroll.0, at.1 + page.page_scroll.1);
         if shift {
             if let (Some(selection), Some(point)) = (page.doc.selection(), page.position_at(&page.fonts, dx, dy)) {
                 let contain = page.select_contain_root(selection.anchor().node);

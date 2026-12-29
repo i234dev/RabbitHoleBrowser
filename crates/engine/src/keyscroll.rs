@@ -151,8 +151,9 @@ fn step_for(key: &str, m: Modifiers) -> Option<Step> {
 /// Does the focused element use `key` itself (text editing, form
 /// controls, activation of buttons by Space)?
 fn focus_takes_key(doc: &Document, focused: NodeId, key: &str) -> bool {
-    if doc.editing_host(focused).is_some() {
-        return true;
+    if doc.editing_host(focused).is_some() || matches!(doc.tag(focused), Some("input" | "textarea")) && crate::pointer::is_text_entry(doc, focused) {
+        // (Those that the caret has no use for any more: see `caret_keys`.)
+        return !matches!(key, "ArrowUp" | "Up" | "ArrowDown" | "Down" | "PageUp" | "PageDown");
     }
     match doc.element(focused).map(|e| e.tag.as_str()) {
         Some("input" | "textarea" | "select") => true,
@@ -250,7 +251,7 @@ impl Engine {
     /// Apply one scroll position and fire what follows from it: `scroll`
     /// at an element now, the window's `scroll` at the next tick, and the
     /// embedder's `scroll_to` for the viewport.
-    fn set_scroll_position(&self, page: &mut Page, target: ScrollTarget, to: (f32, f32)) -> ScriptOutcome {
+    pub(crate) fn set_scroll_position(&self, page: &mut Page, target: ScrollTarget, to: (f32, f32)) -> ScriptOutcome {
         match target {
             ScrollTarget::Element { node: n, relative, placed } => {
                 if !self.set_element_scroll_with_intent(page, n, to.0, to.1, relative, !placed) {

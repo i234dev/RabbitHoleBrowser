@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::ime::{Capitals, EnterKey, ImeEdit, TextInput, TextKind};
+use rabbithole_engine::Modifiers;
 
 use super::content::{KeyInput, ToContent};
 use super::embedded::FieldFrame;
@@ -317,12 +318,12 @@ impl App {
     }
 
     /// A key of the on-screen keyboard that is one, not a text.
-    pub(super) fn ime_key(&mut self, session: u64, key: &str, pressed: bool) {
+    pub(super) fn ime_key(&mut self, session: u64, key: &str, mods: Modifiers, pressed: bool) {
         if session != self.ime.session { return; }
         if self.ui_focus == UiFocus::Page {
             if self.text_target().is_none() { return; }
             self.page_key = Some(Instant::now());
-            self.send_active(ToContent::Key(KeyInput { key: key.into(), code: key.into(), pressed, ..Default::default() }));
+            self.send_active(ToContent::Key(KeyInput { key: key.into(), code: key.into(), mods, pressed, ..Default::default() }));
             return;
         }
         if !pressed { return; }
@@ -337,11 +338,14 @@ impl App {
             ("Enter", UiFocus::SignIn) => self.sign_in_enter(),
             ("Enter", UiFocus::Console) => self.console_key(&winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter), None, false, false),
             _ => {
-                let forward = key == "Delete";
-                let step = |b: &mut TextBuffer| if forward { b.delete(false) } else { b.backspace(false) };
+                let step = |b: &mut TextBuffer| step_buffer(b, key, mods);
                 let active = self.active;
                 match self.ui_focus {
-                    UiFocus::Url => { self.url_inline = None; step(&mut self.url_field); self.on_url_text_changed(false) }
+                    UiFocus::Url => {
+                        self.url_inline = None;
+                        step(&mut self.url_field);
+                        if matches!(key, "Backspace" | "Delete") { self.on_url_text_changed(false) }
+                    }
                     UiFocus::Find => { if let Some(t) = self.tabs.get_mut(active) { step(&mut t.find.field); } self.refresh_find() }
                     UiFocus::Console => if let Some(t) = self.tabs.get_mut(active) { step(&mut t.console_input) },
                     UiFocus::Prompt => if let Some(p) = self.save_prompt.as_mut() { step(&mut p.field) },
@@ -351,6 +355,45 @@ impl App {
             }
         }
         self.request_redraw();
+    }
+}
+
+/// The name of a key of the system that writes nothing, and what is held with
+/// it (`KeyEvent`'s codes and `META_` flags).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn system_key(code: i32, meta: i32) -> Option<(&'static str, Modifiers)> {
+    let key = match code {
+        19 => "ArrowUp",
+        20 => "ArrowDown",
+        21 => "ArrowLeft",
+        22 => "ArrowRight",
+        66 => "Enter",
+        67 => "Backspace",
+        92 => "PageUp",
+        93 => "PageDown",
+        112 => "Delete",
+        122 => "Home",
+        123 => "End",
+        _ => return None,
+    };
+    let mods = if key.starts_with("Arrow") || matches!(code, 92 | 93 | 122 | 123) {
+        Modifiers { shift: meta & 0x1 != 0, alt: meta & 0x2 != 0, ctrl: meta & 0x1000 != 0, meta: meta & 0x1_0000 != 0 }
+    } else {
+        Modifiers::default()
+    };
+    Some((key, mods))
+}
+
+/// One of those keys in a field of the browser, which has one line.
+fn step_buffer(b: &mut TextBuffer, key: &str, mods: Modifiers) {
+    match key {
+        "Backspace" => b.backspace(false),
+        "Delete" => b.delete(false),
+        "ArrowLeft" => b.move_left(mods.shift, mods.ctrl),
+        "ArrowRight" => b.move_right(mods.shift, mods.ctrl),
+        "ArrowUp" | "Home" => b.home(mods.shift),
+        "ArrowDown" | "End" => b.end(mods.shift),
+        _ => {}
     }
 }
 

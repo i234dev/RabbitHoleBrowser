@@ -116,13 +116,15 @@ fn keys_scroll_the_viewport_without_a_target_and_spare_controls() {
     press(&e, &mut page, "ArrowDown", 1);
     assert_eq!(offset(&e, &page, "root").1, 40.0);
     assert_eq!(page.page_scroll.1, 0.0);
-    // A focused text field keeps its keys.
+    // A focused text field keeps its keys (and shows: the caret does not
+    // scroll the page either).
     let f = id(&page, "field");
+    e.set_page_scroll(&mut page, 0.0, 30.0);
     e.focus_element(&mut page, Some(f));
     press(&e, &mut page, "ArrowDown", 1);
     press(&e, &mut page, "End", 1);
     assert_eq!(offset(&e, &page, "root").1, 40.0);
-    assert_eq!(page.page_scroll.1, 0.0);
+    assert_eq!(page.page_scroll.1, 30.0);
 }
 
 #[test]

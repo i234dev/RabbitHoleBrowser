@@ -85,26 +85,11 @@ impl TextBuffer {
     }
 
     fn word_boundary_left(&self, idx: usize) -> usize {
-        let mut i = idx;
-        let bytes = &self.text;
-        while i > 0 && bytes[..i].ends_with(char::is_whitespace) {
-            i = self.prev_boundary(i);
-        }
-        while i > 0 && !bytes[..i].ends_with(char::is_whitespace) {
-            i = self.prev_boundary(i);
-        }
-        i
+        rabbithole_engine::caret_keys::word_before(&self.text, idx)
     }
 
     fn word_boundary_right(&self, idx: usize) -> usize {
-        let mut i = idx;
-        while i < self.text.len() && !self.text[i..].starts_with(char::is_whitespace) {
-            i = self.next_boundary(i);
-        }
-        while i < self.text.len() && self.text[i..].starts_with(char::is_whitespace) {
-            i = self.next_boundary(i);
-        }
-        i
+        rabbithole_engine::caret_keys::word_after(&self.text, idx)
     }
 
     /// Delete the selection; returns true when something was removed.

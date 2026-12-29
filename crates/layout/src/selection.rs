@@ -69,6 +69,65 @@ pub fn node_fragments<'a>(layout: &'a crate::tree::LayoutTree, doc: &Document, n
     (found.into_iter().zip(offsets).collect(), looked)
 }
 
+/// Is `text`, as a fragment holds it, shown from right to left?
+pub fn runs_leftwards(text: &str) -> bool {
+    text.starts_with(crate::bidi::RLO_CH)
+}
+
+/// How long the mark is that gives a fragment its direction.
+pub fn direction_mark(text: &str) -> usize {
+    if text.starts_with([crate::bidi::RLO_CH, crate::bidi::LRO_CH]) { crate::bidi::RLO_CH.len_utf8() } else { 0 }
+}
+
+/// The place `advance` px behind the first letter of a fragment `width` px
+/// wide, from its left edge.
+pub fn from_left(text: &str, width: f32, advance: f32) -> f32 {
+    if runs_leftwards(text) { width - advance } else { advance }
+}
+
+/// For each character of `text`: can the caret stand before it? (Not inside
+/// a letter with its marks, a joined emoji or a flag.)
+fn caret_breaks(text: &str) -> Vec<bool> {
+    let mut before = None;
+    let mut flags = 0;
+    text.chars().map(|c| {
+        let flag = matches!(c as u32, 0x1F1E6..=0x1F1FF);
+        let inside = before.is_some() && (before == Some('\u{200d}') || crate::inline::extends_cluster(c) || flag && flags % 2 == 1);
+        flags = if flag { flags + 1 } else { 0 };
+        before = Some(c);
+        !inside
+    }).collect()
+}
+
+/// The byte after the letter at byte `at` of `text`.
+pub fn letter_after(text: &str, at: usize) -> usize {
+    text.char_indices().zip(caret_breaks(text)).find(|((byte, _), free)| *byte > at && *free).map_or(text.len(), |((byte, _), _)| byte)
+}
+
+/// The byte before the letter that ends at byte `at` of `text`.
+pub fn letter_before(text: &str, at: usize) -> usize {
+    text.char_indices().zip(caret_breaks(text)).take_while(|((byte, _), _)| *byte < at).filter(|(_, free)| *free).last().map_or(0, |((byte, _), _)| byte)
+}
+
+/// The places of the caret in the text of a fragment, with its source
+/// offsets: the byte, the offset, and the character crossed on the way there
+/// from the place before.
+pub fn caret_places(text: &str, offsets: &[u32]) -> Vec<(usize, u32, Option<char>)> {
+    let mark = direction_mark(text);
+    let mut places: Vec<(usize, u32, Option<char>)> = Vec::new();
+    let mut crossed = None;
+    let ends = text.char_indices().zip(caret_breaks(text)).map(|((byte, c), free)| (byte, Some(c), free)).chain([(text.len(), None, true)]);
+    for (i, (byte, c, free)) in ends.enumerate() {
+        let Some(&offset) = offsets.get(i) else { break };
+        // (One letter shown as two, or a hyphen of the line's own, is not in the source.)
+        if byte >= mark && (free || byte == mark) && places.last().is_none_or(|p| offset > p.1) {
+            places.push((byte, offset, crossed));
+            crossed = c;
+        }
+    }
+    places
+}
+
 /// Align the texts shown for one text node with its data: for each
 /// fragment, the UTF-16 offset in `data` of every character boundary of
 /// its text (one more entry than characters). Collapsed white space,
@@ -92,6 +151,11 @@ pub fn align_fragments(data: &str, shown: &[&str]) -> Vec<Vec<u32>> {
             let i = next;
             let c = chars[i];
             next += 1;
+            // What gives the fragment its direction is not in the source.
+            if i == 0 && direction_mark(text) > 0 {
+                offs.push(u16_at[pos.min(src.len())]);
+                continue;
+            }
             if is_space(c) {
                 if pos < src.len() && is_space(src[pos]) {
                     offs.push(u16_at[pos]);
@@ -211,7 +275,7 @@ pub fn text_range_rects(
             fonts.measure(*font, *size, prefix) + *letter_spacing * rabbithole_gfx::font::letter_spaced_chars(prefix) as f32
                 + crate::tree::word_spacing_before(text, byte, *word_spacing)
         };
-        let (a, b) = (measure(lo), measure(hi));
+        let (a, b) = (from_left(text, advance, measure(lo)), from_left(text, advance, measure(hi)));
         r.x += a.min(b);
         r.w = (b - a).abs();
         boxes.push(crate::tree::physical_rect(placed.coordinates, r));
@@ -372,5 +436,24 @@ mod tests {
     fn preserved_spaces() {
         let offs = align_fragments("a  b", &["a  b"]);
         assert_eq!(offs[0], vec![0, 1, 2, 3, 4]);
+    }
+}
+
+#[cfg(test)]
+mod caret_tests {
+    use super::*;
+
+    #[test]
+    fn the_caret_stands_between_whole_letters() {
+        let places = |data: &str, shown: &str| caret_places(shown, &align_fragments(data, &[shown])[0]).iter().map(|p| p.1).collect::<Vec<_>>();
+        assert_eq!(places("ab", "ab"), [0, 1, 2]);
+        // A letter with its mark, a joined emoji and two flags.
+        assert_eq!(places("e\u{301}x", "e\u{301}x"), [0, 2, 3]);
+        assert_eq!(places("\u{1F468}\u{200D}\u{1F469}a", "\u{1F468}\u{200D}\u{1F469}a"), [0, 5, 6]);
+        assert_eq!(places("\u{1F1EA}\u{1F1F8}\u{1F1EB}\u{1F1F7}", "\u{1F1EA}\u{1F1F8}\u{1F1EB}\u{1F1F7}"), [0, 4, 8]);
+        // Spaces shown as one, and the mark of a direction, which is not in the source.
+        assert_eq!(places("a  b", "a b"), [0, 1, 3, 4]);
+        assert_eq!(places("\u{5d0}\u{5d1}", "\u{202E}\u{5d0}\u{5d1}"), [0, 1, 2]);
+        assert_eq!((letter_after("e\u{301}x", 0), letter_before("e\u{301}x", 3)), (3, 0));
     }
 }

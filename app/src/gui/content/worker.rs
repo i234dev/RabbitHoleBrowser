@@ -4904,10 +4904,10 @@ impl Worker {
                     if let Some(r) = place(Some(edit.node), r.intersect(&shown)) { canvas.fill_rect(r, SELECTION); }
                 }
             } else if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
-                let x0 = page.caret_x(&page.fonts, edit.node, a).unwrap_or(0.0);
-                let x1 = page.caret_x(&page.fonts, edit.node, b).unwrap_or(x0);
                 let pad = (3.0 * s).min(screen.h / 4.0);
-                canvas.fill_rect(Rect::new(screen.x + x0 * s, screen.y + pad, ((x1 - x0) * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), SELECTION);
+                for (x0, x1) in page.control_spans(&page.fonts, edit.node, a, b) {
+                    canvas.fill_rect(Rect::new(screen.x + x0 * s, screen.y + pad, ((x1 - x0) * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), SELECTION);
+                }
             }
         }
         if !self.find.query.is_empty() {
@@ -5767,10 +5767,15 @@ impl Worker {
         // Keys go into a focused iframe's document.
         let copying = k.pressed && (k.mods.ctrl || k.mods.meta) && !k.mods.alt && !k.mods.shift && matches!(k.key.as_str(), "c" | "C" | "x" | "X");
         let serial = copying.then(|| self.engine.clipboard_serial());
+        let moves = k.pressed && (k.key.starts_with("Arrow") || matches!(k.key.as_str(), "Home" | "End" | "PageUp" | "PageDown"));
+        let caret = |w: &Self| w.page.as_ref().and_then(|page| w.engine.text_caret(page));
+        let before = if moves { caret(self) } else { None };
         let routed = self.page.as_mut().and_then(|page| self.engine.frame_key_event_with_paste(page, &k.key, &k.code, k.pressed, k.mods, Some(k.clipboard.as_deref().unwrap_or(""))));
         if let Some(out) = routed {
             if let Some(text) = serial.and_then(|old| self.engine.copied_text_since(old)) { self.send(FromContent::Clipboard(text)); }
             self.apply_outcome(out);
+            // (The frame shows the caret, but this page may not show that part of it.)
+            if moves && caret(self) != before { self.reveal_caret(); }
             return k.key != "Tab";
         }
         let Some(page) = self.page.as_ref() else { return false };
@@ -5812,6 +5817,13 @@ impl Worker {
         if let Some(edit) = self.page.as_mut().and_then(|p| self.engine.editable_key_default(p, &k.key, k.mods)) {
             self.apply_outcome(edit);
             self.dirty = true;
+            return;
+        }
+        if let Some(out) = self.page.as_mut().and_then(|page| self.engine.caret_key_default(page, &k.key, k.mods)) {
+            self.apply_outcome(out);
+            self.sync_edit_from_page();
+            self.dirty = true;
+            self.reveal_caret();
             return;
         }
         if let Some(out) = self.page.as_mut().and_then(|page| self.engine.summary_key_default(page, &k.key, true, false, k.mods)) {
@@ -5870,21 +5882,8 @@ impl Worker {
             "Tab" => self.focus_next(!shift),
             "Backspace" => self.edit_control(ControlAction::Backspace(ctrl), if ctrl { "deleteWordBackward" } else { "deleteContentBackward" }, None),
             "Delete" => self.edit_control(ControlAction::Delete(ctrl), if ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
-            "ArrowLeft" => { self.edit.as_mut().unwrap().buf.move_left(shift, ctrl); self.publish_edit_selection(); }
-            "ArrowRight" => { self.edit.as_mut().unwrap().buf.move_right(shift, ctrl); self.publish_edit_selection(); }
-            "ArrowUp" | "ArrowDown" | "Home" | "End" if kind == ControlKind::TextArea && !ctrl => {
-                let at = self.edit.as_ref().unwrap().buf.caret;
-                let to = match k.key.as_str() {
-                    "ArrowUp" => page.textarea_line_step(&page.fonts, node, at, -1),
-                    "ArrowDown" => page.textarea_line_step(&page.fonts, node, at, 1),
-                    "Home" => page.textarea_line_ends(node, at).0,
-                    _ => page.textarea_line_ends(node, at).1,
-                };
-                self.edit.as_mut().unwrap().buf.set_caret(to, shift);
-                self.publish_edit_selection();
-            }
-            "Home" => { self.edit.as_mut().unwrap().buf.home(shift); self.publish_edit_selection(); }
-            "End" => { self.edit.as_mut().unwrap().buf.end(shift); self.publish_edit_selection(); }
+            // (The caret goes no further.)
+            "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown" => return self.key_scroll(k),
             " " if !ctrl => self.edit_control(ControlAction::Insert(" "), "insertText", Some(" ")),
             key if ctrl && key.chars().count() == 1 => match key.to_lowercase().as_str() {
                 "a" => { self.edit.as_mut().unwrap().buf.select_all(); self.publish_edit_selection(); }
