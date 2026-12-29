@@ -568,6 +568,10 @@ pub struct Loader {
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// Policies of its elements' `referrerpolicy` attributes, by URL.
     pub element_referrer_policies: Arc<HashMap<String, rabbithole_net::ReferrerPolicy>>,
+    /// The Content Security Policies of the document being loaded, known
+    /// before there is a page to ask: of its response, or of the creator of a
+    /// document without one. Its own `<meta>` ones are not here.
+    pub(crate) csp: Arc<Vec<rabbithole_net::csp::Policy>>,
     /// Fetch `<img>` and CSS background images before the page is built
     /// (otherwise the engine loads them in the background after the first
     /// layout, so the page can be shown sooner).
@@ -1268,8 +1272,15 @@ pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>
     let self_url = own.as_ref().unwrap_or_else(|| page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base));
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
+    let first_meta = meta_csp(&page.doc, self_url, &mut out);
+    (out, header_len, first_meta)
+}
+
+/// Add the policies of the `<meta http-equiv>` children of the `<head>` of
+/// `doc` to `out`; the first element that has one.
+fn meta_csp(doc: &Document, self_url: &Url, out: &mut Vec<rabbithole_net::csp::Policy>) -> Option<NodeId> {
+    use rabbithole_net::csp::parse_header;
     let mut first_meta = None;
-    let doc = &page.doc;
     let head = doc.child_elements(Document::ROOT).next().and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
     if let Some(head) = head {
         for n in doc.child_elements(head) {
@@ -1284,7 +1295,7 @@ pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>
             }
         }
     }
-    (out, header_len, first_meta)
+    first_meta
 }
 
 /// Original document resource and about base URL of a loaded srcdoc.
@@ -1439,6 +1450,7 @@ impl Default for Loader {
             made_by: None,
             referrer_policy: None,
             element_referrer_policies: Arc::default(),
+            csp: Arc::default(),
             prefetch_images: true,
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
@@ -1552,7 +1564,11 @@ impl Loader {
         let sandbox = self.sandbox.restrict(frames::response_sandbox(headers, url));
         let load_scripts = self.load_scripts && !sandbox.scripts_disabled;
         let early = self.defer_scripts.then(Arc::default);
-        let mut bound = Loader { initiator: Some(url.clone()), origin: None, client: None, made_by: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() };
+        // (A `data:` or `blob:` document has those of its creator too.)
+        let mut csp = if matches!(url.scheme.as_str(), "about" | "data" | "blob") { self.csp.to_vec() } else { Vec::new() };
+        csp.extend(frames::embedding_headers(headers).0.iter().flat_map(|(value, report_only)| rabbithole_net::csp::parse_header(value, url, *report_only)));
+        let csp = Arc::new(csp);
+        let mut bound = Loader { initiator: Some(url.clone()), origin: None, client: None, made_by: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), csp, sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() };
         bound.bind_network_policy(url, headers);
         bound
     }
@@ -1737,9 +1753,12 @@ impl Loader {
         rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
         rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let env = media_env(viewport, self.load_scripts);
+        let mut csp = self.csp.to_vec();
+        let self_url = if url.is_inherited_document() { fallback } else { &url };
+        meta_csp(&doc, self_url, &mut csp);
         let mut late_sheets = Vec::new();
         let wait = if self.defer_scripts { Wait::InUse(&mut late_sheets) } else { Wait::All };
-        let sheets = self.collect_stylesheets_with(&doc, &base_url, env, wait, None, &[], &mut style_refusals);
+        let sheets = self.collect_stylesheets_with(&doc, &base_url, env, wait, None, &csp, &mut style_refusals);
         if debug {
             eprintln!("[load] stylesheets {:?}", t.elapsed());
         }
@@ -1780,7 +1799,7 @@ impl Loader {
             eprintln!("[load] discovery cascade {:?}", t.elapsed());
         }
         let t = std::time::Instant::now();
-        let images = if self.load_images && self.prefetch_images { self.load_images(&doc, &styles, &base_url, viewport) } else { Vec::new() };
+        let images = if self.load_images && self.prefetch_images { self.load_images(&doc, &styles, &base_url, viewport, &csp) } else { Vec::new() };
         if debug {
             eprintln!("[load] images {:?}", t.elapsed());
         }
@@ -2368,7 +2387,7 @@ impl Loader {
 
     // ------------------------------------------------------------ images
 
-    fn load_images(&self, doc: &Document, styles: &StyledTree, base: &Url, viewport: Viewport) -> Vec<(NodeId, Arc<Image>)> {
+    fn load_images(&self, doc: &Document, styles: &StyledTree, base: &Url, viewport: Viewport, csp: &[rabbithole_net::csp::Policy]) -> Vec<(NodeId, Arc<Image>)> {
         let mut wanted: Vec<(NodeId, Url, f32)> = Vec::new();
         for n in doc.shadow_including_descendants(Document::ROOT) {
             if !images::is_image_element(doc, n) {
@@ -2385,6 +2404,10 @@ impl Loader {
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
             let Some(url) = encoding_join(doc, base, &choice.url) else { continue };
             if url.scheme == "javascript" || !self.may_use(&url) {
+                continue;
+            }
+            // (The page asks again about this one, and reports it.)
+            if refuses(&rabbithole_net::csp::check_url(csp, "img-src", &url, false)) {
                 continue;
             }
             if let Some(timings) = &self.timings {
@@ -4221,7 +4244,8 @@ impl Engine {
         // A sandboxed document's CORS sheets are asked for again under its
         // own origin, which the load could not always know.
         let opaque_cors = page.frame_origin_sandboxed && page.doc.descendants(Document::ROOT).any(|n| page.doc.is_element(n, "link") && page.doc.attr(n, "crossorigin").is_some());
-        if !csp.is_empty() || opaque_cors {
+        // (Its sheets too, if the load went by policies that are not its own.)
+        if !csp.is_empty() || opaque_cors || refusals.iter().any(|r| r.csp) {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
             late.clear();

@@ -2042,6 +2042,9 @@ impl Engine {
             let mut l = self.loader.bound_to_frames_of(page);
             l.defer_scripts = false;
             l.xml_documents = true;
+            if page.frames.children.iter().any(ChildFrame::needs_load) {
+                l.csp = Arc::new(inherited_policies_of(page));
+            }
             l
         };
         let ancestors = ancestor_origins_of(page);
@@ -3326,6 +3329,7 @@ impl Engine {
         loader.sandbox = loading_sandbox(page, node, false);
         loader.frame_network_policy(page, node, false);
         refuse_files_if_opaque(&mut loader);
+        loader.csp = Arc::new(inherited_policies_of(page));
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -3951,10 +3955,15 @@ pub(crate) struct FrameContext {
 /// The policies of `page` as `(serialized policy, report-only)` pairs: what
 /// a local-scheme frame it creates inherits (CSP3 §4.2.2).
 fn inherited_csp_of(page: &Page) -> Vec<(String, bool)> {
+    inherited_policies_of(page).into_iter().map(|p| (p.serialized, p.report_only)).collect()
+}
+
+/// [`inherited_csp_of`], parsed for the origin of `page`.
+fn inherited_policies_of(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
     if page.csp_headers.is_empty() && page.doc.child_elements(Document::ROOT).next().is_none() {
         return Vec::new();
     }
-    crate::page_csp(page).into_iter().map(|p| (p.serialized.clone(), p.report_only)).collect()
+    crate::page_csp(page)
 }
 
 /// The origins of the ancestors of a frame hosted by `page`: its own

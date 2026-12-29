@@ -86,7 +86,10 @@ fn two_servers() -> (String, String, Asked) {
     const CSS: &str = "Content-Type: text/css\r\n";
     let (other, asked) = serve(|_| (CSS.into(), "#a{margin-left:5px}".into()));
     let leaf = format!("{other}/leaf.css");
+    let first = format!("<!doctype html><style>@import '{leaf}';</style><link rel=stylesheet href=outer.css><link rel=stylesheet href='{leaf}'><img src='{other}/a.png'><div id=a>x</div>");
     let (own, _) = serve(move |path| match path {
+        "/free.html" => ("Content-Type: text/html\r\n".into(), first.clone()),
+        "/header.html" => ("Content-Type: text/html\r\nContent-Security-Policy: style-src 'self' 'unsafe-inline'; img-src 'self'\r\n".into(), first.clone()),
         "/far.css" => (format!("Location: {leaf}\r\n"), String::new()),
         "/middle.css" => (CSS.into(), format!("@import '{leaf}';")),
         "/outer.css" => (CSS.into(), "@import 'middle.css';".into()),
@@ -191,6 +194,49 @@ fn an_import_out_of_the_style_sources_is_reported_at_its_element() {
             let disposition = if report_only { "report" } else { "enforce" };
             assert_eq!(eval(&e, &mut page, "told.join()"), format!("{element} style-src-elem {disposition} {blocked}"), "{head}");
             assert_eq!(eval(&e, &mut page, LEFT), if report_only { "5px" } else { "0px" }, "report only {report_only}: {head}");
+        }
+    }
+}
+
+#[test]
+fn the_first_load_asks_for_nothing_out_of_the_sources_of_the_document() {
+    let (own, other, asked) = two_servers();
+    // What the other server is asked for: until all of `wanted` was, or for a while.
+    let count = |e: &Engine, page: &mut Page, wanted: &[&str]| {
+        for _ in 0..if wanted.is_empty() { 2 } else { 100 } {
+            e.settle_for_snapshot(page, std::time::Duration::from_millis(100));
+            let asked = asked.lock().unwrap();
+            if !wanted.is_empty() && wanted.iter().all(|w| asked.iter().any(|p| p == w)) {
+                break;
+            }
+        }
+        std::mem::take(&mut *asked.lock().unwrap())
+    };
+    for progressive in [false, true] {
+        let engine = || {
+            let mut e = engine();
+            e.loader.defer_scripts = progressive;
+            e
+        };
+        // The policy of the response.
+        for (path, free) in [("free", true), ("header", false)] {
+            let mut e = engine();
+            let mut page = e.load(&format!("{own}/{path}.html"), Viewport { width: 1000.0, height: 600.0 }).unwrap();
+            let seen = count(&e, &mut page, if free { &["/leaf.css", "/a.png"] } else { &[] });
+            assert_eq!((seen.iter().any(|p| p == "/leaf.css"), seen.iter().any(|p| p == "/a.png")), (free, free), "progressive {progressive}: {path}: {seen:?}");
+            assert_eq!(eval(&e, &mut page, LEFT), if free { "5px" } else { "0px" }, "{path}");
+        }
+        for (policy, free) in [("", true), ("style-src 'self' 'unsafe-inline'; img-src 'self'", false)] {
+            for (head, _) in ways(&other).into_iter().filter(|(_, redirected)| !redirected) {
+                // That of the document itself, and that of the page a frame's document is part of.
+                let frame = format!("<iframe srcdoc=\"{head}<div id=a>x</div>\"></iframe>");
+                for head in [&head, &frame] {
+                    let mut e = engine();
+                    let mut page = open(&mut e, &own, policy, head);
+                    let seen = count(&e, &mut page, if free { &["/leaf.css"] } else { &[] });
+                    assert_eq!(!seen.is_empty(), free, "progressive {progressive}: {policy}: {head}: {seen:?}");
+                }
+            }
         }
     }
 }
