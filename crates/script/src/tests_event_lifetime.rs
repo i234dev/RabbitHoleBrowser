@@ -1,0 +1,317 @@
+//! An event that a page keeps goes on answering with the target it had.
+use crate::tests::{run, setup, MockEnv};
+use crate::{host::TargetKey, js::{ObjectId, ObjectKind, Value}, ScriptHost};
+use std::time::{Duration, Instant};
+
+/// What takes the places that a collection left free.
+const FILLS: [(&str, &str); 4] = [
+    ("nothing", ""),
+    ("objects", "for (let i = 0; i < 4000; i++) filler.push({ other: i });"),
+    ("arrays", "for (let i = 0; i < 4000; i++) filler.push([i]);"),
+    ("functions", "for (let i = 0; i < 4000; i++) { let inner = i; filler.push(() => inner++); }"),
+];
+
+const LOOK: &str = r#"(() => {
+    const what = (read) => {
+        try {
+            const v = read();
+            if (v === null || typeof v !== 'object') return typeof v + ':' + String(v).slice(0, 30);
+            if (v.mark === 'kept') return Object.prototype.toString.call(v) + ' kept';
+            return Object.prototype.toString.call(v) + ' ' + String(v.mark) + ' ' + Object.getOwnPropertyNames(v).slice(0, 4).join(',');
+        } catch (e) { return 'threw ' + String(e).slice(0, 120); }
+    };
+    console.log('seen target=' + what(() => saved.target) + ' source=' + what(() => saved.srcElement)
+        + ' current=' + what(() => saved.currentTarget) + ' path=' + what(() => saved.composedPath().length));
+})()"#;
+
+fn global_object(host: &mut ScriptHost, name: &str) -> ObjectId {
+    let realm = host.realm();
+    let global = realm.global();
+    realm.get_str(Value::Object(global), name).unwrap().as_object().unwrap()
+}
+
+/// Run what is due until the page has saved an event.
+fn until_saved(env: &mut MockEnv, host: &mut ScriptHost) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while run(env, host, "console.log(typeof saved)") != ["object"] {
+        assert!(Instant::now() < deadline, "no event: {:?}", env.logs);
+        env.now += 1.0;
+        let now = env.now;
+        host.run_timers(env, now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `make` lets one event of an object with `mark` 'kept' become the global
+/// `saved` and keeps no other reference to the object.
+fn check(tag: &str, make: &str) {
+    let mut seen = Vec::new();
+    for (fill, code) in FILLS {
+        let (mut env, mut host) = setup("<body></body>");
+        env.fetches.insert("https://example.test/plain".into(), (200, "text/plain".into(), "text".into()));
+        env.fetches.insert("https://example.test/w.js".into(), (200, "text/javascript".into(), "postMessage(1)".into()));
+        run(&mut env, &mut host, "var saved, filler = []; function keep(e) { saved = e; }");
+        run(&mut env, &mut host, make);
+        until_saved(&mut env, &mut host);
+        for _ in 0..4 {
+            env.now += 10.0;
+            let now = env.now;
+            host.run_timers(&mut env, now);
+            host.gc();
+        }
+        let before = env.logs.len();
+        let filled = host.run_script(&mut env, code, "fill.js", false);
+        let looked = host.run_script(&mut env, LOOK, "look.js", false);
+        let line = env.logs[before..].iter().find(|(_, l)| l.starts_with("seen ")).map(|(_, l)| l.clone());
+        let want = format!("seen target=[object {tag}] kept source=[object {tag}] kept current=object:null path=number:0");
+        if line.as_deref() != Some(&want) {
+            seen.push(format!("{fill}: {line:?} fill={filled:?} look={looked:?} errors={:?}", env.errors()));
+        }
+        // The event is all that keeps it.
+        let event = global_object(&mut host, "saved");
+        run(&mut env, &mut host, "saved = undefined; void 0;");
+        host.gc();
+        host.gc();
+        if host.realm().heap.try_get(event).is_some_and(|o| o.class_name().is_some_and(|c| c.ends_with("Event"))) {
+            seen.push(format!("{fill}: the event itself stays"));
+        }
+    }
+    assert!(seen.is_empty(), "{tag}\n{}", seen.join("\n"));
+}
+
+#[test]
+fn event_lifetime_xhr() {
+    check("XMLHttpRequest", "(() => { const t = new XMLHttpRequest(); t.mark = 'kept'; t.onload = keep; t.open('GET', '/plain'); t.send(); })()");
+}
+
+#[test]
+fn event_lifetime_event_target() {
+    check("EventTarget", "(() => { const t = new EventTarget(); t.mark = 'kept'; t.addEventListener('x', keep); t.dispatchEvent(new Event('x')); })()");
+}
+
+#[test]
+fn event_lifetime_abort_signal() {
+    check("AbortSignal", "(() => { const c = new AbortController(); c.signal.mark = 'kept'; c.signal.onabort = keep; c.abort(); })()");
+}
+
+#[test]
+fn event_lifetime_message_port() {
+    check("MessagePort", "(() => { const c = new MessageChannel(), t = c.port2; t.mark = 'kept'; t.onmessage = (e) => { keep(e); e.target.close(); }; c.port1.postMessage(1); })()");
+}
+
+#[test]
+fn event_lifetime_worker() {
+    check("Worker", "(() => { const t = new Worker('/w.js'); t.mark = 'kept'; t.onmessage = (e) => { keep(e); e.target.terminate(); }; })()");
+}
+
+/// Collections in the middle of marking, and new targets for old events.
+#[test]
+fn event_lifetime_many_short_lived_targets() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+        const kept = [];
+        const send = (e, n) => { const t = new EventTarget(); t.n = n; t.dispatchEvent(e); return e; };
+        let wrong = 0;
+        for (let i = 0; i < 1500; i++) {
+            kept.push(send(new Event('x'), i));
+            if (i >= 40) send(kept[i - 40], i - 40);
+            for (let k = 0; k < 20; k++) ({ other: k });
+        }
+        for (let i = 0; i < kept.length; i++) if (kept[i].target.n !== i) wrong++;
+        console.log(wrong);
+    "#);
+    assert_eq!(out, ["0"]);
+    host.gc();
+    assert_eq!(run(&mut env, &mut host, "console.log(kept.filter((e, i) => e.target.n !== i).length)"), ["0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// Collections while a listener runs, when only the event leads to its target.
+#[test]
+fn event_lifetime_path_while_a_listener_runs() {
+    let (mut env, mut host) = setup("<body></body>");
+    assert_eq!(run(&mut env, &mut host, r#"
+        let wrong = 0, ran = 0;
+        const look = (e) => {
+            ran++;
+            const junk = [];
+            for (let i = 0; i < 3000; i++) junk.push({ other: i });
+            const path = e.composedPath();
+            if (path.length !== 1 || path[0].n !== e.n || e.currentTarget.n !== e.n || e.target.n !== e.n) wrong++;
+        };
+        for (let i = 0; i < 60; i++) {
+            const e = new Event('x'); e.n = i;
+            (() => { const t = new EventTarget(); t.n = i; t.addEventListener('x', look); return t; })().dispatchEvent(e);
+            if (e.target.n !== i || e.currentTarget !== null || e.composedPath().length) wrong++;
+        }
+        console.log(ran, wrong);
+    "#), ["60 0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// Listeners of targets that are not nodes, and the values the host roots.
+fn kept(host: &ScriptHost) -> (usize, usize, usize) {
+    let (listeners, counts, root_array) = {
+        let st = host.state.borrow();
+        let object = |key: &TargetKey| matches!(key, TargetKey::Object(_));
+        (st.listeners.keys().filter(|k| object(k)).count(), st.listener_counts.keys().filter(|k| object(&k.0)).count(), st.root_array)
+    };
+    let realm = host.agent.realm_mut();
+    let ObjectKind::Array { elements, .. } = &realm.obj(root_array).kind else { panic!("root array") };
+    (listeners, counts, elements.len())
+}
+
+/// A listener belongs to the object it was added to, not to its number.
+#[test]
+fn event_lifetime_listeners_end_with_their_target() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, "var calls = 0, made = [];");
+    host.gc();
+    host.gc();
+    let before = kept(&host);
+    run(&mut env, &mut host, r#"
+        (() => { for (let i = 0; i < 500; i++) {
+            const t = new EventTarget(), f = () => { calls++; };
+            t.addEventListener('x', f); t.addEventListener('y', f); t.addEventListener('x', f, true);
+            new AbortController().signal.onabort = f;
+        } })();
+    "#);
+    host.gc();
+    host.gc();
+    assert_eq!(kept(&host), before);
+    assert_eq!(run(&mut env, &mut host, r#"
+        for (let i = 0; i < 4000; i++) { const t = new EventTarget(); made.push(t); t.dispatchEvent(new Event('x')); }
+        console.log(calls);
+    "#), ["0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// The same while the collector works in slices, with targets that stay.
+#[test]
+fn event_lifetime_listeners_of_many_targets() {
+    let (mut env, mut host) = setup("<body></body>");
+    assert_eq!(run(&mut env, &mut host, r#"
+        let wrong = 0, calls = 0;
+        const stay = [];
+        const make = (i) => { const t = new EventTarget(); t.n = i; t.addEventListener('x', (e) => { calls++; if (e.target.n !== i) wrong++; }); return t; };
+        for (let i = 0; i < 100; i++) stay.push(make(i));
+        for (let round = 0; round < 40; round++) {
+            for (let i = 0; i < 200; i++) {
+                make(1000 + i);
+                new EventTarget().dispatchEvent(new Event('x'));
+            }
+            for (const t of stay) t.dispatchEvent(new Event('x'));
+        }
+        console.log(calls, wrong);
+    "#), ["4000 0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// While the host cannot forget a dead object, no other gets its number.
+#[test]
+fn event_lifetime_numbers_wait_for_the_host() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, "(() => { for (let i = 0; i < 50; i++) new EventTarget().addEventListener('x', () => {}); })();");
+    let state = host.state.clone();
+    let numbers: Vec<ObjectId> = state.borrow().listeners.keys().filter_map(|k| match k { TargetKey::Object(o) => Some(*o), _ => None }).collect();
+    let realm = host.agent.realm_mut();
+    let busy = state.borrow();
+    realm.gc();
+    realm.gc();
+    let dead: Vec<ObjectId> = numbers.into_iter().filter(|&o| realm.heap.try_get(o).is_none()).collect();
+    assert!(dead.len() >= 49, "{}", dead.len());
+    realm.heap.trim_slots();
+    let made: Vec<_> = (0..20_000).map(|_| realm.new_object()).collect();
+    assert!(!made.iter().any(|o| dead.contains(o)));
+    drop(busy);
+    realm.gc();
+    assert!(!dead.iter().any(|&o| state.borrow().listeners.contains_key(&TargetKey::Object(o))));
+    let made: Vec<_> = (0..20_000).map(|_| realm.new_object()).collect();
+    assert!(made.iter().any(|o| dead.contains(o)));
+}
+
+/// A node of a frame that is gone, known only to an observer and to an ARIA
+/// reference of the page.
+#[test]
+fn event_lifetime_nodes_of_a_gone_realm() {
+    let (mut env, mut host) = setup("<body><p id=p></p></body>");
+    let mut frame_env = MockEnv::new("<body></body>");
+    let mut frame = ScriptHost::new_in_agent(&mut frame_env, &host.agent());
+    let element = frame.enter(&mut frame_env, |realm| realm.eval("document.implementation.createHTMLDocument('x').body", "f.js").map_err(|e| realm.error_to_string(&e))).unwrap();
+    let id = element.as_object().unwrap();
+    host.enter(&mut env, |realm| {
+        let global = realm.global();
+        realm.define_global("other", element.clone());
+        assert!(realm.obj(global).props.get(&"other".into()).is_some());
+        Ok(())
+    }).unwrap();
+    drop(element);
+    run(&mut env, &mut host, "var made = [], watch = new MutationObserver(() => {}); watch.observe(other, { childList: true }); p.ariaActiveDescendantElement = other; other = null;");
+    drop(frame);
+    for _ in 0..4 {
+        run(&mut env, &mut host, "void 0");
+        host.gc();
+    }
+    assert!(host.realm().heap.try_get(id).is_none(), "the node stays: nothing is tested");
+    assert_eq!(run(&mut env, &mut host, r#"
+        console.log(p.ariaActiveDescendantElement);
+        for (let i = 0; i < 6000; i++) made.push(document.createElement('b'));
+        console.log(p.ariaActiveDescendantElement);
+        watch.disconnect();
+        watch.observe(p, { childList: true });
+        watch.disconnect();
+    "#), ["null", "null"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// What a promise waits for runs in the task it was asked from, which only
+/// the reaction may still name.
+#[test]
+fn event_lifetime_task_of_a_pending_reaction() {
+    for (fill, code) in FILLS {
+        let (mut env, mut host) = setup("<body></body>");
+        run(&mut env, &mut host, r#"
+            var filler = [], open, order = [];
+            (() => {
+                const gate = new Promise((r) => { open = r; });
+                scheduler.postTask(() => { gate.then(() => scheduler.yield()).then(() => { order.push('low'); }); }, { priority: 'background' });
+            })();
+        "#);
+        for _ in 0..6 {
+            env.now += 10.0;
+            let now = env.now;
+            host.run_timers(&mut env, now);
+            host.gc();
+        }
+        run(&mut env, &mut host, code);
+        run(&mut env, &mut host, "open(); void 0;");
+        run(&mut env, &mut host, "scheduler.postTask(() => { order.push('high'); }, { priority: 'user-blocking' }); void 0;");
+        for _ in 0..6 {
+            env.now += 10.0;
+            let now = env.now;
+            host.run_timers(&mut env, now);
+        }
+        assert_eq!(run(&mut env, &mut host, "console.log(order.join())"), ["high,low"], "{fill}: {:?}", env.errors());
+        assert!(env.errors().is_empty(), "{fill}: {:?}", env.errors());
+    }
+}
+
+/// The prototypes that natives give to what a module exports stay without
+/// the constructors, which a page can delete.
+#[test]
+fn event_lifetime_prototypes_of_exports() {
+    for (fill, code) in FILLS {
+        let (mut env, mut host) = setup("<body></body>");
+        run(&mut env, &mut host, r#"
+            var filler = [], module = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 5,3,1,0,1, 7,5,1,1,109,2,0]));
+            delete WebAssembly.Memory;
+        "#);
+        host.gc();
+        host.gc();
+        run(&mut env, &mut host, code);
+        assert_eq!(run(&mut env, &mut host, r#"
+            const memory = new WebAssembly.Instance(module).exports.m, proto = Object.getPrototypeOf(memory);
+            console.log(Object.prototype.toString.call(memory), typeof proto.grow, filler.includes(proto));
+        "#), ["[object WebAssembly.Memory] function false"], "{fill}");
+    }
+}

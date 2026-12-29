@@ -47,6 +47,7 @@ impl Agent {
         r.on_realm_switch = Some(on_realm_switch);
         r.foreign_native = Some(around_foreign_native);
         r.on_realm_collected = Some(on_realm_collected);
+        r.on_keyed_collected = Some(crate::host::forget_objects);
         agent
     }
 

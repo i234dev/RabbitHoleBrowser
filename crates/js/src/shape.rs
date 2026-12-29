@@ -473,8 +473,12 @@ const BIT_DICT: u8 = 2;
 const BIT_EXTENSIBLE: u8 = 4;
 /// A host object with indexed properties.
 const BIT_INDEXED: u8 = 8;
+/// A host object whose data refers to other objects.
+const BIT_TRACED_HOST: u8 = 16;
+/// The host keeps something under the object's number.
+const BIT_HOST_KEYED: u8 = 32;
 /// The bits that belong to the object rather than to the storage.
-const OBJECT_BITS: u8 = BIT_EXTENSIBLE | BIT_INDEXED;
+const OBJECT_BITS: u8 = BIT_EXTENSIBLE | BIT_INDEXED | BIT_TRACED_HOST | BIT_HOST_KEYED;
 
 macro_rules! dict {
     ($s:expr) => {
@@ -757,6 +761,20 @@ impl PropertyMap {
     #[inline(always)]
     pub fn indexed(&self) -> bool {
         self.bits.get() & BIT_INDEXED != 0
+    }
+    #[inline(always)]
+    pub(crate) fn traced_host(&self) -> bool {
+        self.bits.get() & BIT_TRACED_HOST != 0
+    }
+    #[inline(always)]
+    pub(crate) fn host_keyed(&self) -> bool {
+        self.bits.get() & BIT_HOST_KEYED != 0
+    }
+    pub(crate) fn set_host_keyed(&mut self) {
+        self.bits.set(self.bits.get() | BIT_HOST_KEYED);
+    }
+    pub(crate) fn set_traced_host(&mut self) {
+        self.bits.set(self.bits.get() | BIT_TRACED_HOST);
     }
     #[inline]
     pub fn set_indexed(&mut self, on: bool) {

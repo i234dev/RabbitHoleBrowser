@@ -65,7 +65,7 @@ fn get_reference(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     let related = if let Some(explicit) = explicit {
         let visible = with_doc(source.doc, |doc| {
             explicit.into_iter().filter(|&id| {
-                node_of(realm, &Value::Object(id)).is_some_and(|node| {
+                realm.heap.upgrade_weak(id).and_then(|v| node_of(realm, &v)).is_some_and(|node| {
                     node.doc == source.doc && is_reference_in_scope(doc, source.node, node.node)
                 })
             }).map(Value::Object).collect::<Vec<_>>()
@@ -149,6 +149,7 @@ fn set_reference(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
         // Iterating the input can run script that adopts this element.
         let (_, source) = element(realm, &this)?;
         crate::element::set_attribute(realm, source, spec.name, Some(""));
+        for &object in references.iter().chain([&owner]) { realm.set_host_keyed(object); }
         state().borrow_mut().aria_references.entry(owner).or_default().insert(spec.name, references);
     }
     Ok(Value::Undefined)

@@ -425,7 +425,7 @@ pub struct HostState {
     /// targets belong to (or did): an adoption out of any other document
     /// has no node to look for in them.
     pub recorded_docs: HashSet<u32>,
-    pub pending_observers: Vec<ObjectId>,
+    pub pending_observers: Vec<rabbithole_js::Root>,
     /// Select wrappers with a queued selectedcontent update.
     pub pending_selectedcontent_updates: HashSet<ObjectId>,
     /// Lazily created native callback shared by mutation notification jobs.
@@ -1588,6 +1588,50 @@ pub enum SessionChange {
     /// between `pushState` entries): the embedder moves its current entry
     /// by `delta`, now showing `url`, without touching the document.
     Traversed { delta: i32, url: String },
+}
+
+/// `Realm::on_keyed_collected`: drop what the realms of the agent keep under the
+/// numbers of objects that died, before other objects get these numbers.
+pub(crate) fn forget_objects(realm: &mut Realm, dead: &[ObjectId]) -> bool {
+    let mut states: Vec<Rc<RefCell<HostState>>> = crate::agent::table(realm).into_iter().flat_map(|t| t.entries.iter().flatten()).map(|e| e.state.clone()).collect();
+    // (A realm in the making is not in the table yet.)
+    if let Some(active) = try_state().filter(|active| !states.iter().any(|s| Rc::ptr_eq(s, active))) {
+        states.push(active);
+    }
+    if states.iter().any(|s| s.try_borrow_mut().is_err()) {
+        return false;
+    }
+    let dead: HashSet<ObjectId> = dead.iter().copied().collect();
+    for state in states {
+        let mut callbacks: HashMap<ObjectId, usize> = HashMap::default();
+        let root_array = {
+            let mut st = state.borrow_mut();
+            for &object in &dead {
+                let key = TargetKey::Object(object);
+                if !st.listeners.contains_key(&key) { continue; }
+                for listener in st.listeners.remove(&key).into_iter().flatten() {
+                    listener.removed.set(true);
+                    if let Some(callback) = listener.callback.as_object() { *callbacks.entry(callback).or_default() += 1; }
+                    st.listener_counts.remove(&(key, listener.ty));
+                }
+            }
+            st.observers.retain(|reg| !dead.contains(&reg.observer) && !dead.contains(&reg.target_object));
+            st.aria_references.retain(|owner, _| !dead.contains(owner));
+            for list in st.aria_references.values_mut().flat_map(|references| references.values_mut()) {
+                list.retain(|element| !dead.contains(element));
+            }
+            st.root_array
+        };
+        if callbacks.is_empty() || realm.heap.try_get(root_array).is_none() { continue; }
+        if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(root_array).kind {
+            elements.retain(|e| match e.as_object().and_then(|o| callbacks.get_mut(&o)) {
+                Some(left) if *left > 0 => { *left -= 1; false }
+                _ => true,
+            });
+            *length = elements.len() as u32;
+        }
+    }
+    true
 }
 
 pub(crate) fn root_value(realm: &mut Realm, v: &Value) {

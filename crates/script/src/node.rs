@@ -782,7 +782,7 @@ impl ObserverReg {
 
 impl HostState {
     fn notify_observer(&mut self, realm: &mut Realm, observer: ObjectId) {
-        if !self.pending_observers.contains(&observer) { self.pending_observers.push(observer); }
+        if !self.pending_observers.iter().any(|r| r.object() == Some(observer)) { self.pending_observers.push(realm.root_object(observer)); }
         self.schedule_mutation_job(realm);
     }
 
