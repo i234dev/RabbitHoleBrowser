@@ -81,7 +81,8 @@ fn finish_browser_panic() {
         let msg = LAST_PANIC.try_lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "unknown panic".into());
         let _ = std::fs::write(data.join("last-crash.txt"), format!("RabbitHole crashed:\n{msg}"));
     }
-    if !lab::enabled() && gui::crash::recovery::record_panic(dir) && reported {
+    // (A private window opens nothing by itself.)
+    if !lab::enabled() && gui::crash::recovery::record_panic(dir) && reported && !gui::crash::private_window() {
         gui::android::schedule_restart();
     }
 }

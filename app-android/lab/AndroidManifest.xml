@@ -26,6 +26,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Opens the browser again after its process ended by a fault. -->
+        <activity
+            android:name="dev.i234.rabbithole.RestartActivity"
+            android:process=":restart"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="" />
         <service android:name="dev.i234.rabbithole.GpuService" android:process=":gpu" android:exported="false" />
         <service android:name="dev.i234.rabbithole.IsolatedRenderer$R0" android:process=":renderer0" android:isolatedProcess="true" android:exported="false" />
         <service android:name="dev.i234.rabbithole.IsolatedRenderer$R1" android:process=":renderer1" android:isolatedProcess="true" android:exported="false" />

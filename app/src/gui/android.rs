@@ -1335,8 +1335,8 @@ pub fn move_task_to_back() {
     with_activity(|env, a| env.call_method(a, jni_str!("sendToBackground"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
-/// Ask Android for a fresh launcher activity. If the alarm is unavailable
-/// the next manual launch follows the same startup path.
+/// Ask Android for a fresh launcher activity once this process is gone. If
+/// that fails the next manual launch follows the same startup path.
 pub(crate) fn schedule_restart() {
     with_activity(|env, a| env.call_method(a, jni_str!("scheduleRestart"), jni_sig!("()V"), &[]).map(|_| ()));
 }

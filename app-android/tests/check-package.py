@@ -48,10 +48,15 @@ def check_manifest(directory, package, entry, permissions, view_categories):
 
     application = manifest.find("application")
     require(application is not None, f"Missing application in {directory}")
-    require(len(application.findall("activity")) == 1, f"Unexpected activity count in {directory}")
+    require(len(application.findall("activity")) == 2, f"Unexpected activity count in {directory}")
     require(all(node.tag in {"activity", "service", "profileable"} for node in application),
             f"Unexpected application component in {directory}")
-    activity = application.find("activity")
+    activity, restart = application.findall("activity")
+    declaration = attributes(restart)
+    declaration["name"] = component_name(declaration.get("name", ""), package)
+    require(declaration == {"name": f"{PACKAGE}.RestartActivity", "process": ":restart", "exported": "false",
+                            "excludeFromRecents": "true", "taskAffinity": ""} and len(restart) == 0,
+            f"Unexpected restart activity in {directory}")
     entry_attrs = attributes(activity)
     require(component_name(entry_attrs.get("name", ""), package) == f"{PACKAGE}.{entry}"
             and entry_attrs.get("exported") == "true" and "process" not in entry_attrs,
