@@ -20,6 +20,7 @@ mod embedded;
 #[path = "embedded/surface.rs"]
 mod frame_surface;
 mod form_state;
+mod field_menu;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
@@ -3551,7 +3552,10 @@ impl App {
                 }
             }
             // (Neither menu comes over the browser's own question.)
-            FromContent::ContextMenu { link, image, has_selection } => {
+            FromContent::ContextMenu { field: Some(menu), .. } => {
+                if active { self.open_field_menu(menu, None); }
+            }
+            FromContent::ContextMenu { link, image, has_selection, field: None } => {
                 if active && self.network_prompt.is_none() && self.sign_in().is_none() {
                     #[cfg(target_os = "android")]
                     if !self.accepts_page_popup() { return; }
@@ -4226,7 +4230,7 @@ impl App {
             // The in-process copy serves paste; the system clipboard
             // serves every other app.
             self.clipboard = Some(text.to_string());
-            android::app().is_some_and(|app| crash_native::clipboard_set(app, text))
+            android::app().is_some_and(|app| crash_native::clipboard_set(app, text, self.options.private))
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -4238,6 +4242,10 @@ impl App {
     }
 
     pub(crate) fn clipboard_get(&mut self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(sink) = &self.clipboard_test {
+            return sink.as_ref().ok().and_then(|writes| writes.last().cloned());
+        }
         #[cfg(target_os = "android")]
         {
             // The system clipboard (text copied in other apps), then the

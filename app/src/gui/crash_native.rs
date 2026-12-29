@@ -698,12 +698,13 @@ pub fn clipboard_get(app: &AndroidApp) -> Option<String> {
     }
 }
 
-/// Put `text` on the Android system clipboard (and read it back for the log).
-pub fn clipboard_set(app: &AndroidApp, text: &str) -> bool {
+/// Put `text` on the Android system clipboard. `private`: the system does not
+/// show it, nor keep it in the history of the keyboard.
+pub fn clipboard_set(app: &AndroidApp, text: &str, private: bool) -> bool {
     // SAFETY: as in `exit_records`.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
-    let r = vm.attach_current_thread(|env| -> Result<i32, jni::errors::Error> {
+    let r = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
         let activity = unsafe { JObject::from_raw(env, activity_ptr) };
         let name: JObject = env.new_string("clipboard")?.into();
         let cm = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::from(&name)])?.l()?;
@@ -717,21 +718,19 @@ pub fn clipboard_set(app: &AndroidApp, text: &str) -> bool {
                 &[JValue::from(&label), JValue::from(&body)],
             )?
             .l()?;
+        if private {
+            let extras = env.new_object(jni_str!("android/os/PersistableBundle"), jni_sig!("()V"), &[])?;
+            let name: JObject = env.new_string("android.content.extra.IS_SENSITIVE")?.into();
+            env.call_method(&extras, jni_str!("putBoolean"), jni_sig!("(Ljava/lang/String;Z)V"), &[JValue::from(&name), JValue::Bool(true)])?;
+            let about = env.call_method(&clip, jni_str!("getDescription"), jni_sig!("()Landroid/content/ClipDescription;"), &[])?.l()?;
+            env.call_method(&about, jni_str!("setExtras"), jni_sig!("(Landroid/os/PersistableBundle;)V"), &[JValue::from(&extras)])?;
+        }
         env.call_method(&cm, jni_str!("setPrimaryClip"), jni_sig!("(Landroid/content/ClipData;)V"), &[JValue::from(&clip)])?;
-        let back = env.call_method(&cm, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
-        if back.is_null() {
-            return Ok(-1);
-        }
-        let item = env.call_method(&back, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?.l()?;
-        let cs = env.call_method(&item, jni_str!("getText"), jni_sig!("()Ljava/lang/CharSequence;"), &[])?.l()?;
-        if cs.is_null() {
-            return Ok(-1);
-        }
-        env.call_method(&cs, jni_str!("length"), jni_sig!("()I"), &[])?.i()
+        Ok(())
     });
     match r {
-        Ok(back) => {
-            log::info!("clipboard: set {} chars (read back {back})", text.chars().count());
+        Ok(()) => {
+            log::info!("clipboard: set {} chars", text.chars().count());
             true
         }
         Err(e) => {

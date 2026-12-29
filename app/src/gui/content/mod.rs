@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::NodeId;
+use rabbithole_engine::field_menu::{FieldEdit, FieldMenu};
 use rabbithole_engine::gfx::{Image, Rect};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::{LocalStorage, Loader, Modifiers, PhoneLayout, PhoneViewport, Viewport};
@@ -356,6 +357,8 @@ pub enum ToContent {
     FindClose,
     SelectOption { node: NodeId, index: usize },
     CopySelection,
+    /// What the user chose in the menu of a text field.
+    EditField(FieldEdit),
     /// Evaluate a console line.
     Eval(String),
     JavascriptUrl(Url),
@@ -633,7 +636,8 @@ pub enum FromContent {
     ScrollBy { dx: f32, dy: f32, precise: bool },
     /// Go back (-1) or forward (1) in the tab's history (Backspace).
     History(isize),
-    ContextMenu { link: Option<Url>, image: Option<Url>, has_selection: bool },
+    /// `field`: a finger pressed long on a text field, whose menu offers this.
+    ContextMenu { link: Option<Url>, image: Option<Url>, has_selection: bool, field: Option<FieldMenu> },
     /// Open a `<select>` popup: (label, selected, disabled) per option;
     /// `rect` in document coordinates.
     SelectDropdown { node: NodeId, options: Vec<(String, bool, bool)>, rect: Rect },
