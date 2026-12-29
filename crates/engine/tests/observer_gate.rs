@@ -230,6 +230,29 @@ fn an_empty_inline_element_has_a_place() {
     assert_eq!(e.eval_in_page(&mut p, "[alone, a, b, h].map(x => x.parentNode.id ? 0 : x.parentNode.offsetHeight).join()").trim_matches('\''), "0,0,0,0");
 }
 
+/// It goes with the contents of its box: aligned, scrolled, in columns, in
+/// vertical lines, and again after another layout.
+#[test]
+fn an_empty_inline_element_moves_with_what_holds_it() {
+    // The numbers are those of Chrome 157.
+    let (mut e, mut p) = load(
+        "<style>body { margin: 0; font: 16px/30px Arial } p { margin: 0 }</style><div id=top></div>
+         <table cellspacing=0 cellpadding=0><tr><td style='height:100px;vertical-align:middle;width:50px'><span id=a></span></td><td style='width:50px'>x</td></tr></table>
+         <div id=s style='overflow:auto;height:60px;width:100px;position:relative'><div style='height:200px'></div><span id=b></span></div>
+         <div style='writing-mode:vertical-rl;width:90px;height:80px'><div>tx</div><div><span id=c></span></div></div>
+         <div><span id=d></span><p>block</p>after</div>
+         <div style='columns:2;column-gap:0;width:200px;height:60px;column-fill:auto'>a<br>b<br>c<br><span id=f></span></div>
+         <div style='display:flex;height:90px;align-items:center'><div><span id=g></span></div></div>",
+    );
+    let place = "[a, b, c, d, f, g].map(e => { const r = e.getBoundingClientRect(); return e.id + ':' + [r.x, r.y, r.width, r.height, e.getClientRects().length] }).join(' ')";
+    e.eval_in_page(&mut p, "s.scrollTop = 100; 0");
+    let at = |d: i32| format!("a:0,{},0,0,1 b:0,{},0,0,1 c:60,{},0,0,1 d:0,{},0,0,1 f:100,{},0,0,1 g:0,{},0,0,1", 50 + d, 200 + d, 160 + d, 240 + d, 330 + d, 405 + d);
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(0));
+    // All of it moves down, and the contents are not laid out again.
+    e.eval_in_page(&mut p, "document.getElementById('top').style.height = '40px'; 0");
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(40));
+}
+
 #[test]
 fn a_list_grows_when_the_empty_inline_at_its_end_comes_near() {
     let (mut e, mut p) = load(

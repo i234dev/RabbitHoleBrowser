@@ -2143,6 +2143,11 @@ impl Mover<'_> {
                 self.move_abs(c, None);
             }
         }
+        // (Those that no line holds are at the end or before a block.)
+        b.move_empty_inlines(|y| {
+            let k = self.lock.unwrap_or_else(|| self.column(y + self.off));
+            (self.g.dx(k), self.off + self.g.dy(k))
+        });
     }
 
     fn contents(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
@@ -2615,6 +2620,7 @@ impl Mover<'_> {
 /// translation of the row each piece lies in (`shift_at` of its top).
 fn move_rows(b: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
     let mut moved = vec![false; b.children.len()];
+    b.move_empty_inlines(shift_at);
     for line in &mut b.lines {
         let (dx, dy) = shift_at(line.rect.y);
         line.rect = line.rect.translate(dx, dy);

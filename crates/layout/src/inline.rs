@@ -3336,12 +3336,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let shift = self.align_shift(self.line_align(true), free);
         let rtl = self.cstyle.direction == Direction::Rtl;
         let (l, r) = (self.cur.left, self.cur.right);
-        let y = self.line_y() - self.content_y;
+        let y = self.line_y();
         for bg in &self.cur.bg {
             let Some(node) = item_elem(self.items, bg.item) else { continue };
             let (rx, ry) = self.rel_of(bg.item);
             let x = if rtl { r - (bg.x - l) } else { bg.x };
-            self.empty_inlines.push((node, x + shift + rx - self.content_x, y + ry));
+            self.empty_inlines.push((node, x + shift + rx, y + ry));
         }
     }
 

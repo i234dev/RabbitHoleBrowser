@@ -503,7 +503,7 @@ pub struct LayoutBox {
     /// data or a paint-time text marker.
     pub(crate) inline_overflow: Option<Box<crate::ellipsis::InlineOverflow>>,
     /// The empty inline elements that no line of the box holds: each has a
-    /// box without size where it would be, from the corner of the content box.
+    /// box without size where it would be, in the coordinates of its lines.
     pub(crate) empty_inlines: Option<Box<[(NodeId, f32, f32)]>>,
     pub(crate) intrinsic_cache: Option<(f32, f32)>,
     /// A flex item's row-axis content sizes measured without its own
@@ -636,9 +636,17 @@ pub(crate) enum WmKind {
 
 impl LayoutBox {
     /// The empty inline elements of [`LayoutBox::empty_inlines`] and their boxes.
-    fn empty_inline_points(&self) -> impl Iterator<Item = (NodeId, Rect)> + '_ {
-        let c = self.content_rect;
-        self.empty_inlines.iter().flat_map(|e| e.iter()).map(move |&(n, x, y)| (n, Rect::new(c.x + x, c.y + y, 0.0, 0.0)))
+    pub(crate) fn empty_inline_points(&self) -> impl Iterator<Item = (NodeId, Rect)> + '_ {
+        self.empty_inlines.iter().flat_map(|e| e.iter()).map(|&(n, x, y)| (n, Rect::new(x, y, 0.0, 0.0)))
+    }
+
+    /// They move as the lines do.
+    pub(crate) fn move_empty_inlines(&mut self, mut by: impl FnMut(f32) -> (f32, f32)) {
+        for (_, x, y) in self.empty_inlines.iter_mut().flat_map(|e| e.iter_mut()) {
+            let (dx, dy) = by(*y);
+            *x += dx;
+            *y += dy;
+        }
     }
 
     /// The positioned box that owns the element's top-layer geometry.
@@ -1408,6 +1416,7 @@ impl LayoutBox {
                 f.baseline += dy;
             }
         }
+        self.move_empty_inlines(|_| (dx, dy));
         if let Some(m) = &mut self.marker {
             m.x += dx;
             m.baseline += dy;
