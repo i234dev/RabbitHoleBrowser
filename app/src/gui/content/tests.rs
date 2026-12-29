@@ -1363,6 +1363,9 @@ fn partial_fixed_backdrop_stays_in_place_and_lets_the_page_scroll_around_it() {
 /// what is below it now, whether the browser filters it or gets one canvas.
 #[test]
 fn a_blurred_box_follows_the_first_scroll_after_a_rest() {
+    // (Other tests turn the tiles off for the whole process meanwhile.)
+    let _turn = tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    rabbithole_engine::tiles::set_test_override(Some(true));
     let page = BACKDROP_PAGE.replace("#cmp{position:fixed;inset:0;background:rgba(33,41,52,.75)", "#cmp{position:fixed;left:200px;top:150px;width:400px;height:300px;background:rgba(255,255,255,.2)")
         .replace("#fff 0 13px,#36c 13px 17px", "#fff 0 60px,#36c 60px 120px");
     // What a page at rest shows after each scroll. Without a new frame, the
@@ -1386,6 +1389,7 @@ fn a_blurred_box_follows_the_first_scroll_after_a_rest() {
         assert!(far(&inside(&rested[0]), &inside(fresh)) > 8, "{name}: the box looks the same at both scrolls");
         assert!(far(&rested[1], fresh) <= 1, "{name}: {} levels from a fresh paint", far(&rested[1], fresh));
     }
+    rabbithole_engine::tiles::set_test_override(None);
 }
 
 #[test]
