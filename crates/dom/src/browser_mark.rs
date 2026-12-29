@@ -11,6 +11,8 @@ pub enum BrowserMark {
     /// The root or the body: what it does to keep the page from scrolling
     /// does not count.
     Free,
+    /// The root or the body: its `pointer-events: none` does not count.
+    Press,
     /// Its `inert` attribute does not count.
     Reach,
 }
@@ -31,7 +33,12 @@ impl Document {
         if old != mark { self.record(Mutation::Node { node }); }
     }
 
-    pub(crate) fn hidden_by_browser(&self, node: NodeId) -> bool {
+    /// The document gives way to another in its place (`document.open()`).
+    pub(crate) fn forget_browser_marks(&mut self) {
+        self.browser_marks.clear();
+    }
+
+    pub fn hidden_by_browser(&self, node: NodeId) -> bool {
         self.browser_mark(node) == Some(BrowserMark::Hide)
     }
 

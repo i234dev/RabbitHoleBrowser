@@ -22,7 +22,8 @@
 <div id="map"></div><div id="slider"></div><div id="rail"></div>
 <div class="dim"></div><div class="sheet"><h2>Get the app to go on</h2><p>This page is better in the app.</p><button>Open the app</button></div>
 <script>
-  const log = [], el = id => document.getElementById(id), stop = { passive: false };
+  var log = [];
+  const el = id => document.getElementById(id), stop = { passive: false };
   document.addEventListener('touchmove', e => e.preventDefault(), stop);
   el('map').addEventListener('touchmove', e => { log.push('map'); e.preventDefault(); }, stop);
   el('slider').addEventListener('touchstart', () => {

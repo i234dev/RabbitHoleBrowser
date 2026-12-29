@@ -1089,7 +1089,9 @@ impl App {
         if let Some(((bar, open), text)) = self.popup_bar(area).zip(self.popup_notice().map(|n| n.text())) {
             self.draw_notice(bar, &text, open, "Open");
         }
-        if let Some((bar, text, undo)) = self.overlay_bar(area) { self.draw_notice(bar, text, undo, "Undo"); }
+        if let Some((bar, text, button)) = self.overlay_bar(area) {
+            self.draw_notice(bar, text, button.map(|b| b.0), button.map_or("", |b| b.1.label()));
+        }
     }
 
     /// A notice over the page, with a button at its end.

@@ -639,6 +639,12 @@ pub struct ChildFrame {
 }
 
 impl ChildFrame {
+    /// Its document cannot be read here: another process has it, or it is
+    /// still to come.
+    pub(crate) fn is_elsewhere(&self) -> bool {
+        self.remote.is_some() || self.page.is_none()
+    }
+
     /// Whether the frame's browsing context is still attached to its owner
     /// (a popup stays attached until it is closed).
     pub(crate) fn attached(&self, doc: &Document) -> bool {

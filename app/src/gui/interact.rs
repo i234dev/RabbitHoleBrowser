@@ -169,7 +169,7 @@ impl App {
         let over_hang_button = self.hang_bar().map(|(_, w, s)| w.contains(x, y) || s.contains(x, y)).unwrap_or(false)
             || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false)
             || self.popup_bar(chrome.page_area()).and_then(|(_, open)| open).is_some_and(|r| r.contains(x, y))
-            || self.overlay_bar(chrome.page_area()).and_then(|(_, _, undo)| undo).is_some_and(|r| r.contains(x, y));
+            || self.overlay_bar(chrome.page_area()).and_then(|(_, _, button)| button).is_some_and(|(r, _)| r.contains(x, y));
         let over_bookmark = self.bookmark_at(x, y).is_some();
         let (pf, _, _) = chrome.prompt_controls();
         if chrome.url_text().contains(x, y) || (chrome.find_open && chrome.find_field().contains(x, y)) || (chrome.prompt_open && pf.contains(x, y)) {
@@ -1137,7 +1137,7 @@ impl App {
             Action::ToggleTrackerBlocking => self.toggle_tracker_blocking(),
             Action::ToggleSiteAds => self.toggle_site_ads(),
             Action::ToggleSiteAutoplay => self.toggle_site_autoplay(),
-            Action::RemoveOverlays => self.remove_overlays(),
+            Action::RemoveOverlays => self.remove_overlays(false),
             Action::ShowOverlays => self.show_overlays(),
             Action::AddToHomeScreen => self.add_to_home_screen(),
             Action::CycleCookieConsent => self.cycle_cookie_consent(),

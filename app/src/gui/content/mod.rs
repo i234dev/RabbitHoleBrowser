@@ -382,10 +382,13 @@ pub enum ToContent {
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
     /// The user wants what lies over the page away from it, answered with
-    /// `FromContent::OverlaysDone` under the same number.
-    RemoveOverlays { ask: u32 },
-    /// The user wants it back.
-    ShowOverlays,
+    /// `FromContent::OverlaysDone` under the same number. `load`: the document
+    /// it is said of, by the number of its `FromContent::Committed`; another
+    /// is left alone, without an answer. `anyway`: also what cannot be looked
+    /// at whole.
+    RemoveOverlays { ask: u32, load: u32, anyway: bool },
+    /// The user wants it back, in document `load`.
+    ShowOverlays { load: u32 },
     /// Show the reader view (about:reader?url=source) of the page at `source`.
     /// `client`: who asked, the user only when the browser's own UI did.
     ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
@@ -561,7 +564,6 @@ impl OrientationLock {
     }
 }
 
-/// Messages from a content thread to the UI thread.
 /// What came of a wish to remove what lies over the page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OverlaysDone {
@@ -574,6 +576,7 @@ pub struct OverlaysDone {
     pub left: Option<rabbithole_engine::overlays::Left>,
 }
 
+/// Messages from a content thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum FromContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

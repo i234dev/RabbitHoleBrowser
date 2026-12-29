@@ -1380,6 +1380,8 @@ fn apply_browser_mark(out: &mut ElementOut, mark: rabbithole_dom::BrowserMark) {
             let style = Rc::make_mut(&mut out.style);
             style.display = Display::None;
             style.computed_display = None;
+            // (Nor does it go slowly.)
+            style.transitions = Vec::new();
             // (The backdrop of a modal is in the marker's place.)
             (out.before, out.after, out.marker, out.first_letter, out.first_line) = (None, None, None, None, None);
         }
@@ -1395,6 +1397,7 @@ fn apply_browser_mark(out: &mut ElementOut, mark: rabbithole_dom::BrowserMark) {
             (style.height, style.max_height) = (Length::Auto, Length::Auto);
             if style.pointer_events == PointerEvents::None { style.pointer_events = PointerEvents::Auto; }
         }
+        BrowserMark::Press => Rc::make_mut(&mut out.style).pointer_events = PointerEvents::Auto,
         BrowserMark::Reach => {}
     }
 }

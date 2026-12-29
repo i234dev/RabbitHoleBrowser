@@ -619,6 +619,31 @@ mod tests {
         }
     }
 
+    /// A sheet that locks the page keeps it from being pulled; taken away, a
+    /// pull loads the page again.
+    #[test]
+    fn a_page_freed_from_an_overlay_can_be_pulled() {
+        use rabbithole_engine::{Engine, Viewport};
+        let html = format!("{}<style>.stop-scroll {{ overscroll-behavior: contain }}</style>", include_str!("../../../tests/pages/overlays/sheet-open.html"));
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.scripting = true;
+        let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 400.0, height: 700.0 });
+        engine.tick(&mut page);
+        let mut a = app("https://example.test/");
+        let at = a.active;
+        let mut verdict = |page: &rabbithole_engine::Page| {
+            a.tabs[at].state.overscroll_kept = engine.overscroll_kept(page);
+            a.tabs[at].state.scroll_lock_y = engine.viewport_scroll_lock(page).1;
+            let said = Some(engine.pull_reaches_page(page, (200.0, 100.0), (200.0, 100.0)));
+            Drag { dy: 30.0, from_top: a.page_at_top(), browsers: true, pulls_page: said, ..a.pull_state() }.verdict()
+        };
+        assert_eq!(verdict(&page), Verdict::No(Why::Overscroll));
+        engine.remove_overlays(&mut page, false);
+        assert_eq!(verdict(&page), Verdict::Pull);
+        engine.show_overlays(&mut page);
+        assert_eq!(verdict(&page), Verdict::No(Why::Overscroll));
+    }
+
     #[test]
     fn a_pulled_page_is_drawn_lower_and_goes_back_whatever_happens() {
         let mut a = app("https://example.test/");

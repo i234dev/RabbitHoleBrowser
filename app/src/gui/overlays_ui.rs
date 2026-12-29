@@ -17,6 +17,8 @@ use super::App;
 pub struct Overlays {
     /// Number of the last question, never used again.
     last: u32,
+    /// The document the tab shows (`FromContent::Committed`).
+    load: u32,
     /// The question that has no answer yet.
     asked: Option<u32>,
     /// Something is hidden, or the page freed.
@@ -26,14 +28,43 @@ pub struct Overlays {
 
 struct Notice {
     text: &'static str,
-    undo: bool,
+    button: Option<Button>,
     made: Instant,
 }
 
+/// What the button of the notice does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Button {
+    Undo,
+    /// Hide also what could not be looked at.
+    Anyway,
+}
+
+impl Button {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Button::Undo => "Undo",
+            Button::Anyway => "Hide",
+        }
+    }
+}
+
 impl Overlays {
-    /// Another document: nothing was asked of it.
+    /// Another document: nothing was asked of it, and what was asked of the
+    /// last one is not done to it.
     pub(super) fn new_document(&mut self) {
-        *self = Overlays { last: self.last, ..Default::default() };
+        let late = self.asked.is_some();
+        self.forget();
+        if late { self.notice = Some(Notice { text: "Nothing removed: the page changed", button: None, made: Instant::now() }); }
+    }
+
+    /// The number of the document that is now shown.
+    pub(super) fn committed(&mut self, load: u32) {
+        self.load = load;
+    }
+
+    fn forget(&mut self) {
+        *self = Overlays { last: self.last, load: self.load, ..Default::default() };
     }
 
     fn ask(&mut self) -> u32 {
@@ -46,9 +77,14 @@ impl Overlays {
     fn answer(&mut self, ask: u32, done: OverlaysDone) -> bool {
         if self.asked != Some(ask) { return false; }
         self.asked = None;
-        let undo = done.hidden || done.freed;
-        self.removed |= undo;
-        self.notice = Some(Notice { text: text(done), undo, made: Instant::now() });
+        let removed = done.hidden || done.freed;
+        self.removed |= removed;
+        let button = match done.left {
+            _ if removed => Some(Button::Undo),
+            Some(Left::Frame | Left::Large) => Some(Button::Anyway),
+            _ => None,
+        };
+        self.notice = Some(Notice { text: text(done), button, made: Instant::now() });
         true
     }
 
@@ -66,6 +102,8 @@ fn text(done: OverlaysDone) -> &'static str {
         OverlaysDone { left: Some(Left::SignIn), .. } => "Not removed: it is a sign-in or a payment",
         OverlaysDone { left: Some(Left::Typed), .. } => "Not removed: it has text you typed",
         OverlaysDone { left: Some(Left::Opened), .. } => "Not removed: you opened it, close it there",
+        OverlaysDone { left: Some(Left::Frame), .. } => "Unreadable frame. Hide anyway?",
+        OverlaysDone { left: Some(Left::Large), .. } => "Too large to check. Hide anyway?",
         _ => "Nothing to remove on this page",
     }
 }
@@ -80,17 +118,18 @@ impl App {
         items
     }
 
-    pub(super) fn remove_overlays(&mut self) {
+    /// `anyway`: the user was told that it cannot be looked at whole.
+    pub(super) fn remove_overlays(&mut self, anyway: bool) {
         if self.active_web_site().is_none() { return; }
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let ask = tab.overlays.ask();
-        tab.send(ToContent::RemoveOverlays { ask });
+        let (ask, load) = (tab.overlays.ask(), tab.overlays.load);
+        tab.send(ToContent::RemoveOverlays { ask, load, anyway });
     }
 
     pub(super) fn show_overlays(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        tab.overlays.new_document();
-        tab.send(ToContent::ShowOverlays);
+        tab.overlays.forget();
+        tab.send(ToContent::ShowOverlays { load: tab.overlays.load });
         self.request_redraw();
     }
 
@@ -104,22 +143,31 @@ impl App {
     }
 
     /// The notice, its text and its button, below the one of the pop-ups.
-    pub(super) fn overlay_bar(&self, area: Rect) -> Option<(Rect, &'static str, Option<Rect>)> {
+    pub(super) fn overlay_bar(&self, area: Rect) -> Option<(Rect, &'static str, Option<(Rect, Button)>)> {
         let notice = self.tab()?.overlays.shown()?;
         let s = self.chrome().s;
         let w = (area.w - 32.0 * s).min(360.0 * s);
         let h = if cfg!(target_os = "android") { 44.0 } else { TOAST_H } * s;
         let top = self.popup_bar(area).map_or_else(|| self.notices_top(area), |(bar, _)| bar.bottom() + 6.0 * s);
         let bar = Rect::new(area.x + (area.w - w) / 2.0, top, w, h);
-        Some((bar, notice.text, notice.undo.then(|| Rect::new(bar.right() - 72.0 * s, bar.y, 72.0 * s, h))))
+        Some((bar, notice.text, notice.button.map(|b| (Rect::new(bar.right() - 72.0 * s, bar.y, 72.0 * s, h), b))))
     }
 
     /// A press at (x, y) of the window: true when the notice takes it.
     pub(super) fn press_overlay_bar(&mut self, x: f32, y: f32, left: bool) -> bool {
-        let Some((bar, _, undo)) = self.overlay_bar(self.chrome().page_area()) else { return false };
+        let Some((bar, _, button)) = self.overlay_bar(self.chrome().page_area()) else { return false };
         if !bar.contains(x, y) { return false; }
         let settled = self.tab().and_then(|t| t.overlays.shown()).is_some_and(|n| n.made.elapsed() >= NOTICE_GUARD);
-        if left && settled && undo.is_some_and(|r| r.contains(x, y)) { self.show_overlays(); }
+        match button.filter(|(r, _)| left && settled && r.contains(x, y)) {
+            Some((_, Button::Undo)) => self.show_overlays(),
+            Some((_, Button::Anyway)) => {
+                // (Asked once.)
+                if let Some(tab) = self.tabs.get_mut(self.active) { tab.overlays.notice = None; }
+                self.remove_overlays(true);
+                self.request_redraw();
+            }
+            None => {}
+        }
         true
     }
 
@@ -167,7 +215,7 @@ mod tests {
         app.overlays_done(idx, 0, DONE);
         app.overlays_done(idx, 1, DONE);
         assert!(app.overlay_bar(area).is_none() && !app.tabs[idx].overlays.removed, "nothing asked");
-        app.remove_overlays();
+        app.remove_overlays(false);
         let ask = app.tabs[idx].overlays.asked.unwrap();
         app.overlays_done(idx, ask + 1, DONE);
         assert!(app.overlay_bar(area).is_none());
@@ -177,11 +225,31 @@ mod tests {
         app.overlays_done(idx, ask, DONE);
         assert!(app.overlay_bar(area).is_none(), "answered once");
         // An answer that comes when there is another document is of the last one.
-        app.remove_overlays();
+        app.remove_overlays(false);
         let ask = app.tabs[idx].overlays.asked.unwrap();
         app.tabs[idx].new_document();
+        assert_eq!(app.overlay_bar(area).unwrap().1, "Nothing removed: the page changed");
         app.overlays_done(idx, ask, DONE);
         assert!(!app.tabs[idx].overlays.removed);
+        app.tabs[idx].new_document();
+        assert!(app.overlay_bar(area).is_none(), "nothing was asked of that one");
+    }
+
+    #[test]
+    fn what_cannot_be_looked_at_is_hidden_when_the_user_says_so() {
+        let mut app = app("overlays-anyway");
+        let (idx, area) = (app.active, app.chrome().page_area());
+        for left in [Left::Frame, Left::Large] {
+            app.remove_overlays(false);
+            let ask = app.tabs[idx].overlays.asked.unwrap();
+            app.overlays_done(idx, ask, OverlaysDone { left: Some(left), ..Default::default() });
+            let (_, text, button) = app.overlay_bar(area).unwrap();
+            let (r, button) = button.unwrap();
+            assert!(text.ends_with("Hide anyway?") && button == Button::Anyway && !app.tabs[idx].overlays.removed);
+            app.age_overlay_notice(Duration::from_secs(1));
+            assert!(app.press_overlay_bar(r.x + 5.0, r.y + 5.0, true));
+            assert!(app.tabs[idx].overlays.asked == Some(ask + 1) && app.overlay_bar(area).is_none());
+        }
     }
 
     #[test]
@@ -189,12 +257,13 @@ mod tests {
         let mut app = app("overlays-undo");
         let (idx, area) = (app.active, app.chrome().page_area());
         assert_eq!(labels(&app), [("Remove intrusive overlays".to_string(), true)]);
-        app.remove_overlays();
+        app.remove_overlays(false);
         let ask = app.tabs[idx].overlays.asked.unwrap();
         app.overlays_done(idx, ask, DONE);
         assert_eq!(labels(&app).last().unwrap().0, "Show removed overlays");
         let (bar, _, undo) = app.overlay_bar(area).unwrap();
-        let undo = undo.unwrap();
+        let (undo, button) = undo.unwrap();
+        assert_eq!(button, Button::Undo);
         let (x, y) = (undo.x + undo.w / 2.0, undo.y + undo.h / 2.0);
         assert!(app.over_page_bar(x, y) && !app.press_overlay_bar(x, bar.bottom() + 5.0, true));
         assert!(app.press_overlay_bar(x, y, true) && app.tabs[idx].overlays.removed, "too new for a press");

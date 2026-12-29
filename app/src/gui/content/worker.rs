@@ -661,6 +661,8 @@ struct Worker {
     /// Order whose progress the installed document reports. The next
     /// navigation can be pending while the old page finishes its scripts.
     document_load: u32,
+    /// The number the document on screen was committed with.
+    committed_load: u32,
     view: ViewSize,
     active: bool,
     /// Offscreen embedded document (see `ToContent::Throttle`).
@@ -922,6 +924,7 @@ impl Worker {
             load_phase: None,
             loads: 0,
             document_load: 0,
+            committed_load: 0,
             view,
             active: false,
             throttled: false,
@@ -2024,14 +2027,16 @@ impl Worker {
                     self.send(FromContent::ShortcutLinks(links));
                 }
             }
-            ToContent::RemoveOverlays { ask } => {
-                let removed = self.page.as_mut().map(|page| self.engine.remove_overlays(page)).unwrap_or_default();
+            // (The page went while the wish was on its way.)
+            ToContent::RemoveOverlays { load, .. } | ToContent::ShowOverlays { load } if load != self.committed_load => {}
+            ToContent::RemoveOverlays { ask, anyway, .. } => {
+                let removed = self.page.as_mut().map(|page| self.engine.remove_overlays(page, anyway)).unwrap_or_default();
                 self.dirty = true;
                 if let Some(y) = removed.scroll_to { self.set_scroll(self.scroll.0, y); }
                 let done = super::OverlaysDone { hidden: removed.hidden > 0, freed: removed.freed, consent: removed.consent, left: removed.left };
                 self.send(FromContent::OverlaysDone { ask, done });
             }
-            ToContent::ShowOverlays => {
+            ToContent::ShowOverlays { .. } => {
                 let at = self.page.as_mut().and_then(|page| self.engine.show_overlays(page));
                 self.dirty = true;
                 if let Some((x, y)) = at { self.set_scroll(x, y); }
@@ -2799,7 +2804,8 @@ impl Worker {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
-        self.send(FromContent::Committed { load: self.document_load, url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
+        self.committed_load = self.document_load;
+        self.send(FromContent::Committed { load: self.committed_load, url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));

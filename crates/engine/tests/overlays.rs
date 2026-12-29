@@ -45,7 +45,7 @@ fn a_sheet_in_a_shadow_tree_goes_and_the_page_scrolls() {
         let mut page = load(&mut e, html);
         let before = eval(&e, &mut page, "document.documentElement.outerHTML + document.styleSheets.length");
         assert!(locked(&e, &page) && !reachable(&page) && !e.overlays_removed(&page));
-        assert_eq!(e.remove_overlays(&mut page), Removed { hidden: 2, freed: true, ..Default::default() });
+        assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 2, freed: true, ..Default::default() });
         assert!(!locked(&e, &page) && reachable(&page) && e.overlays_removed(&page));
         // The page finds the same tree, and says again what it said.
         assert_eq!(eval(&e, &mut page, "document.documentElement.outerHTML + document.styleSheets.length"), before);
@@ -62,7 +62,7 @@ fn a_body_fixed_in_place_goes_back_to_where_it_was() {
     let mut e = engine();
     let mut page = load(&mut e, page!("body-fixed"));
     assert!(page.viewport_scroll_end().1 < 1.0);
-    assert_eq!(e.remove_overlays(&mut page), Removed { hidden: 1, freed: true, scroll_to: Some(300.0), ..Default::default() });
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, scroll_to: Some(300.0), ..Default::default() });
     assert!(page.viewport_scroll_end().1 > 300.0 && !locked(&e, &page) && reachable(&page));
     e.show_overlays(&mut page);
     assert!(page.viewport_scroll_end().1 < 1.0 && !reachable(&page));
@@ -73,10 +73,10 @@ fn a_modal_that_is_hidden_holds_nothing() {
     let mut e = engine();
     let mut page = load(&mut e, page!("modal"));
     assert!(!reachable(&page));
-    assert_eq!(e.remove_overlays(&mut page), Removed { hidden: 1, ..Default::default() });
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, ..Default::default() });
     assert!(reachable(&page));
     assert!(e.cancel_modal(&mut page).is_none(), "Escape is not for a dialog nobody sees");
-    assert_eq!(eval(&e, &mut page, "ask.open"), "true");
+    assert_eq!(eval(&e, &mut page, "document.getElementById('ask').open"), "true");
     e.show_overlays(&mut page);
     assert!(!reachable(&page) && e.cancel_modal(&mut page).is_some());
 }
@@ -89,7 +89,7 @@ fn untouched(e: &Engine, page: &mut Page, left: Option<Left>, what: &str) {
     };
     e.restyle(page);
     let before = look(page);
-    assert_eq!(e.remove_overlays(page), Removed { left, ..Default::default() }, "{what}");
+    assert_eq!(e.remove_overlays(page, false), Removed { left, ..Default::default() }, "{what}");
     assert_eq!(look(page), before, "{what}");
     assert!(!e.overlays_removed(page), "{what}");
 }
@@ -119,7 +119,7 @@ fn a_dialog_stays_when_the_user_opened_it_or_wrote_in_it() {
     // The same dialog, opened by the page.
     let mut page = load(&mut e, page!("dialog-press"));
     eval(&e, &mut page, "document.getElementById('open').click()");
-    assert_eq!(e.remove_overlays(&mut page), Removed { hidden: 1, freed: true, ..Default::default() });
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, ..Default::default() });
 
     let mut page = load(&mut e, page!("typed"));
     let mail = page.doc.element_by_id("mail").unwrap();
@@ -128,7 +128,7 @@ fn a_dialog_stays_when_the_user_opened_it_or_wrote_in_it() {
     untouched(&e, &mut page, Some(Left::Typed), "typed text");
     // Without it, a form for an e-mail is no sign-in.
     let mut page = load(&mut e, page!("typed"));
-    assert_eq!(e.remove_overlays(&mut page).hidden, 1);
+    assert_eq!(e.remove_overlays(&mut page, false).hidden, 1);
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn a_header_and_a_button_at_a_corner_stay_when_a_sheet_goes() {
         <div id=chat style='position:fixed;right:10px;bottom:10px;width:50px;height:50px;background:#acf;z-index:1'>?</div>";
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}{bars}", page!("sheet-open")));
-    assert_eq!(e.remove_overlays(&mut page).hidden, 2);
+    assert_eq!(e.remove_overlays(&mut page, false).hidden, 2);
     for (id, x, y) in [("top", 200.0, 20.0), ("chat", 365.0, 665.0)] {
         assert_eq!(page.node_at_viewport(x, y), page.doc.element_by_id(id));
     }
@@ -151,6 +151,118 @@ fn a_cookie_dialog_is_hidden_and_not_answered() {
         <button onclick='window.said=1'>Accept all</button><button onclick='window.said=0'>Reject all</button></div>";
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}{ask}", page!("dialog-press")));
-    assert_eq!(e.remove_overlays(&mut page), Removed { hidden: 1, consent: true, ..Default::default() });
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, ..Default::default() });
     assert_eq!(eval(&e, &mut page, "String(window.said) + document.cookie"), "undefined");
+}
+
+const SHEET: &str = "<div id=sheet style='position:fixed;left:0;right:0;bottom:0;height:45%;background:#fff;z-index:9'><p>Get the app to go on</p><button>Open the app</button></div>";
+
+#[test]
+fn a_sheet_that_comes_back_goes_again_without_a_backdrop() {
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}{SHEET}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, ..Default::default() });
+    eval(&e, &mut page, "sheet.replaceWith(sheet.cloneNode(true))");
+    e.tick(&mut page);
+    assert!(page.node_at_viewport(200.0, 600.0).is_some_and(|n| n != page.doc.find_element("main").unwrap()));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, ..Default::default() }, "the page is free already");
+    untouched_again(&e, &mut page);
+    // Undo takes all of it back.
+    e.show_overlays(&mut page);
+    assert!(locked(&e, &page) && !e.overlays_removed(&page));
+}
+
+fn untouched_again(e: &Engine, page: &mut Page) {
+    assert_eq!(e.remove_overlays(page, false), Removed::default());
+    assert!(!locked(e, page) && e.overlays_removed(page), "what was done stays done");
+}
+
+const BAR: &str = "<div id=cart style='position:fixed;left:0;right:0;bottom:0;height:60px;background:#fff;z-index:9'><button>Add to cart</button></div>";
+const LISTENS: &str = "<script>for (const t of ['wheel', 'touchmove']) document.addEventListener(t, () => {}, { passive: false })</script>";
+
+#[test]
+fn a_bar_at_the_bottom_stays_whatever_the_page_listens_for() {
+    for extra in ["", LISTENS] {
+        let mut e = engine();
+        let mut page = load(&mut e, &format!("{}{BAR}{extra}", page!("dialog-press")));
+        untouched(&e, &mut page, None, "a cart");
+        assert_eq!(e.wheel_listeners(&page).1, !extra.is_empty());
+    }
+}
+
+#[test]
+fn a_bar_under_a_sheet_is_not_taken_with_it() {
+    let mut e = engine();
+    let bar = BAR.replace("z-index:9", "z-index:1");
+    let mut page = load(&mut e, &format!("{}{bar}{SHEET}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, ..Default::default() });
+    untouched_again(&e, &mut page);
+    let cart = page.doc.element_by_id("cart").unwrap();
+    assert!(page.node_at_viewport(300.0, 680.0).is_some_and(|n| n == cart || page.doc.is_ancestor(cart, n)));
+}
+
+/// A finger can pull a freed page down to load it again.
+#[test]
+fn a_freed_page_can_be_pulled_down() {
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}<style>html, .stop-scroll {{ overscroll-behavior: none }}</style>", page!("sheet-open")));
+    let pulls = |page: &Page| !e.overscroll_kept(page) && !e.viewport_scroll_lock(page).1 && e.pull_reaches_page(page, (200.0, 100.0), (200.0, 100.0));
+    assert!(!pulls(&page));
+    e.remove_overlays(&mut page, false);
+    assert!(pulls(&page));
+    e.show_overlays(&mut page);
+    assert!(!pulls(&page));
+}
+
+#[test]
+fn a_page_that_took_no_presses_takes_them_again() {
+    for lock in ["overflow:hidden;pointer-events:none", "pointer-events:none"] {
+        let sheet = SHEET.replace("position", "pointer-events:auto;position").replace("45%", "100%");
+        let mut e = engine();
+        let mut page = load(&mut e, &format!("{}{sheet}<script>document.body.style.cssText = '{lock}'</script>", page!("dialog-press")));
+        assert_eq!(e.remove_overlays(&mut page, false).hidden, 1, "{lock}");
+        assert!(reachable(&page), "{lock}");
+        e.show_overlays(&mut page);
+        assert_eq!(eval(&e, &mut page, "getComputedStyle(document.body).pointerEvents"), "none");
+    }
+}
+
+#[test]
+fn what_is_too_large_to_look_at_waits_for_the_user() {
+    let mut e = engine();
+    let many = "<script>{ const all = document.createDocumentFragment(); for (let i = 0; i < 20100; i++) all.append(document.createElement('i')); sheet.append(all); }</script>";
+    let mut page = load(&mut e, &format!("{}{SHEET}{many}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));
+    untouched(&e, &mut page, Some(Left::Large), "a large sheet");
+    assert_eq!(e.remove_overlays(&mut page, true), Removed { hidden: 1, freed: true, ..Default::default() });
+}
+
+#[test]
+fn a_document_that_opens_in_the_place_of_another_starts_clean() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("sheet-open"));
+    e.remove_overlays(&mut page, false);
+    eval(&e, &mut page, "document.open(); document.write(\"<body style='overflow:hidden;overscroll-behavior:none'><div style='height:3000px'>new</div>\"); document.close()");
+    e.tick(&mut page);
+    assert!(locked(&e, &page) && e.overscroll_kept(&page) && !e.overlays_removed(&page));
+    assert!(e.show_overlays(&mut page).is_none(), "nothing to undo in it");
+}
+
+#[test]
+fn what_is_beside_an_inert_page_is_in_reach_too() {
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}<header id=top inert style='position:absolute;right:0;top:0;width:90px;height:40px'>Forum</header>{}<script>document.querySelector('main').inert = true</script>", page!("dialog-press"), SHEET.replace("45%", "100%")));
+    assert_eq!(e.remove_overlays(&mut page, false).hidden, 1);
+    assert!(reachable(&page));
+    assert_eq!(page.node_at_viewport(360.0, 20.0), page.doc.element_by_id("top"));
+}
+
+/// Something that takes its time to go is not taken for another one.
+#[test]
+fn a_sheet_with_a_transition_goes_at_once() {
+    let mut e = engine();
+    let sheet = SHEET.replace("position", "transition:display 5s allow-discrete;position");
+    let mut page = load(&mut e, &format!("{}{sheet}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, ..Default::default() });
+    e.tick(&mut page);
+    assert!(page.node_at_viewport(200.0, 600.0).is_none_or(|n| Some(n) != page.doc.element_by_id("sheet")));
 }

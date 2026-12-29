@@ -4511,7 +4511,9 @@ impl Engine {
 
     /// Whether `overscroll-behavior-y` on the root or the body keeps a scroll
     /// past the top of the page to the page. (Either: pages set it on both.)
+    /// Not on a page the user freed (`overlays`): that was part of the lock.
     pub fn overscroll_kept(&self, page: &Page) -> bool {
+        if page.overlays_freed() { return false; }
         [page.doc.html_element(), page.doc.body()].into_iter().flatten()
             .any(|n| page.styles.get(n).is_some_and(|s| s.overscroll_y != rabbithole_style::Overscroll::Auto))
     }

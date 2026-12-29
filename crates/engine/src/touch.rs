@@ -296,7 +296,7 @@ fn moves(s: &ComputedStyle) -> bool {
 /// the browser only the pans across its track, as in other browsers.
 fn own_touch_action(page: &Page, node: NodeId) -> Option<TouchAction> {
     // (The user freed the page.)
-    if page.overlays.freed && (Some(node) == page.doc.html_element() || Some(node) == page.doc.body()) { return None; }
+    if page.overlays_freed() && (Some(node) == page.doc.html_element() || Some(node) == page.doc.body()) { return None; }
     let declared = page.styles.get(node)
         .and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action"))
         .map(TouchAction::parse);

@@ -738,6 +738,7 @@ impl Document {
     /// Ordinary DOM mutations preserve this identity.
     pub fn replace_identity(&mut self) {
         self.identity = DocumentIdentity::new();
+        self.forget_browser_marks();
         self.history = history::History::default();
     }
 

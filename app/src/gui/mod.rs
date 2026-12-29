@@ -3341,7 +3341,8 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history, source, opaque, .. } => {
+            FromContent::Committed { load, url, title, push_history, source, opaque } => {
+                self.tabs[idx].overlays.committed(load);
                 // The old picture may stay up: its touch areas are not the
                 // new document's.
                 if let Some(frame) = self.tabs[idx].frame.as_mut() {

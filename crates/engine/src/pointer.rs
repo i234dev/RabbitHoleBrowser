@@ -1200,10 +1200,10 @@ impl Engine {
     /// A page the user freed (`overlays`) scrolls down whatever it says.
     pub fn viewport_scroll_lock(&self, page: &Page) -> (bool, bool) {
         let (x, y) = self.declared_scroll_lock(page);
-        (x, y && !page.overlays.freed)
+        (x, y && !page.overlays_freed())
     }
 
-    fn declared_scroll_lock(&self, page: &Page) -> (bool, bool) {
+    pub(crate) fn declared_scroll_lock(&self, page: &Page) -> (bool, bool) {
         use rabbithole_style::Overflow::{Clip, Hidden};
         let doc = &page.doc;
         let Some(html) = doc.child_elements(rabbithole_dom::Document::ROOT).find(|&c| doc.tag(c) == Some("html")) else { return (false, false) };

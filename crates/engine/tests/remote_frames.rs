@@ -2616,3 +2616,27 @@ fn a_blank_frame_keeps_its_window_until_its_src_changes() {
     ticks(&mut page);
     check(&engine, &mut page, "f[1].contentWindow.mark === undefined && loads[1] === 2");
 }
+
+/// What a frame of another process holds is not known here: it is hidden
+/// only when the user says so.
+#[test]
+fn an_overlay_with_a_remote_frame_in_it_waits_for_the_user() {
+    use rabbithole_engine::overlays::{Left, Removed};
+    let (mut engine, _) = isolated(OWNER);
+    let text = "<p>What the people of the forum wrote about it today, in a line or two.</p>".repeat(20);
+    let page = |frame: &str| format!("<main>{text}</main><div style='position:fixed;inset:0;background:#fff'><p>Go on in the app</p>{frame}</div>");
+    let mut asked = engine.load_html(&page(&format!("<iframe src='{CHILD}/x' style='width:200px;height:100px'></iframe>")), url(OWNER), VIEW);
+    first(&engine, &mut asked);
+    assert_eq!(engine.remove_overlays(&mut asked, false), Removed { left: Some(Left::Frame), ..Default::default() });
+    assert_eq!(engine.remove_overlays(&mut asked, true).hidden, 1);
+    // Nor is what such a frame lies on.
+    let mut under = engine.load_html(&format!("{}<iframe src='{CHILD}/x' style='position:fixed;left:100px;top:80px;width:200px;height:100px;z-index:9'></iframe>", page("")), url(OWNER), VIEW);
+    first(&engine, &mut under);
+    assert_eq!(engine.remove_overlays(&mut under, false), Removed { left: Some(Left::Frame), ..Default::default() });
+    // One that pays is not hidden either way, and one that nobody sees says nothing.
+    let mut pays = engine.load_html(&page(&format!("<iframe src='{CHILD}/x' allow='payment' style='width:200px;height:100px'></iframe>")), url(OWNER), VIEW);
+    first(&engine, &mut pays);
+    assert_eq!(engine.remove_overlays(&mut pays, true), Removed { left: Some(Left::SignIn), ..Default::default() });
+    let mut tiny = engine.load_html(&page(&format!("<iframe src='{CHILD}/x' style='width:1px;height:1px'></iframe>")), url(OWNER), VIEW);
+    assert_eq!(engine.remove_overlays(&mut tiny, false).hidden, 1);
+}

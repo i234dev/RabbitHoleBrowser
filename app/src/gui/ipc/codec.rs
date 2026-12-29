@@ -129,7 +129,7 @@ tagged!(ResponseType, "ResponseType", {
 tagged!(ConsentMode, "ConsentMode", { ConsentMode::Off = 0, ConsentMode::Accept = 1, ConsentMode::Reject = 2 });
 tagged!(SiteRule, "SiteRule", { SiteRule::Accept = 0, SiteRule::Reject = 1, SiteRule::Never = 2 });
 tagged!(Choice, "Choice", { Choice::Accept = 0, Choice::Reject = 1 });
-tagged!(Left, "Left", { Left::SignIn = 0, Left::Typed = 1, Left::Opened = 2 });
+tagged!(Left, "Left", { Left::SignIn = 0, Left::Typed = 1, Left::Opened = 2, Left::Frame = 3, Left::Large = 4 });
 tagged!(ConsentOutcome, "ConsentOutcome", {
     ConsentOutcome::Accepted = 0, ConsentOutcome::Rejected = 1, ConsentOutcome::NoButton = 2, ConsentOutcome::StillShown = 3,
 });
@@ -1826,8 +1826,8 @@ impl Encode for ToContent {
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText { push_history } => { w.tag(27); push_history.encode(w); }
             ToContent::ShortcutLinks => w.tag(28),
-            ToContent::RemoveOverlays { ask } => { w.tag(61); ask.encode(w); }
-            ToContent::ShowOverlays => w.tag(62),
+            ToContent::RemoveOverlays { ask, load, anyway } => { w.tag(61); ask.encode(w); load.encode(w); anyway.encode(w); }
+            ToContent::ShowOverlays { load } => { w.tag(62); load.encode(w); }
             ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
             ToContent::Theme(dark) => { w.tag(57); dark.encode(w); }
@@ -1961,8 +1961,8 @@ impl Decode for ToContent {
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText { push_history: bool::decode(r)? },
             28 => ToContent::ShortcutLinks,
-            61 => ToContent::RemoveOverlays { ask: u32::decode(r)? },
-            62 => ToContent::ShowOverlays,
+            61 => ToContent::RemoveOverlays { ask: u32::decode(r)?, load: u32::decode(r)?, anyway: bool::decode(r)? },
+            62 => ToContent::ShowOverlays { load: u32::decode(r)? },
             29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
             57 => ToContent::Theme(bool::decode(r)?),
@@ -2263,7 +2263,7 @@ mod tests {
             T::PointerLeave { .. } => 13, T::PointerDown { .. } => 14, T::PointerUp { .. } => 15, T::Wheel { .. } => 16,
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Ime { .. } => 60, T::Eval(_) => 25,
-            T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::RemoveOverlays { .. } => 61, T::ShowOverlays => 62, T::ShowReader { .. } => 29,
+            T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::RemoveOverlays { .. } => 61, T::ShowOverlays { .. } => 62, T::ShowReader { .. } => 29,
             T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::RestoreForm { .. } => 58, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
@@ -2389,8 +2389,8 @@ mod tests {
             T::RestoreForm { url: url("https://a.test/form"), controls: saved_controls() },
             T::EditField(FieldEdit::Paste("ñ".into())),
             T::Ime { field: 3, session: 4, n: 5, edit: ImeEdit::Recompose { start: -4, end: 0 } },
-            T::RemoveOverlays { ask: 7 },
-            T::ShowOverlays,
+            T::RemoveOverlays { ask: 7, load: 3, anyway: true },
+            T::ShowOverlays { load: 3 },
         ]
     }
 
