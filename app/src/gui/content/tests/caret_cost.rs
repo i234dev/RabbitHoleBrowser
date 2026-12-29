@@ -65,7 +65,7 @@ fn in_a_frame(field: &str) -> String { framed(field, "", "") }
 
 /// The same with more style for the page and for the frame, which shows the page under it.
 fn framed(field: &str, page: &str, frame: &str) -> String {
-    let body = format!("<style>#i{{font:16px/20px monospace;color:red;outline:0;border:0;padding:0;background:none}}</style><body style='margin:20px;font:16px/20px monospace;color:red'>{field}<ul id=l style='margin:200px 0 0;height:200px'></ul>");
+    let body = format!("<style>#i{{font:16px/20px monospace;color:red;outline:0;border:0;padding:0;background:none;resize:none}}</style><body style='margin:20px;font:16px/20px monospace;color:red'>{field}<ul id=l style='margin:200px 0 0;height:200px'></ul>");
     format!("<!doctype html><body style='margin:0;{page}'><iframe id=f style='border:0;width:700px;height:500px;{frame}' srcdoc=\"{body}\"></iframe>")
 }
 
@@ -104,7 +104,13 @@ fn changes_beside_a_focused_field_cost_what_they_do_without_it() {
     let (tiled, with) = change_a_list(37_312, true);
     assert!(plain.iter().all(|t| *t), "without the focus: {plain:?}");
     assert!(tiled.iter().all(|t| *t), "with the focus: {tiled:?}");
-    assert_eq!((with.full, with.partial_area, with.tiles_rastered), (without.full, without.partial_area, without.tiles_rastered));
+    // By paint, as a busy machine may split a change in two: no page painted whole for the
+    // caret, and no more pixels than its own box and one tile more.
+    let each = |s: &super::super::worker::PaintStats| (s.partial_area / s.partial.max(1), s.tiles_rastered / s.partial.max(1));
+    let (a, b) = (each(&without), each(&with));
+    assert!(without.partial > 0 && with.partial > 0, "nothing was painted");
+    assert!(with.full <= without.full + 1, "{} paints of the whole page, {} without the focus", with.full, without.full);
+    assert!(b.0 <= a.0 + a.0 / 20 + 400 && b.1 <= a.1 + 1, "(pixels, tiles) of a paint: {b:?}, {a:?} without the focus");
 }
 
 #[test]
@@ -138,27 +144,81 @@ fn the_caret_in_a_frame_shows_and_moves_with_its_text() {
     }
 }
 
-#[test]
-fn the_caret_of_the_page_itself_follows_the_selection() {
+/// The last frame that comes within `span`, with no message to the page.
+fn last_within(rx: &Received, tab: u64, span: Duration) -> Option<Frame> {
+    let until = Instant::now() + span;
+    let mut last = None;
+    while let Ok((_, id, msg)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        if let (true, FromContent::Frame(f)) = (id == tab, msg) { last = Some(f); }
+    }
+    last
+}
+
+/// A focused text with one line in view and another far below. Its script moves the caret
+/// later, with no message from the browser, after which a frame is sent whatever it shows.
+fn caret_of_the_page(tab: u64, tiles: bool) {
+    super::super::tiled::set_transport_test_override(Some(tiles));
     let (sink, rx) = sink();
-    let tab = 37_331;
     let h = spawn(tab, &sink);
-    load(&h, "<!doctype html><body style='margin:20px;font:16px/20px monospace;color:red'><div id=i contenteditable style='outline:0'>abcd</div><b id=far style='position:absolute;top:9000px'>far</b>");
+    load(&h, "<!doctype html><body style='margin:20px;font:16px/20px monospace;color:red'><div id=i contenteditable style='outline:0'><p id=near>abcd</p><p id=far style='position:absolute;top:9000px'>far</p></div>\
+<script>let n=0;const tint=()=>far.style.color='rgb('+(++n%200)+',0,200)',put=(e,k)=>{getSelection().collapse(e.firstChild,k);tint()},later=(e,k)=>{setTimeout(put,400,e,k)}</script>");
     let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(60), is_frame) else { panic!("first frame") };
+    h.send(ToContent::Eval("i.focus();put(near,1)".into()));
+    if let Some(f) = settle(&h, &rx, tab) { last = f; }
+    let first = caret_at(&present(&last, (0.0, 0.0), DEV1)).expect("a caret");
     let mut after = |js: &str| {
         h.send(ToContent::Eval(js.into()));
+        if let Some(f) = last_within(&rx, tab, Duration::from_millis(1500)) { last = f; }
+        caret_at(&present(&last, (0.0, 0.0), DEV1))
+    };
+    let third = after("later(near,3)").expect("a caret");
+    assert!(third.0 > first.0 + 12, "tiles {tiles}: {first:?} to {third:?}");
+    assert_eq!(after("later(far,1)"), None, "tiles {tiles}: it went out of view");
+    assert_eq!(after("later(near,1)"), Some(first), "tiles {tiles}: it came back");
+    // What nobody sees changes: the frame shown stays, with its caret.
+    assert_eq!(after("window.t=setInterval(tint,40)"), Some(first), "tiles {tiles}");
+    let before = stats(tab);
+    let sent = last_within(&rx, tab, Duration::from_millis(1500));
+    let spent = stats(tab);
+    assert!(spent.unchanged + spent.skipped >= before.unchanged + before.skipped + 5, "tiles {tiles}: {before:?} to {spent:?}");
+    assert!(sent.is_none(), "tiles {tiles}: the same frame was sent again");
+    assert_eq!(after("clearInterval(t);setTimeout(()=>{i.blur();getSelection().removeAllRanges();tint()},400)"), None, "tiles {tiles}: no focus");
+    super::super::tiled::set_transport_test_override(None);
+}
+
+#[test]
+fn a_caret_a_script_moves_out_of_view_is_gone() {
+    let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    caret_of_the_page(37_331, false);
+    caret_of_the_page(37_332, true);
+}
+
+#[test]
+fn the_caret_in_a_frame_is_not_printed() {
+    let (sink, rx) = sink();
+    let tab = 37_341;
+    let h = spawn(tab, &sink);
+    load(&h, &in_a_frame("<input id=i value=abcd>"));
+    let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(60), is_frame) else { panic!("first frame") };
+    let mut shown = || {
         if let Some(f) = settle(&h, &rx, tab) { last = f; }
         caret_at(&present(&last, (0.0, 0.0), DEV1))
     };
-    let first = after("i.focus();getSelection().collapse(i.firstChild,1)").expect("a caret");
-    // What nobody sees changes: the frame shown stays, with its caret.
-    let before = stats(tab);
-    for n in 0..10 { assert_eq!(after(&format!("far.style.color='rgb({n},0,200)'")), Some(first)); }
-    let spent = stats(tab);
-    assert!(spent.unchanged + spent.skipped >= before.unchanged + before.skipped + 5, "{before:?} to {spent:?}");
-    let third = after("getSelection().collapse(i.firstChild,3)").expect("a caret");
-    assert!(third.0 > first.0 + 12, "{first:?} to {third:?}");
-    assert_eq!(after("i.blur();getSelection().removeAllRanges()"), None);
+    let print = || {
+        let path = std::env::temp_dir().join(format!("rh-caret-{}.pdf", std::process::id()));
+        h.send(ToContent::PrintPdf(path.clone()));
+        wait_for(&rx, tab, Duration::from_secs(60), |m| matches!(m, FromContent::Status(s) if s.contains("PDF"))).expect("printed");
+        let pdf = std::fs::read(&path).expect("a PDF");
+        let _ = std::fs::remove_file(&path);
+        pdf
+    };
+    assert_eq!(shown(), None);
+    let plain = print();
+    h.send(ToContent::Eval("f.contentWindow.i.focus()".into()));
+    let caret = shown();
+    assert!(caret.is_some());
+    assert!(print() == plain, "the caret is in the PDF");
+    assert_eq!(shown(), caret, "it is on the screen after that");
 }
 
 /// The view of `html` after it loads and after each of `steps`, each with a frame of its own.

@@ -2804,8 +2804,9 @@ impl Engine {
     /// The caret of a frame moves without a change of its document: such
     /// frames are to be painted again, at the place of the caret alone.
     pub(crate) fn check_frame_marks(&self, page: &mut Page) {
-        if self.frame_caret.is_none() || page.frames.children.is_empty() { return; }
-        let writing = self.keyboard_frame(page);
+        if page.frames.children.is_empty() { return; }
+        // (Without a color none is drawn, and those drawn before go.)
+        let writing = self.frame_caret.and_then(|_| self.keyboard_frame(page));
         for c in &mut page.frames.children {
             if c.script_only || c.popup { continue; }
             let Some(child) = c.page.as_mut() else { continue };

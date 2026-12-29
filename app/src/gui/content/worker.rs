@@ -525,6 +525,8 @@ struct LastSent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     unders: Arc<Vec<rabbithole_engine::RemoteUnder>>,
     containers: Arc<Vec<super::frame::ScrollContainer>>,
+    /// Nothing was drawn over the page (a caret in the pixels is no damage when it goes).
+    bare: bool,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
     tiles: Option<(u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>, Option<Arc<rabbithole_engine::layout::paint::LiveBackdrop>>)>)>,
@@ -2224,7 +2226,11 @@ impl Worker {
         // left out for being far from view.
         self.engine.render_whole_page(page, true);
         page.incr.present_area = None;
+        // The caret of a frame is for the screen alone: the next paint draws it again.
+        let caret = self.engine.frame_caret.take();
         self.engine.present_everything(page);
+        self.engine.frame_caret = caret;
+        self.dirty = true;
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
         let title = if page.title.trim().is_empty() { page.url.to_string() } else { page.title.trim().to_string() };
@@ -4705,6 +4711,7 @@ impl Worker {
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), mattes: frame_mattes(&frame), containers: frame.scroll_containers.clone(),
             backdrop: frame.backdrop,
+            bare: overlays_idle,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             unders: frame.unders.clone(),
             tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props, l.backdrop.clone())).collect())),
@@ -4714,7 +4721,7 @@ impl Worker {
             && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.tiles == sig.tiles && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
                 && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
                 && (Arc::ptr_eq(&l.mattes, &sig.mattes) || *l.mattes == *sig.mattes)
-                && l.backdrop == sig.backdrop && same_unders(l, &sig)
+                && l.backdrop == sig.backdrop && l.bare == sig.bare && same_unders(l, &sig)
                 && (Arc::ptr_eq(&l.containers, &sig.containers) || *l.containers == *sig.containers));
         if same_as_sent {
             self.frame_seq -= 1;
