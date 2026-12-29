@@ -152,7 +152,7 @@ fn a_silent_check_never_opens_a_prompt_and_a_lost_receiver_is_a_no() {
     let (tx, rx) = channel();
     let gate = Asker {
         tab: id, epoch: 7, decisions: app.network_permissions.clone(),
-        sink: Arc::new(move |_, _, message| { drop(message); tx.send(()).unwrap(); }),
+        sink: Arc::new(move |_, _, message| { drop(message); tx.send(()).unwrap(); }), private: false,
     };
     assert!(!gate.allows(ORIGIN, Local, false, &PermissionScope::default()));
     assert!(!gate.allows("http://insecure.test", Local, true, &PermissionScope::default()));

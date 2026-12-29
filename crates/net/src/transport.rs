@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::access::AccessPolicy;
-use crate::local_network::{Check, Peer};
+use crate::local_network::{AddressSpace, Check, Peer};
 use crate::tls::{make_configs, Config, Core};
 
 /// Application protocols we offer.
@@ -255,17 +255,56 @@ fn local_refusal() -> io::Error {
 /// Use the very answers that will be raced. A mixed DNS answer should not
 /// prompt when it has a public route. Never grant a second address space
 /// just because the user granted the first one.
-fn permitted_targets(mut ordered: Vec<SocketAddr>, check: Option<&Check>) -> io::Result<Vec<SocketAddr>> {
+///
+/// A question about an address where nobody serves would be one for nothing:
+/// it fails first, as any connection to it.
+fn permitted_targets(host: &str, mut ordered: Vec<SocketAddr>, check: Option<&Check>) -> io::Result<Vec<SocketAddr>> {
     let Some(check) = check else { return Ok(ordered) };
     ordered.retain(|a| check.matches(a.ip()));
     let first = ordered.first().ok_or_else(local_refusal)?.ip();
     let quiet = check.clone().quiet();
-    if !ordered.iter().any(|a| quiet.allows(a.ip())) && !check.allows(first) {
-        return Err(local_refusal());
+    if !ordered.iter().any(|a| quiet.allows(a.ip())) {
+        let near: Vec<_> = ordered.iter().copied().filter(|a| AddressSpace::of(a.ip()) == AddressSpace::of(first)).collect();
+        if check.asks_about(first) && !somebody_serves(host, &near, check) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, Refused(crate::local_network::NOBODY.into())));
+        }
+        if !check.allows(first) { return Err(local_refusal()); }
     }
     ordered.retain(|a| quiet.allows(a.ip()));
     if ordered.is_empty() { return Err(local_refusal()); }
     Ok(ordered)
+}
+
+/// How long the address of a question may take to accept a connection.
+const PROBE_LIMIT: Duration = Duration::from_millis(1500);
+
+/// Does somebody accept connections at one of `addrs` (of one host, checked,
+/// and all of one address space)? Nothing is sent, and the connection closes
+/// at once: the request makes its own if the user allows it. No means refused,
+/// too late, or no turn for this page: they are told apart by nobody.
+pub(crate) fn somebody_serves(host: &str, addrs: &[SocketAddr], check: &Check) -> bool {
+    let addrs = &addrs[..addrs.len().min(MAX_ADDRESSES)];
+    let Some(turn) = addrs.first().and_then(|first| check.probe(*first)) else { return false };
+    // (The user answered another request while this one waited.)
+    if !check.asks_about(addrs[0].ip()) { return true; }
+    let page = check.clone();
+    let found = race(addrs, attempts(), host, ATTEMPT_DELAY, PROBE_LIMIT, PROBE_LIMIT, move |addr, limit| {
+        if page.gone() { return Err(io::ErrorKind::ConnectionAborted.into()); }
+        let made = TcpStream::connect_timeout(&addr, limit)?;
+        // A free port of this device may be given to the connection itself.
+        if made.local_addr()? == made.peer_addr()? { return Err(io::ErrorKind::ConnectionRefused.into()); }
+        Ok(())
+    });
+    drop(turn);
+    found.is_ok()
+}
+
+/// The same for a stored answer that came from `peer`: would the user be asked
+/// about it with nobody there?
+pub(crate) fn asks_for_nobody(url: &crate::Url, peer: Peer, check: &Check) -> bool {
+    let Peer::Address(ip) = peer else { return false };
+    let port = url.port.or(url.default_port()).unwrap_or(80);
+    check.asks_about(peer) && !somebody_serves(&url.host, &[SocketAddr::new(ip, port)], check)
 }
 
 /// [`tcp_connect`], only to addresses `access` allows. The check is made on
@@ -275,7 +314,7 @@ fn tcp_connect_with(state: &State, host: &str, port: u16, timeout: Duration, acc
     // Here, on the caller's thread: the threads of the race only connect.
     check_direct_network()?;
     let ordered = attempt_order(host, resolve_in(state, host, port)?, access)?;
-    let mut ordered = permitted_targets(ordered, check)?;
+    let mut ordered = permitted_targets(host, ordered, check)?;
     ordered.truncate(MAX_ADDRESSES);
     let per_try = if ordered.len() > 1 { timeout.min(Duration::from_secs(4)).max(Duration::from_millis(500)) } else { timeout };
     let verify = check.cloned().map(Check::quiet);
@@ -945,7 +984,7 @@ mod tests {
 
     #[test]
     fn local_permission_filters_each_racing_address_before_dial() {
-        use crate::local_network::{AddressSpace, LocalNetwork};
+        use crate::local_network::LocalNetwork;
         use crate::{Initiator, Url};
         let page = Url::parse_absolute("https://page.test/").unwrap();
         let authority = LocalNetwork::default();
@@ -954,12 +993,12 @@ mod tests {
         let public = "192.0.2.8:443".parse().unwrap();
         let local = "10.0.0.1:443".parse().unwrap();
         let device = "[::ffff:127.0.0.1]:443".parse().unwrap();
-        assert_eq!(permitted_targets(vec![local, public, device], Some(&check)).unwrap(), vec![public]);
-        let error = permitted_targets(vec![device, local], Some(&check)).unwrap_err();
+        assert_eq!(permitted_targets("h", vec![local, public, device], Some(&check)).unwrap(), vec![public]);
+        let error = permitted_targets("h", vec![device, local], Some(&check)).unwrap_err();
         assert_eq!(refusal(&error).as_deref(), Some(crate::local_network::DENIED));
         let user = authority.request(&Initiator::Browser, true, None).expecting(Some(AddressSpace::Local));
-        assert_eq!(permitted_targets(vec![device, public, local], Some(&user)).unwrap(), vec![local]);
-        assert!(permitted_targets(vec![public], Some(&user)).is_err());
+        assert_eq!(permitted_targets("h", vec![device, public, local], Some(&user)).unwrap(), vec![local]);
+        assert!(permitted_targets("h", vec![public], Some(&user)).is_err());
     }
 
     #[test]

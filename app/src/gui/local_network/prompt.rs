@@ -45,12 +45,16 @@ struct Asker {
     epoch: u64,
     decisions: Arc<Decisions>,
     sink: Sink,
+    private: bool,
 }
 
 impl Permission for Asker {
     fn decision(&self, origin: &str, space: AddressSpace) -> Option<bool> {
         self.decisions.get(origin, space).or_else(|| self.decisions.is_silent(origin).then_some(false))
     }
+
+    /// From a private window nothing connects before the user says so.
+    fn may_probe(&self) -> bool { !self.private }
 
     fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool {
         if space == AddressSpace::Public || origin_url(origin).is_none() || scope.is_cancelled() {
@@ -124,7 +128,7 @@ fn layout(area: Rect, scale: f32, touch: bool) -> Layout {
 impl App {
     pub(in crate::gui) fn network_for_tab(&self, tab: u64, epoch: u64) -> LocalNetwork {
         LocalNetwork::new(Arc::new(Asker {
-            tab, epoch, decisions: self.network_permissions.clone(), sink: self.sink.clone(),
+            tab, epoch, decisions: self.network_permissions.clone(), sink: self.sink.clone(), private: self.options.private,
         }))
     }
 

@@ -4,10 +4,11 @@
 
 use crate::client::CancelToken;
 use crate::{Initiator, Url};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 /// The peer that supplied the response determines its address space.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -195,6 +196,59 @@ pub trait Permission: Send + Sync {
     /// Speculation and retries after a grant can only consult existing
     /// decisions. The implementation must fail closed on cancellation.
     fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool;
+
+    /// May a bare connection find out, before the user is asked, whether
+    /// somebody serves there at all? Many pages look for an app that few have.
+    fn may_probe(&self) -> bool { true }
+}
+
+/// Of one page, frames included: how many addresses it may look for with a
+/// question ahead, and how many connections do so at once.
+const MOST_PROBED: usize = 32;
+const PROBES_AT_ONCE: usize = 2;
+/// Of the whole browser, and how long one waits for its turn.
+const ALL_PROBES_AT_ONCE: usize = 8;
+const PROBE_TURN: Duration = Duration::from_secs(5);
+
+/// The connections that only find out whether somebody serves at an address.
+/// With no bounds a page could learn from them who is on the network.
+#[derive(Default)]
+struct Probes(Mutex<(usize, BTreeSet<SocketAddr>)>);
+
+/// (Held while any [`Probes`] change.)
+static ALL_PROBES: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+pub(crate) struct Probe(Arc<Probes>);
+
+impl Probes {
+    fn claim(self: &Arc<Self>, target: SocketAddr, gone: impl Fn() -> bool) -> Option<Probe> {
+        let end = Instant::now() + PROBE_TURN;
+        let mut all = ALL_PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if gone() || Instant::now() >= end { return None; }
+            {
+                let mut own = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                let (running, targets) = &mut *own;
+                if targets.len() >= MOST_PROBED && !targets.contains(&target) { return None; }
+                if *running < PROBES_AT_ONCE && *all < ALL_PROBES_AT_ONCE {
+                    targets.insert(target);
+                    *running += 1;
+                    *all += 1;
+                    return Some(Probe(self.clone()));
+                }
+            }
+            all = ALL_PROBES.1.wait_timeout(all, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let mut all = ALL_PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
+        *all -= 1;
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).0 -= 1;
+        ALL_PROBES.1.notify_all();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +294,9 @@ pub struct LocalNetwork {
     /// responses: where those came from. An origin seen in two spaces has the
     /// most public one. The next document starts with none.
     frames: Arc<Mutex<BTreeMap<String, AddressSpace>>>,
+    /// Shared by a page and its frames; the next page starts with none.
+    probes: Arc<Probes>,
+    framed: bool,
 }
 
 /// More scripts (or origins of frames) than this from one tab, and none of
@@ -286,6 +343,8 @@ impl LocalNetwork {
             workers: Arc::default(),
             // (A frame of this document may be the one that asks for it.)
             frames: Arc::new(Mutex::new(self.frames.lock().unwrap_or_else(|e| e.into_inner()).clone())),
+            probes: self.probes.clone(),
+            framed: true,
         }
     }
 
@@ -303,6 +362,7 @@ impl LocalNetwork {
     }
 
     fn replace(&self, document: Option<Arc<Document>>) {
+        if !self.framed { self.probes.0.lock().unwrap_or_else(|e| e.into_inner()).1.clear(); }
         self.frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.document.write().unwrap_or_else(|e| e.into_inner()) = document;
     }
@@ -477,6 +537,7 @@ impl LocalNetwork {
             scope,
             may_prompt: true,
             expected: None,
+            probes: self.probes.clone(),
         }
     }
 }
@@ -500,9 +561,18 @@ pub(crate) struct Check {
     scope: PermissionScope,
     may_prompt: bool,
     expected: Option<AddressSpace>,
+    probes: Arc<Probes>,
 }
 
 pub(crate) const DENIED: &str = "Local network access denied";
+/// Nobody serves at the address the user would have been asked about.
+pub(crate) const NOBODY: &str = "connection refused";
+
+/// A filtering resolver answers with "no address" for the hosts it blocks.
+/// Nobody serves there: that is no question.
+fn nowhere(peer: Peer) -> bool {
+    matches!(peer, Peer::Address(ip) if ip.to_canonical().is_unspecified())
+}
 
 impl Check {
     pub(crate) fn quiet(mut self) -> Self {
@@ -549,15 +619,36 @@ impl Check {
             Source::Unknown => false,
             Source::Web(doc) => {
                 let allowed = if space == AddressSpace::Local { doc.local } else { doc.loopback };
-                // A filtering resolver answers with "no address" for the hosts
-                // it blocks. Nobody serves there: that is no question.
-                let nowhere = matches!(peer, Peer::Address(ip) if ip.to_canonical().is_unspecified());
-                let may_prompt = self.may_prompt && !nowhere && !doc.has_put_off(space);
+                let may_prompt = self.may_prompt && !nowhere(peer) && !doc.has_put_off(space);
                 allowed && self.permission.as_ref().is_some_and(|p| {
                     p.allows(&doc.origin, space, may_prompt, &self.scope)
                 }) && !self.scope.is_cancelled()
             }
         }
+    }
+
+    /// Whether `allows` would put a question to the user, one that waits for
+    /// somebody to serve at the address.
+    pub(crate) fn asks_about(&self, peer: impl Into<Peer>) -> bool {
+        let peer = peer.into();
+        let Source::Web(doc) = &self.source else { return false };
+        let space = peer.space();
+        let eligible = match space {
+            AddressSpace::Public => false,
+            AddressSpace::Local => doc.local,
+            AddressSpace::Loopback => doc.loopback,
+        };
+        eligible && self.may_prompt && self.matches(peer) && !self.gone() && !nowhere(peer) && !doc.has_put_off(space)
+            && self.permission.as_ref().is_some_and(|p| p.may_probe() && p.decision(&doc.origin, space).is_none())
+    }
+
+    pub(crate) fn gone(&self) -> bool {
+        self.scope.is_cancelled()
+    }
+
+    /// A turn to look for somebody at `target`, while the page is there.
+    pub(crate) fn probe(&self, target: SocketAddr) -> Option<Probe> {
+        self.probes.claim(target, || self.gone())
     }
 
     /// An address typed into the browser authorizes the initial load.
