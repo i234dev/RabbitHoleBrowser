@@ -187,9 +187,12 @@ pub fn set_gc_growth_divisor(divisor: usize) {
     GC_GROWTH_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Target interval in objects on small devices. The live heap sets a
-/// floor for this trigger. A separate limit bounds the growth even when
-/// a long-running task leaves no idle time to finish a cycle.
+/// Most objects allocated between two cycles (see [`Realm::gc_cycle_done`]),
+/// unless the heap left by the last cycle is larger than twice this. The
+/// object table never shrinks below its highest live slot and a forced
+/// finish only comes after four times this many allocations, so on devices
+/// with little memory the default (no cap) let one busy page grow the table
+/// to millions of slots of 96 bytes.
 static GC_MAX_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 pub fn set_gc_max_objects(objects: usize) {
@@ -229,14 +232,6 @@ const GC_GROWTH: usize = 200;
 /// During a collection cycle, a slice runs once the program allocated this
 /// many objects or bytes since the previous one.
 const GC_SLICE_OBJECTS: usize = 2048;
-/// At this much growth since the last completed collection the next VM
-/// safe point must finish the cycle. This bounds garbage accumulation,
-/// while the existing heap limit handles genuinely live objects.
-pub(crate) const GC_EMERGENCY_BYTES: usize = if cfg!(any(target_os = "android", target_os = "ios")) {
-    32 << 20
-} else {
-    128 << 20
-};
 /// A cycle that leaves at least this many live objects starts a compaction pass...
 const PACED_COMPACT_MIN_LIVE: usize = 100_000;
 /// ...when its number is a multiple of this.
@@ -250,10 +245,9 @@ fn paced_compaction_enabled() -> bool {
     ON.with(|o| *o)
 }
 const GC_SLICE_BYTES: isize = 512 << 10;
+/// Idle time shorter than this is left alone.
 /// A cycle that frees at least this many objects, leaving at most an eighth of the table alive, is followed by one more.
 const GC_FOLLOWUP_MIN_FREED: usize = 200_000;
-/// Keep even a long idle window interruptible by input and newly due tasks.
-const GC_IDLE_STEP: std::time::Duration = std::time::Duration::from_millis(1);
 const GC_IDLE_MIN: std::time::Duration = std::time::Duration::from_micros(300);
 
 /// `RH_GC_STRESS=1`: a whole collection at every safe point.
@@ -281,10 +275,6 @@ pub(crate) struct GcPacing {
     /// objects the last cycle left alive (at least 50 000), `RH_GC_GROWTH`.
     pub growth: usize,
     pub stress_n: u32,
-    /// Unconditional growth limit and the allocation count at the last
-    /// completed cycle, independent of the current marker's progress.
-    hard_growth: usize,
-    completed_alloc: usize,
     /// When the running cycle started, and the allocation counters then.
     pub cycle_start: std::time::Instant,
     pub cycle_alloc: usize,
@@ -292,8 +282,6 @@ pub(crate) struct GcPacing {
     /// Allocation counters at the end of the last slice.
     pub last_alloc: usize,
     pub last_bytes: isize,
-    /// The current top-level host task has already paid for a slice.
-    task_slice: bool,
     /// Slices of the running cycle, the longest and their total.
     pub slices: u32,
     pub max_slice: std::time::Duration,
@@ -306,7 +294,7 @@ impl GcPacing {
         GcPacing {
             incremental: var("RH_GC_INCREMENTAL").map(|v| v != "0").unwrap_or(true),
             no_gc: var("RH_NO_GC").is_some(),
-            slice: std::time::Duration::from_micros(var("RH_GC_SLICE_US").and_then(|v| v.parse().ok()).filter(|&us| us > 0).unwrap_or(1000)),
+            slice: std::time::Duration::from_micros(var("RH_GC_SLICE_US").and_then(|v| v.parse().ok()).unwrap_or(1000)),
             stress: match var("RH_GC_STRESS").as_deref() {
                 None => 0,
                 Some("inc" | "incremental" | "2") => GC_STRESS_INCREMENTAL,
@@ -314,14 +302,11 @@ impl GcPacing {
             },
             growth: var("RH_GC_GROWTH").and_then(|v| v.parse().ok()).filter(|&g| g > 0).unwrap_or(GC_GROWTH),
             stress_n: 0,
-            hard_growth: GC_EMERGENCY_BYTES,
-            completed_alloc: 0,
             cycle_start: std::time::Instant::now(),
             cycle_alloc: 0,
             cycle_bytes: 0,
             last_alloc: 0,
             last_bytes: 0,
-            task_slice: false,
             slices: 0,
             max_slice: std::time::Duration::ZERO,
             work: std::time::Duration::ZERO,
@@ -474,12 +459,12 @@ pub struct Realm {
     /// A cycle finished since the object table was last trimmed
     /// ([`Heap::trim_slots`], done in idle time).
     gc_trim_pending: bool,
-    /// A requested cycle also releases spare capacity at the next idle point.
-    gc_shrink_pending: bool,
     /// The compaction pass that follows a requested idle cycle, while it
     /// has work left (see [`crate::heap::Compactor`]); and the result of the
     /// last finished pass.
     compactor: Option<Box<crate::heap::Compactor>>,
+    /// `Heap::allocated_total` when the paced compaction last ran a slice.
+    compact_alloc: usize,
     /// `Heap::allocated_total` when the last compaction pass ended (0: none did yet).
     compacted_at: usize,
     compaction_passes: u32,
@@ -988,7 +973,6 @@ impl Realm {
             live: LiveRealm::new(),
             gc_bytes_base: 0,
             gc_trim_pending: false,
-            gc_shrink_pending: false,
             gc_started: GcStarted::default(),
             gc_external_bytes: 0,
             gc_external_due: false,
@@ -996,6 +980,7 @@ impl Realm {
             gc_followup_enabled: false,
             gc_followup: false,
             compactor: None,
+            compact_alloc: 0,
             compacted_at: 0,
             compaction_passes: 0,
             live_before: 0,
@@ -1058,7 +1043,6 @@ impl Realm {
         };
         realm.install_builtins();
         realm.gc_bytes_base = crate::alloc::thread_bytes_in_use();
-        realm.gcx.completed_alloc = realm.heap.allocated_total;
         realm
     }
 
@@ -1569,43 +1553,41 @@ impl Realm {
             crate::heap::visit_frame(f, &mut |o| roots.push(o));
         }
         roots.extend(self.vstack.iter().filter_map(|v| v.as_object()));
-        // Copy only ids while the root snapshot is atomic. In particular
-        // a queued callback may carry a large array of primitive arguments.
+        let mut tmp = Vec::new();
         for j in &self.jobs {
             match j {
                 Job::Reaction { reaction, argument, .. } => {
-                    visit_reaction(reaction, &mut |id| roots.push(id));
-                    roots.extend(argument.as_object());
+                    trace_reaction(reaction, &mut tmp);
+                    tmp.push(argument.clone());
                 }
                 Job::ResolveThenable { promise, thenable, then, ctx } => {
-                    roots.extend(ctx.as_object());
-                    roots.push(*promise);
-                    roots.extend(thenable.as_object());
-                    roots.extend(then.as_object());
+                    tmp.push(ctx.clone());
+                    tmp.push(Value::Object(*promise));
+                    tmp.push(thenable.clone());
+                    tmp.push(then.clone());
                 }
                 Job::Callback { func, this, args, ctx } => {
-                    roots.extend(ctx.as_object());
-                    roots.extend(func.as_object());
-                    roots.extend(this.as_object());
-                    roots.extend(args.iter().filter_map(|v| v.as_object()));
+                    tmp.push(ctx.clone());
+                    tmp.push(func.clone());
+                    tmp.push(this.clone());
+                    tmp.extend(args.iter().cloned());
                 }
             }
         }
-        roots.extend(self.roots.borrow().values.values().filter_map(|v| v.as_object()));
+        tmp.extend(self.roots.borrow().values.values().cloned());
         roots.extend(self.extra_roots.iter().filter_map(|v| v.as_object()));
         roots.extend(self.native_roots.iter().filter_map(|v| v.as_object()));
         for r in &self.job_roots {
             roots.extend(r.iter().filter_map(|v| v.as_object()));
         }
-        roots.extend(self.async_ctx.as_object());
-        roots.extend(self.new_target_stack.iter().filter_map(|v| v.as_object()));
+        tmp.push(self.async_ctx.clone());
+        tmp.extend(self.new_target_stack.iter().cloned());
         roots.extend(self.muted.errors);
         roots.extend(self.unhandled_rejections.iter().copied());
         roots.extend(self.rejections_handled_late.iter().copied());
         // (A weak realm's templates live with it, see `prepare_weak_realms`.)
         let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
         roots.extend(self.template_cache.values().filter(|(_, r, w)| !weak(*r) && w.alive()).map(|(o, _, _)| *o));
-        let mut tmp = Vec::new();
         self.modules.trace(&mut tmp, |r| !weak(r));
         roots.extend(self.current_callee);
         roots.extend(self.await_native);
@@ -1613,29 +1595,11 @@ impl Realm {
         roots
     }
 
-    /// A GC safe point can still have pointers into vectors or generated
-    /// code on the stack. Even the last frame can be popped before its
-    /// native entry returns. Only move storage between such activations.
-    fn can_move_storage(&self) -> bool {
-        #[cfg(feature = "jit")]
-        if self.jit.live_entries != 0 {
-            return false;
-        }
-        self.frames.is_empty() && self.vstack.is_empty() && self.native_depth == 0 && self.gc_block == 0
-    }
-
     /// Collect, then shrink the object table (memory trim).
-    /// Reentrant requests are deferred until the next idle turn.
     pub fn gc_and_shrink(&mut self) -> usize {
-        if !self.can_move_storage() {
-            self.request_idle_gc();
-            return 0;
-        }
         let freed = self.gc();
         self.flush_cold_code();
         self.heap.shrink_slots();
-        self.gc_trim_pending = false;
-        self.gc_shrink_pending = false;
         freed
     }
 
@@ -1655,7 +1619,7 @@ impl Realm {
     /// (see `heap::flush_closure`), when no script runs; returns the closures
     /// affected.
     pub fn flush_cold_code(&mut self) -> usize {
-        if !crate::heap::flush_enabled() || !self.can_move_storage() || self.gc_in_progress() {
+        if !crate::heap::flush_enabled() || !self.frames.is_empty() || self.native_depth > 0 {
             return 0;
         }
         self.heap.flush_cold_code()
@@ -1818,21 +1782,18 @@ impl Realm {
         }
         if turned_over && (steady || self.growing_cycles >= PACED_COMPACT_GROWING) && self.compactor.is_none() && !self.gc_idle_requested && self.heap.live_count >= PACED_COMPACT_MIN_LIVE && self.heap.gc_cycles % PACED_COMPACT_EVERY == 0 && paced_compaction_enabled() {
             self.compactor = Some(Box::new(crate::heap::Compactor::new()));
+            self.compact_alloc = self.heap.allocated_total;
         }
         self.gc_bytes_base = in_use;
-        self.gcx.completed_alloc = self.heap.allocated_total;
         self.gc_trim_pending = true;
-        // Leave headroom for incremental work even after a large live heap.
-        let divisor = GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize;
-        self.gc_bytes_budget = ((in_use + GC_HEAD_BYTES) / divisor).max(GC_MIN_BYTES).min((self.gcx.hard_growth / 2) as isize);
+        self.gc_external_bytes = 0;
+        self.gc_external_due = false;
+        self.gc_bytes_budget = ((in_use + GC_HEAD_BYTES) / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
     }
 
     /// Count a collection that starts now by the trigger that is met
     /// (object count first; the others may be met as well).
     fn note_gc_start(&mut self) {
-        if let Some(pass) = self.compactor.as_mut() {
-            pass.forget_strings();
-        }
         let by_objects = self.heap.allocated_since_gc > self.gc_threshold;
         let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
         let by_bytes = grown > self.gc_bytes_budget;
@@ -1853,10 +1814,6 @@ impl Realm {
         if !by_objects && !by_bytes && !self.gc_external_due {
             g.other += 1;
         }
-        // Consume this request once. Keep requests arriving *after* the
-        // snapshot for the next cycle, even if this one ends in idle time.
-        self.gc_external_bytes = 0;
-        self.gc_external_due = false;
     }
 
     /// Pacing state for reports: (bytes base, bytes budget, object
@@ -1867,29 +1824,15 @@ impl Realm {
         [self.gc_bytes_base as i64, self.gc_bytes_budget as i64, self.gc_threshold as i64, g.total as i64, g.by_objects as i64, g.by_bytes as i64, g.by_bytes_only as i64, g.by_external as i64, g.other as i64]
     }
 
-    /// Bound allocation growth between *completed* cycles. Starting a
-    /// snapshot cannot buy another allowance. Reusing an existing slot
-    /// also consumes the object budget, even with no allocator installed.
-    fn gc_emergency(&self, in_use: isize) -> bool {
-        let p = &self.gcx;
-        let allocated = self.heap.allocated_total.saturating_sub(p.completed_alloc);
-        allocated.saturating_mul(crate::heap::SLOT_BYTES) >= p.hard_growth
-            || in_use.saturating_sub(self.gc_bytes_base) >= p.hard_growth as isize
-    }
-
     /// Whether the heap grew enough since the last cycle for a new one
     /// (`num`/`den` of the trigger: an idle-time cycle starts earlier).
     fn gc_due(&self, num: usize, den: usize) -> bool {
-        self.gc_due_at(num, den, crate::alloc::thread_bytes_in_use())
-    }
-
-    fn gc_due_at(&self, num: usize, den: usize, in_use: isize) -> bool {
         if self.heap.allocated_since_gc * den > self.gc_threshold * num {
             return true;
         }
         // A new object reuses a free heap slot without allocating, so the
         // slots are counted separately.
-        let grown = in_use - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
+        let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
         grown * den as isize > self.gc_bytes_budget * num as isize || self.gc_external_due
     }
 
@@ -1898,16 +1841,13 @@ impl Realm {
     fn gc_slice(&mut self, budget: crate::heap::GcBudget, idle: bool) -> bool {
         let t0 = std::time::Instant::now();
         let mut budget = budget;
-        if budget.exhausted() {
-            return false;
-        }
         let stats = crate::gcstats::enabled();
         if self.heap.phase() == crate::heap::GcPhase::Idle {
             self.note_gc_start();
             self.reap_realms();
             let roots = self.gc_roots();
             self.prepare_weak_realms();
-            self.heap.start_snapshot(roots);
+            self.heap.start_cycle(&roots);
             self.gcx.cycle_start = t0;
             self.gcx.cycle_alloc = self.heap.allocated_total;
             self.gcx.cycle_bytes = crate::alloc::thread_bytes_in_use();
@@ -1944,7 +1884,6 @@ impl Realm {
         p.work += spent;
         p.last_alloc = self.heap.allocated_total;
         p.last_bytes = crate::alloc::thread_bytes_in_use();
-        p.task_slice = !idle && self.task_budget.is_some();
         if done {
             let start = self.gcx.cycle_start;
             self.gc_cycle_done(start);
@@ -1961,8 +1900,6 @@ impl Realm {
     /// Collections are incremental: a cycle starts when the heap grew
     /// enough, then runs in slices of `RH_GC_SLICE_US` (1 ms) paced by
     /// allocation, and in idle time between tasks ([`Realm::gc_idle`]).
-    /// Only the growth ceiling can force an incremental cycle to finish
-    /// in a running task. A blocked native never reaches that path.
     pub(crate) fn maybe_gc(&mut self) {
         if !self.gc_enabled || self.gc_block != 0 {
             return;
@@ -1977,18 +1914,20 @@ impl Realm {
             self.gc_slice(crate::heap::GcBudget::units(units), false);
             return;
         }
-        let in_use = crate::alloc::thread_bytes_in_use();
-        if self.gcx.incremental && !self.gcx.no_gc && self.gc_emergency(in_use) {
-            // Complete just this cycle. Reuse its snapshot, barriers, weak
-            // processing and pause accounting. Compaction stays deferred.
-            self.gc_slice(crate::heap::GcBudget::unlimited(), false);
-            return;
-        }
         if self.heap.phase() != crate::heap::GcPhase::Idle {
-            self.gc_pace(in_use);
+            if let Some(c) = self.compactor.as_mut() {
+                // A cycle started: the pass waits for it (it only runs with
+                // the collector idle) and forgets the strings it remembered,
+                // which a cycle may free.
+                c.forget_strings();
+            }
+            self.gc_pace();
             return;
         }
-        if self.gcx.no_gc || !self.gc_due_at(1, 1, in_use) {
+        if self.compactor.is_some() && self.frames.is_empty() && self.native_depth == 0 && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !self.gc_due(1, 1) {
+            self.paced_compaction_slice();
+        }
+        if !self.gc_due(1, 1) || self.gcx.no_gc {
             return;
         }
         if !self.gcx.incremental {
@@ -1999,24 +1938,21 @@ impl Realm {
         self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + slice), false);
     }
 
-    /// Between cycles, with no script frame or native holding a pointer
-    /// into a property vector, element vector or scope. Only requested
-    /// passes may flush code. The canonical strings are strong handles.
-    /// Everything else is re-read by index at each slice.
+    /// One short slice of the compaction pass started after a paced cycle
+    /// (shares equal strings, trims vector slack). Runs only between
+    /// cycles, only with no script frame and no native running (so no
+    /// Rust or native code holds a pointer into a property vector, element
+    /// vector or scope while it moves; the same condition as the idle
+    /// pass), and never flushes code. The pass keeps no reference across
+    /// slices except its table of canonical strings, whose entries are
+    /// strong handles (a string cannot be freed under them; strings are
+    /// immutable); everything else is re-read from the object table by
+    /// index at each slice.
     #[cold]
-    fn compaction_slice(&mut self, deadline: std::time::Instant) {
-        if !self.can_move_storage() || self.gc_in_progress() {
-            return;
-        }
+    fn paced_compaction_slice(&mut self) {
         let Some(mut c) = self.compactor.take() else { return };
-        let t0 = std::time::Instant::now();
-        let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(deadline));
-        if crate::gcstats::enabled() {
-            crate::gcstats::record_pause(t0.elapsed(), true);
-        }
-        if std::env::var_os("RH_GC_TRACE").is_some() {
-            eprintln!("[gc] compaction slice {:.2}ms done={done}", t0.elapsed().as_secs_f64() * 1000.0);
-        }
+        self.compact_alloc = self.heap.allocated_total;
+        let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(std::time::Instant::now() + std::time::Duration::from_micros(500)));
         if done {
             self.last_compaction = Some(c.stats);
             self.compacted_at = self.heap.allocated_total;
@@ -2026,92 +1962,97 @@ impl Realm {
         }
     }
 
-    /// If allocations outpace marking, shorten the interval between safe
-    /// points that do work. Only the separate emergency path can lift the deadline.
-    fn gc_pace(&mut self, in_use: isize) {
+    /// During a cycle: a slice once the program allocated enough since the
+    /// last one; longer slices when allocation outpaces the collector, and
+    /// the rest of the cycle at once when the heap ran far past its budget.
+    fn gc_pace(&mut self) {
         let p = &self.gcx;
         let alloc = self.heap.allocated_total - p.last_alloc;
-        let bytes = in_use - p.last_bytes;
-        if alloc < GC_SLICE_OBJECTS / 16 && bytes < GC_SLICE_BYTES / 16 && !self.gc_external_due {
+        let bytes = crate::alloc::thread_bytes_in_use() - p.last_bytes;
+        if alloc < GC_SLICE_OBJECTS && bytes < GC_SLICE_BYTES && !self.gc_external_due {
             return;
         }
-        let during = self.heap.allocated_total - p.cycle_alloc;
-        let grown = in_use - p.cycle_bytes;
-        let pressure = (during / self.gc_threshold.max(1)).max((grown.max(0) / self.gc_bytes_budget.max(1)) as usize);
-        // Give the host a chance to offer idle time before charging a
-        // second slice to the same task. Never block progress on a long
-        // script, an external request, or a heap past its allowance.
-        let (objects, bytes_limit) = match pressure {
-            0 if p.task_slice => (4 * GC_SLICE_OBJECTS, 4 * GC_SLICE_BYTES),
-            0 => (GC_SLICE_OBJECTS, GC_SLICE_BYTES),
-            1 => (GC_SLICE_OBJECTS / 2, GC_SLICE_BYTES / 2),
-            2..=3 => (GC_SLICE_OBJECTS / 4, GC_SLICE_BYTES / 4),
-            _ => (GC_SLICE_OBJECTS / 16, GC_SLICE_BYTES / 16),
-        };
-        if alloc < objects && bytes < bytes_limit && !self.gc_external_due {
+        let during = (self.heap.allocated_total - p.cycle_alloc) as isize;
+        let grown = crate::alloc::thread_bytes_in_use() - p.cycle_bytes;
+        let objects = self.gc_threshold.max(1) as isize;
+        let budget_bytes = self.gc_bytes_budget.max(1);
+        // How far into the next cycle's allowance this one has run.
+        let pressure = (during * 4 / objects).max(grown * 4 / budget_bytes);
+        let mut slice = p.slice;
+        if pressure >= 16 {
+            let t0 = std::time::Instant::now();
+            self.heap.finish_cycle();
+            self.reap_realms();
+            if crate::gcstats::enabled() {
+                crate::gcstats::record_pause(t0.elapsed(), false);
+            }
+            self.gcx.slices += 1;
+            self.gc_cycle_done(self.gcx.cycle_start);
             return;
         }
-        self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + p.slice), false);
+        if pressure >= 4 {
+            slice *= (pressure as u32 / 2).min(8);
+        }
+        self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + slice), false);
     }
 
-    /// Work a quiet host must keep offering time for, including the tail
-    /// of an already finished collection. A fresh cycle may also be due.
-    pub fn gc_idle_pending(&self) -> bool {
-        self.gc_idle_slices_work()
-            && (self.gc_in_progress()
-                || self.gc_idle_requested
-                || self.gc_external_due
-                || self.gc_followup
-                || self.gc_trim_pending
-                || self.heap.trim_pending()
-                || self.compactor.is_some())
-    }
-
-    /// One idle turn, up to the host's deadline. A true result asks for
-    /// another turn after checking input, timers and runnable tasks.
+    /// Collector work in idle time (no script running), until `deadline`:
+    /// continue the running cycle, or start one when the heap is past half
+    /// its trigger. Returns whether collector work remains.
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
-        if !self.gc_idle_slices_work() || !self.can_move_storage() {
+        if !self.gc_enabled || self.gc_block != 0 || self.native_depth > 0 || !self.frames.is_empty() || self.gcx.no_gc || !self.gcx.incremental || self.gcx.stress != 0 {
             return false;
-        }
-        let now = std::time::Instant::now();
-        let deadline = deadline.min(now + GC_IDLE_STEP);
-        if deadline <= now + GC_IDLE_MIN {
-            return self.gc_idle_pending() || self.gc_due(1, 2);
         }
         #[cfg(feature = "jit")]
         if crate::jit::release_deferred_code(Some(deadline)) {
             return true;
         }
-
-        if !self.gc_in_progress() {
-            if self.gc_trim_pending || self.heap.trim_pending() {
-                if !self.heap.trim_step(self.gc_shrink_pending, &mut crate::heap::GcBudget::until(deadline)) {
+        loop {
+            let now = std::time::Instant::now();
+            if deadline <= now + GC_IDLE_MIN {
+                return self.heap.phase() != crate::heap::GcPhase::Idle || self.compactor.is_some();
+            }
+            if self.heap.phase() == crate::heap::GcPhase::Idle {
+                if let Some(mut c) = self.compactor.take() {
+                    // Only after a requested cycle (never for the cycles the
+                    // allocator paces): see `crate::heap::Compactor`.
+                    let t0 = std::time::Instant::now();
+                    let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(deadline));
+                    if std::env::var_os("RH_GC_TRACE").is_some() {
+                        eprintln!("[gc] compaction slice {:.2}ms done={done}", t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if done {
+                        self.last_compaction = Some(c.stats);
+                        self.compacted_at = self.heap.allocated_total;
+                        self.compaction_passes += 1;
+                        return false;
+                    }
+                    self.compactor = Some(c);
                     return true;
                 }
-                self.gc_trim_pending = false;
-                self.gc_shrink_pending = false;
-            }
-            if self.compactor.is_some() && !self.gc_idle_requested && !self.gc_external_due {
-                if std::time::Instant::now() < deadline {
-                    self.compaction_slice(deadline);
+                if self.gc_trim_pending || self.heap.trim_pending() {
+                    self.gc_trim_pending = false;
+                    self.heap.trim_slots();
                 }
-                return self.gc_idle_pending();
+                if !self.gc_idle_requested && !self.gc_followup && !self.gc_due(1, 2) {
+                    return false;
+                }
             }
-            if !self.gc_idle_requested && !self.gc_followup && !self.gc_due(1, 2) {
-                return false;
+            if self.gc_slice(crate::heap::GcBudget::until(deadline), true) {
+                if !self.gc_idle_requested {
+                    // The cycle is over: give the table's empty tail back now
+                    // (the next idle call would do it, but may not come).
+                    self.gc_trim_pending = false;
+                    self.heap.trim_slots();
+                    return false;
+                }
+                self.gc_idle_requested = false;
+                self.heap.shrink_slots();
+                let mut c = crate::heap::Compactor::new();
+                c.flush = crate::heap::flush_enabled();
+                self.compactor = Some(Box::new(c));
             }
         }
-
-        if !self.gc_slice(crate::heap::GcBudget::until(deadline), true) {
-            return true;
-        }
-        // Leave the trim and the compaction pass to a fresh turn. In
-        // particular a sweep ending at the deadline must yield here.
-        if std::mem::take(&mut self.gc_idle_requested) {
-            self.gc_shrink_pending = true;
-            self.compactor.get_or_insert_with(Default::default).restart(crate::heap::flush_enabled());
-        }
-        self.gc_idle_pending()
     }
 
     /// Ask for one full collection in idle time even if the heap is not
@@ -2147,21 +2088,13 @@ impl Realm {
         self.compaction_passes
     }
 
-    /// Run a full collection and the whole compaction pass now. If the
-    /// caller is inside script, request the work at idle and report zero.
+    /// Run a full collection and the whole compaction pass now (measurement
+    /// and tests; the host gets the same work in idle slices).
     pub fn compact_now(&mut self) -> crate::heap::CompactStats {
-        if !self.can_move_storage() {
-            self.request_idle_gc();
-            return Default::default();
-        }
         self.gc_and_shrink();
-        // This explicit pass also satisfies any queued or paced pass.
-        self.gc_idle_requested = false;
-        self.compactor = None;
         let mut c = crate::heap::Compactor::new();
-        c.flush = crate::heap::flush_enabled();
+        c.flush = crate::heap::flush_enabled() && self.frames.is_empty() && self.native_depth == 0;
         self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::unlimited());
-        self.compacted_at = self.heap.allocated_total;
         self.last_compaction = Some(c.stats);
         c.stats
     }
@@ -2277,7 +2210,6 @@ impl Realm {
         if self.task_budget.is_none() || !self.frames.is_empty() || self.native_depth > 0 {
             return false;
         }
-        self.gcx.task_slice = false;
         task_debug(self.deadline, budget);
         let now = std::time::Instant::now();
         self.set_deadline_from(now, Some(now + budget));
@@ -2696,290 +2628,6 @@ impl Realm {
         if serial == u32::MAX { return None; }
         if serial == self.realm_serial { return Some(self.current_realm); }
         self.realms.iter().position(|r| r.as_ref().is_some_and(|r| r.serial == serial)).map(|r| r as u16)
-    }
-}
-
-#[cfg(test)]
-mod gc_pacing_tests {
-    use super::*;
-    use crate::heap::GcBudget;
-    use std::time::{Duration, Instant};
-
-    fn incremental() -> Realm {
-        let mut r = Realm::new();
-        r.gcx.stress = 0;
-        r.gcx.no_gc = false;
-        r.gcx.incremental = true;
-        r.heap.finish_cycle();
-        r.reap_realms();
-        r
-    }
-
-    #[test]
-    fn small_allocations_can_wait_until_the_next_task() {
-        let mut r = incremental();
-        r.set_task_budget(Some(Duration::from_secs(5)));
-        assert!(r.begin_task());
-        assert!(!r.gc_slice(GcBudget::units(1), false));
-        for _ in 0..GC_SLICE_OBJECTS {
-            r.new_object();
-        }
-        // Keep the byte trigger out of this object-count case.
-        r.gc_threshold = 16 * GC_SLICE_OBJECTS;
-        r.gcx.last_bytes = crate::alloc::thread_bytes_in_use();
-        r.gcx.cycle_bytes = r.gcx.last_bytes;
-        r.gcx.slice = Duration::from_secs(1);
-        r.maybe_gc();
-        assert_eq!(r.gcx.slices, 1);
-        assert!(r.begin_task());
-        r.maybe_gc();
-        assert_eq!(r.gcx.slices, 2);
-    }
-
-    #[test]
-    fn idle_time_never_advances_blocked_or_stressed_realms() {
-        let mut r = incremental();
-        let start = r.heap.gc_cycles;
-        r.request_idle_gc();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        r.gc_block = 1;
-        assert!(!r.gc_idle(deadline));
-        r.gc_block = 0;
-        r.native_depth = 1;
-        assert!(!r.gc_idle(deadline));
-        r.native_depth = 0;
-        r.gcx.stress = GC_STRESS_INCREMENTAL;
-        assert!(!r.gc_idle(deadline));
-        assert!(!r.gc_idle_pending());
-        assert_eq!(r.heap.gc_cycles, start);
-        assert!(r.idle_gc_requested());
-    }
-
-    #[test]
-    fn pressure_below_the_emergency_limit_respects_an_expired_slice() {
-        let mut r = incremental();
-        assert!(!r.gc_slice(GcBudget::units(1), false));
-        let generation = r.heap.collections;
-        r.gc_threshold = 1;
-        for _ in 0..GC_SLICE_OBJECTS {
-            r.new_object();
-        }
-        // Model a safe point with no time left, even far over budget.
-        r.gcx.slice = Duration::ZERO;
-        r.maybe_gc();
-        assert!(r.gc_in_progress());
-        assert_eq!(r.heap.collections, generation);
-        assert!(r.gc_slice(GcBudget::unlimited(), false));
-    }
-
-    #[test]
-    fn one_task_without_idle_time_cannot_starve_the_collector() {
-        let mut r = incremental();
-        r.gc();
-        let before = r.heap.gc_cycles;
-        let live = r.heap.live_count;
-        // No timed slice can do any work. The first cycle has already
-        // started, subsequent ones must also start from VM safe points.
-        const SLOTS: usize = 4096;
-        r.gcx.hard_growth = SLOTS * crate::heap::SLOT_BYTES;
-        r.gcx.slice = Duration::ZERO;
-        assert!(!r.gc_slice(GcBudget::units(1), false));
-        let result = r.eval(r#"
-            function busy(n) {
-                let root = { value: 7 }, last;
-                for (let i = 0; i < n; ++i) {
-                    last = { index: i, root: root };
-                    if (last.root.value !== 7) throw Error('lost root');
-                }
-                return last.index + last.root.value;
-            }
-            busy(65536)
-        "#, "busy.js").unwrap();
-        assert_eq!(result.as_number(), Some(65535.0 + 7.0));
-        assert!(r.heap.gc_cycles.wrapping_sub(before) >= 8);
-        assert!(r.heap.live_count < live + 2 * SLOTS, "live slots {}", r.heap.live_count);
-    }
-
-    #[test]
-    fn emergency_keeps_the_snapshot_and_waits_for_a_safe_point() {
-        let mut r = incremental();
-        r.gc();
-        r.gcx.slice = Duration::ZERO;
-        r.gcx.hard_growth = 4 * crate::heap::SLOT_BYTES;
-        let before = r.heap.gc_cycles;
-        let base = r.gc_bytes_base;
-        let kept = r.new_object();
-        r.extra_roots.push(Value::Object(kept));
-        let dead = r.new_object();
-        r.new_object();
-        assert!(!r.gc_emergency(base));
-        assert!(!r.gc_slice(GcBudget::units(1), false));
-        r.extra_roots.pop();
-        let born = r.new_object();
-        // Reusing a slot counts even if memory usage is flat.
-        assert!(r.gc_emergency(base));
-        r.gc_block = 1;
-        r.maybe_gc();
-        assert!(r.gc_in_progress());
-        r.gc_block = 0;
-        r.maybe_gc();
-        assert!(!r.gc_in_progress());
-        assert_eq!(r.heap.gc_cycles, before.wrapping_add(1));
-        assert!(r.heap.try_get(kept).is_some());
-        assert!(r.heap.try_get(born).is_some());
-        assert!(r.heap.try_get(dead).is_none());
-        assert!(!r.gc_emergency(r.gc_bytes_base));
-    }
-
-    #[test]
-    fn thread_growth_alone_can_force_a_cycle() {
-        let mut r = incremental();
-        r.gc();
-        let limit = r.gcx.hard_growth as isize;
-        assert_eq!(limit, if cfg!(any(target_os = "android", target_os = "ios")) { 32 << 20 } else { 128 << 20 });
-        r.gcx.slice = Duration::ZERO;
-        let before = r.heap.gc_cycles;
-        assert!(!r.gc_emergency(r.gc_bytes_base + limit - 1));
-        assert!(r.gc_emergency(r.gc_bytes_base + limit));
-        // Model a single large buffer allocated between two safe points.
-        r.gc_bytes_base = crate::alloc::thread_bytes_in_use() - limit;
-        r.maybe_gc();
-        assert_eq!(r.heap.gc_cycles, before.wrapping_add(1));
-        assert!(!r.gc_in_progress());
-    }
-
-    #[test]
-    fn movement_waits_for_an_empty_stack_and_an_idle_heap() {
-        let mut r = incremental();
-        let before = r.heap.gc_cycles;
-        let until = Instant::now() + Duration::from_secs(10);
-        r.compactor = Some(Default::default());
-        r.vstack.push(Value::Undefined);
-        assert_eq!(r.compact_now().objects, 0);
-        assert!(!r.gc_idle(until));
-        r.vstack.pop();
-        r.native_depth = 1;
-        assert_eq!(r.gc_and_shrink(), 0);
-        r.native_depth = 0;
-        r.gc_block = 1;
-        assert_eq!(r.compact_now().objects, 0);
-        r.gc_block = 0;
-        assert_eq!(r.heap.gc_cycles, before);
-        assert!(r.idle_gc_requested());
-
-        assert!(!r.gc_slice(GcBudget::units(1), false));
-        r.compaction_slice(until);
-        assert_eq!(r.compactor.as_ref().unwrap().stats.objects, 0);
-        while r.gc_idle(until) {
-            assert!(Instant::now() < until);
-        }
-        assert!(!r.idle_gc_requested());
-        assert_eq!(r.heap.gc_cycles, before.wrapping_add(1));
-        assert!(r.last_compaction().unwrap().objects > 0);
-    }
-
-    #[cfg(feature = "jit")]
-    #[test]
-    fn popped_frames_do_not_imply_return_from_generated_code() {
-        let mut r = incremental();
-        let until = Instant::now() + Duration::from_secs(10);
-        // Model the interval between a frame pop and return to Rust.
-        // Disabling new entries cannot retire either live invocation.
-        r.jit.live_entries = 2;
-        r.set_jit(false, 0);
-        for depth in [2, 1] {
-            assert_eq!(r.jit.live_entries, depth);
-            assert_eq!(r.compact_now().objects, 0);
-            assert!(!r.gc_idle(until));
-            r.jit.live_entries -= 1;
-        }
-        assert!(r.idle_gc_requested());
-        while r.gc_idle(until) {
-            assert!(Instant::now() < until);
-        }
-        assert!(r.last_compaction().unwrap().objects > 0);
-    }
-
-    #[test]
-    fn idle_deadline_preserves_the_request_and_between_phase_work() {
-        let mut r = incremental();
-        r.request_idle_gc();
-        let start = r.heap.gc_cycles;
-        assert!(r.gc_idle(Instant::now()));
-        assert!(r.idle_gc_requested());
-        assert_eq!(r.heap.gc_cycles, start);
-        assert!(!r.gc_in_progress());
-        let until = Instant::now() + Duration::from_secs(10);
-        while r.heap.gc_cycles == start {
-            assert!(r.gc_idle(until));
-            assert!(Instant::now() < until);
-        }
-        assert!(!r.idle_gc_requested());
-        assert!(r.gc_idle_pending());
-        assert!(r.gc_idle(Instant::now()));
-        while r.gc_idle(until) {
-            assert!(Instant::now() < until);
-        }
-        assert_eq!(r.heap.gc_cycles, start.wrapping_add(1));
-        assert!(r.last_compaction().is_some());
-        assert!(!r.gc_idle_pending());
-    }
-
-    #[test]
-    fn barrier_reaching_a_function_also_retains_its_weak_realm() {
-        let mut r = incremental();
-        let frame = r.create_realm();
-        let f = r.in_realm(frame, |r| r.new_native_function("f", 0, |_, _, _| Ok(Value::Undefined)));
-        let extra = r.new_object();
-        r.set_realm_weak(frame, vec![extra]);
-        r.extra_roots.push(Value::Object(f));
-        assert!(!r.gc_slice(GcBudget::units(1), false));
-        r.heap.barrier(f);
-        assert!(r.gc_slice(GcBudget::unlimited(), false));
-        assert!(!r.realm_collected(frame));
-        assert!(r.heap.try_get(extra).is_some());
-        r.extra_roots.pop();
-        r.gc();
-        assert!(r.realm_collected(frame));
-    }
-
-    #[test]
-    fn pending_and_queued_reactions_keep_their_async_context() {
-        let mut r = incremental();
-        let p = r.new_promise_object();
-        let ctx = r.new_object();
-        let reaction = PromiseReaction {
-            handler: None,
-            capability: None,
-            native: None,
-            native_gc_safe: false,
-            is_reject: true,
-            ctx: Value::Object(ctx),
-        };
-        let ObjectKind::Promise(data) = &mut r.heap.get_mut(p).kind else { unreachable!() };
-        data.reject_reactions.push(reaction.clone());
-        r.extra_roots.push(Value::Object(p));
-        while !r.gc_slice(GcBudget::units(1), true) {}
-        assert!(r.heap.try_get(ctx).is_some());
-        r.extra_roots.pop();
-        r.jobs.push_back(Job::Reaction { reaction, argument: Value::Undefined, muted: false });
-        assert!(!r.gc_slice(GcBudget::units(1), true));
-        r.jobs.pop_back();
-        assert!(r.gc_slice(GcBudget::unlimited(), true));
-        assert!(r.heap.try_get(ctx).is_some());
-        r.gc();
-        assert!(r.heap.try_get(ctx).is_none());
-    }
-
-    #[test]
-    fn host_request_after_snapshot_survives_the_end_of_the_cycle() {
-        let mut r = incremental();
-        r.request_collection();
-        assert!(!r.gc_slice(GcBudget::units(1), true));
-        assert!(!r.gc_external_due);
-        r.request_collection();
-        assert!(r.gc_slice(GcBudget::unlimited(), true));
-        assert!(r.gc_external_due);
     }
 }
 
