@@ -722,7 +722,7 @@ pub(crate) fn token_list(realm: &mut Realm, wrapper: ObjectId, n: NodeRef, attr:
     let o = realm.new_object_with_proto(Some(p));
     // DOMTokenList supports indexed properties: `list[i]` is the i-th
     // token of the current attribute value (read-only, live).
-    realm.set_indexed_host_data(o, Box::new(TokenList { attribute: TokenListRef { node: n, attr }, cache: RefCell::new(None) }));
+    realm.set_indexed_host_data(o, Box::new(TokenList { attribute: TokenListRef { node: n, attr }, cache: RefCell::new(None) }), rabbithole_js::Holds::Node);
     hold_frame_roots(realm, n.doc, o);
     realm.set_class_name(o, "DOMTokenList");
     set_hidden(realm, wrapper, &key, Value::Object(o));

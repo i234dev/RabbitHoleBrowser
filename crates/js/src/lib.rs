@@ -81,7 +81,7 @@ mod tests_await_gc;
 #[cfg(test)]
 mod tests_callback_gc;
 
-pub use heap::{NativeFn, ObjectKind, Property, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN, WRITABLE};
+pub use heap::{Holds, NativeFn, ObjectKind, Property, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN, WRITABLE};
 pub use interop::JsResult;
 pub use modules::{ImportMetaHook, ImportWaiter, ModuleId, ModuleLoader, ModuleStatus};
 pub use parser::{parse_program, ParseError};

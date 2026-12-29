@@ -971,7 +971,7 @@ fn make_screen(realm: &mut Realm) -> ObjectId {
     // (CSSOM View: Screen is not an EventTarget.)
     let p = define_class(realm, "Screen", None, illegal_ctor);
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(ScreenData));
+    realm.set_host_data(o, Box::new(ScreenData), rabbithole_js::Holds::Nothing);
     realm.set_class_name(o, "Screen");
     for name in ["width", "availWidth"] {
         realm.define_accessor(p, name, Some(screen_width), None, ACC);
@@ -1650,7 +1650,7 @@ fn fire_rejection_event(realm: &mut Realm, ty: &str, promise: rabbithole_js::Obj
 fn make_storage(realm: &mut Realm, local: bool) -> Value {
     let p = proto("Storage");
     let target = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(target, Box::new(StorageRef { local }));
+    realm.set_host_data(target, Box::new(StorageRef { local }), rabbithole_js::Holds::Nothing);
     realm.set_class_name(target, "Storage");
     let v = crate::element::make_proxy(realm, target, &[("get", storage_proxy_get), ("set", storage_proxy_set), ("defineProperty", storage_proxy_define), ("deleteProperty", storage_proxy_delete), ("has", storage_proxy_has), ("ownKeys", storage_proxy_own_keys), ("getOwnPropertyDescriptor", storage_proxy_gopd)]);
     realm.extra_roots.push(v.clone());

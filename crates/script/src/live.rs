@@ -167,7 +167,7 @@ impl LivePoint {
 
     fn wrapper(&self, realm: &mut Realm) -> Value {
         let object = realm.new_object_with_proto(Some(proto("__LiveBoundary")));
-        realm.set_host_data(object, Box::new(self.clone()));
+        realm.set_host_data(object, Box::new(self.clone()), rabbithole_js::Holds::Node);
         Value::Object(object)
     }
 
@@ -416,7 +416,7 @@ fn live_iterator_position(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
     let node = if n.doc == root.doc { n.node } else { root.node };
     let slot = with_doc(root.doc, |d| d.add_live_iterator(IteratorPosition { root: root.node, node, before }));
     let o = realm.new_object_with_proto(Some(proto("__LiveIteratorPosition")));
-    realm.set_host_data(o, Box::new(IterHandle { doc: root.doc, slot, freed: freed_slots() }));
+    realm.set_host_data(o, Box::new(IterHandle { doc: root.doc, slot, freed: freed_slots() }), rabbithole_js::Holds::Node);
     Ok(Value::Object(o))
 }
 

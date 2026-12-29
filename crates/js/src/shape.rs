@@ -773,8 +773,9 @@ impl PropertyMap {
     pub(crate) fn set_host_keyed(&mut self) {
         self.bits.set(self.bits.get() | BIT_HOST_KEYED);
     }
-    pub(crate) fn set_traced_host(&mut self) {
-        self.bits.set(self.bits.get() | BIT_TRACED_HOST);
+    pub(crate) fn set_traced_host(&mut self, on: bool) {
+        let b = self.bits.get();
+        self.bits.set(if on { b | BIT_TRACED_HOST } else { b & !BIT_TRACED_HOST });
     }
     #[inline]
     pub fn set_indexed(&mut self, on: bool) {

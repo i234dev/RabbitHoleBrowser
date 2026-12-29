@@ -1076,9 +1076,27 @@ pub fn set_indexed_host_hook(hook: IndexedHostHook) {
     let _ = INDEXED_HOST_HOOK.set(hook);
 }
 
+/// What the data of a host object refers to. The collector cannot look into
+/// the data, so whoever stores it has to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// No object and no node.
+    Nothing,
+    /// Objects that something else keeps for as long as the data may use
+    /// them: a private property of the same object, or a root.
+    Kept,
+    /// Objects that only the data keeps: the [`HostTraceHook`] names them.
+    Objects,
+    /// A node, or a place next to one, by its number.
+    Node,
+    /// Both.
+    NodeAndObjects,
+}
+
 /// Calls back with every object that the data of a host object refers to
-/// (see [`crate::Realm::set_traced_host_data`]). The data must change only
-/// through [`Heap::get_mut`], whose barrier asks for the old ones first.
+/// (see [`Holds::Objects`]). The data must change only through
+/// [`Heap::get_mut`], whose barrier asks for the old ones first: never
+/// through a cell in it.
 pub type HostTraceHook = fn(&dyn Any, &mut dyn FnMut(ObjectId));
 
 static HOST_TRACE_HOOK: std::sync::OnceLock<HostTraceHook> = std::sync::OnceLock::new();

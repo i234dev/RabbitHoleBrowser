@@ -273,7 +273,7 @@ pub(super) fn segment(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     let data = SegmentsData { input, granularity: o.granularity, breaks: Rc::new(breaks), word_like: Rc::new(word_like) };
     let proto = realm.intrinsics.others["%SegmentsPrototype%"];
     let obj = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(obj, Box::new(data));
+    realm.set_host_data(obj, Box::new(data), crate::Holds::Nothing);
     Ok(Value::Object(obj))
 }
 
@@ -313,7 +313,7 @@ pub(super) fn segments_iterator(realm: &mut Realm, this: Value, _args: &[Value])
     let d = this_segments(realm, &this, "%Segments.prototype%[@@iterator]")?;
     let proto = realm.intrinsics.others["%SegmentIteratorPrototype%"];
     let obj = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(obj, Box::new(IteratorData { segments: d, next: 0 }));
+    realm.set_host_data(obj, Box::new(IteratorData { segments: d, next: 0 }), crate::Holds::Nothing);
     Ok(Value::Object(obj))
 }
 

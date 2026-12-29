@@ -45,7 +45,7 @@ pub(crate) fn codec_new(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRe
         Codec::Inflate(Inflater::new(format))
     };
     let o = realm.new_object();
-    realm.set_host_data(o, Box::new(RefCell::new(codec)));
+    realm.set_host_data(o, Box::new(RefCell::new(codec)), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(o))
 }
 

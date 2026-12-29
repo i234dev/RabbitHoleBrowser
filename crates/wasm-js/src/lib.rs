@@ -105,7 +105,7 @@ fn host<T: 'static>(realm: &Realm, v: &Value) -> Option<ObjectId> {
 
 fn new_host_object(realm: &mut Realm, proto: ObjectId, data: Box<dyn std::any::Any>) -> ObjectId {
     let o = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(o, data);
+    realm.set_host_data(o, data, rabbithole_js::Holds::Nothing);
     o
 }
 
@@ -343,7 +343,7 @@ fn any_to_js(realm: &mut Realm, bits: u64) -> Value {
         return r.value();
     }
     let o = realm.new_object_with_proto(None);
-    realm.set_host_data(o, Box::new(WGcObject(bits)));
+    realm.set_host_data(o, Box::new(WGcObject(bits)), rabbithole_js::Holds::Nothing);
     realm.obj_mut(o).set_extensible(false);
     let r = realm.root_object(o);
     st(realm).gc_objs.insert(bits, r);
@@ -1464,7 +1464,7 @@ pub fn install(realm: &mut Realm) {
     // (A page can delete the constructors, which hold them too.)
     let held = realm.new_array_value([module, instance, memory, table, global, tag, exception].map(Value::Object).to_vec());
     realm.define_property(sid, "protos", held, 0);
-    realm.set_host_data(sid, Box::new(state));
+    realm.set_host_data(sid, Box::new(state), rabbithole_js::Holds::Kept);
     realm.intrinsics.others.insert("WasmState", sid);
     realm.define_global("WebAssembly", Value::Object(ns));
 

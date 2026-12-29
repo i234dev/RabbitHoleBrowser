@@ -145,7 +145,7 @@ fn range_data(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
 pub(crate) fn new_range(realm: &mut Realm, doc: u32) -> JsResult<Value> {
     let p = proto("Range");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(RangeData { doc, start: None, end: None }));
+    realm.set_host_data(o, Box::new(RangeData { doc, start: None, end: None }), rabbithole_js::Holds::Node);
     realm.set_class_name(o, "Range");
     Ok(Value::Object(o))
 }
@@ -450,7 +450,7 @@ pub(crate) fn new_tree_walker(realm: &mut Realm, args: &[Value], iterator: bool)
     root_value(realm, &filter);
     let p = proto(if iterator { "NodeIterator" } else { "TreeWalker" });
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(WalkerData { doc: root.doc, root: root.node, current: root.node, what, filter, before: true }));
+    realm.set_host_data(o, Box::new(WalkerData { doc: root.doc, root: root.node, current: root.node, what, filter, before: true }), rabbithole_js::Holds::Node);
     let rv = wrap(realm, root);
     realm.define_property(o, "root", rv, ACC);
     realm.define_property(o, "whatToShow", Value::Number(what as f64), ACC);

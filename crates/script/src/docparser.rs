@@ -858,7 +858,7 @@ pub(crate) fn stream_open(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
         (doc.stable_node(container), before.map(|node| doc.stable_node(node)))
     });
     let o = realm.new_object();
-    realm.set_host_data(o, Box::new(RefCell::new(StreamParser { parser, doc: d, container, before, run_scripts, closed: false })));
+    realm.set_host_data(o, Box::new(RefCell::new(StreamParser { parser, doc: d, container, before, run_scripts, closed: false })), rabbithole_js::Holds::Node);
     if d == 0 {
         mark_dirty();
     }

@@ -132,7 +132,7 @@ fn pbkdf_start(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     if iterations == 0 || length == 0 { return Err(realm.throw_type_error("Invalid PBKDF2 parameters")); }
     let id = realm.new_object();
     realm.set_host_data(id, Box::new(Pbkdf2 { key, salt, iterations, length, block: 1,
-        round: 0, previous: None, accumulated: [0; 64], output: Vec::new() }));
+        round: 0, previous: None, accumulated: [0; 64], output: Vec::new() }), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(id))
 }
 
@@ -165,7 +165,7 @@ fn ed_key(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     }.map_err(|_| crate::misc::dom_exception(realm, "DataError", "Invalid Ed25519 key pair"))?;
     let exportable_seed = realm.to_boolean(&arg(args, 2)).then_some(seed);
     let id = realm.new_object();
-    realm.set_host_data(id, Box::new(EdSigningKey { pair, exportable_seed }));
+    realm.set_host_data(id, Box::new(EdSigningKey { pair, exportable_seed }), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(id))
 }
 

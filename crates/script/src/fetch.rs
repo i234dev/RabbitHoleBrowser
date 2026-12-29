@@ -62,7 +62,7 @@ fn set_url_data(realm: &mut Realm, this: &Value, u: Url) {
 pub(crate) fn make_url_object(realm: &mut Realm, u: Url) -> Value {
     let p = proto("URL");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(UrlData { url: u, params: None }));
+    realm.set_host_data(o, Box::new(UrlData { url: u, params: None }), rabbithole_js::Holds::Kept);
     realm.set_class_name(o, "URL");
     Value::Object(o)
 }
@@ -242,7 +242,7 @@ pub(crate) fn serialize_query(pairs: &[(String, String)]) -> String {
 fn make_params(realm: &mut Realm, pairs: Vec<(String, String)>, owner: Option<ObjectId>) -> ObjectId {
     let p = proto("URLSearchParams");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(ParamsData { pairs, owner }));
+    realm.set_host_data(o, Box::new(ParamsData { pairs, owner }), rabbithole_js::Holds::Kept);
     realm.set_class_name(o, "URLSearchParams");
     if let Some(owner) = owner {
         // A separately retained query list must still update its URL.
@@ -476,7 +476,7 @@ impl PairList {
             p
         });
         let it = realm.new_object_with_proto(Some(prototype));
-        realm.set_host_data(it, Box::new(PairCursor { owner: Some(owner), list: self, kind, index: 0 }));
+        realm.set_host_data(it, Box::new(PairCursor { owner: Some(owner), list: self, kind, index: 0 }), rabbithole_js::Holds::Kept);
         realm.define_property(it, state().borrow().pair_iterator_owner, Value::Object(owner), 0);
         Value::Object(it)
     }
@@ -571,7 +571,7 @@ fn headers_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
 pub(crate) fn make_headers(realm: &mut Realm, list: Vec<(String, String)>) -> ObjectId {
     let p = proto("Headers");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(HeadersData { list, sorted: None, guard: HeaderGuard::None }));
+    realm.set_host_data(o, Box::new(HeadersData { list, sorted: None, guard: HeaderGuard::None }), rabbithole_js::Holds::Nothing);
     realm.set_class_name(o, "Headers");
     o
 }
@@ -1040,7 +1040,7 @@ fn response_ok(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>, ty: &str) -> Value {
     let p = proto("Response");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None, from: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None, from: None }), rabbithole_js::Holds::Kept);
     realm.set_class_name(o, "Response");
     realm.native_root(Value::Object(o));
     headers.retain(|(name, _)| !is_response_cookie(name));
@@ -1154,7 +1154,7 @@ pub(crate) fn cache_capture(realm: &mut Realm, _: Value, args: &[Value]) -> JsRe
 fn make_cache_capture(realm: &mut Realm, capture: CacheCapture) -> Value {
     // No prototype: resolving a promise with it looks nothing up on the page.
     let o = realm.new_object_with_proto(None);
-    realm.set_host_data(o, Box::new(capture));
+    realm.set_host_data(o, Box::new(capture), rabbithole_js::Holds::Nothing);
     Value::Object(o)
 }
 
@@ -1826,7 +1826,7 @@ fn response_redirect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
 pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Value {
     let p = proto("Request");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None, from: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None, from: None }), rabbithole_js::Holds::Kept);
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
     realm.host_data_mut::<HeadersData>(h).unwrap().guard = HeaderGuard::Request;
@@ -2837,7 +2837,7 @@ fn make_form_data_fields(realm: &mut Realm, fields: Vec<(String, FormValue)>) ->
     let p = proto("FormData");
     let o = realm.new_object_with_proto(Some(p));
     let has_file = fields.iter().any(|(_, value)| matches!(value, FormValue::File(_)));
-    realm.set_host_data(o, Box::new(FormDataData { fields }));
+    realm.set_host_data(o, Box::new(FormDataData { fields }), rabbithole_js::Holds::Kept);
     realm.set_class_name(o, "FormData");
     if has_file {
         let _root = realm.root_object(o);
@@ -3192,7 +3192,7 @@ pub(crate) fn make_blob(realm: &mut Realm, bytes: Vec<u8>, ty: &str) -> Value {
 fn make_blob_object(realm: &mut Realm, data: BlobData, prototype: ObjectId) -> Value {
     let class = if data.file.is_some() { "File" } else { "Blob" };
     let o = realm.new_object_with_proto(Some(prototype));
-    realm.set_host_data(o, Box::new(data));
+    realm.set_host_data(o, Box::new(data), rabbithole_js::Holds::Nothing);
     realm.set_class_name(o, class);
     Value::Object(o)
 }
@@ -3492,7 +3492,7 @@ fn parse_blob_byte_range(value: &str, length: usize) -> Option<(usize, usize)> {
 fn text_encoder_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     let p = realm.proto_from_new_target(proto("TextEncoder"));
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(TextEncoderData));
+    realm.set_host_data(o, Box::new(TextEncoderData), rabbithole_js::Holds::Nothing);
     realm.set_class_name(o, "TextEncoder");
     Ok(Value::Object(o))
 }
@@ -3590,7 +3590,7 @@ fn text_decoder_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
     };
     let p = realm.proto_from_new_target(proto("TextDecoder"));
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(TextDecoderData { enc, decoder: enc.new_decoder(), fatal, ignore_bom, bom_seen: false, do_not_flush: false }));
+    realm.set_host_data(o, Box::new(TextDecoderData { enc, decoder: enc.new_decoder(), fatal, ignore_bom, bom_seen: false, do_not_flush: false }), rabbithole_js::Holds::Nothing);
     realm.set_class_name(o, "TextDecoder");
     Ok(Value::Object(o))
 }
@@ -3814,6 +3814,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             response_type: String::new(),
             override_mime: None,
         }),
+        rabbithole_js::Holds::Nothing,
     );
     realm.set_class_name(o, "XMLHttpRequest");
     let upload = realm.new_object_with_proto(Some(proto("XMLHttpRequestUpload")));

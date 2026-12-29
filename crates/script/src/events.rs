@@ -50,11 +50,12 @@ pub struct EventData {
     sourced: Option<Box<SourcedEventData>>,
 }
 
-/// The objects an event refers to, for the collector.
-fn trace_event(data: &dyn std::any::Any, visit: &mut dyn FnMut(ObjectId)) {
-    let Some(event) = data.downcast_ref::<EventData>() else { return };
-    for value in [&event.target, &event.current_target].into_iter().chain(&event.path) {
-        if let Some(id) = value.as_object() { visit(id); }
+impl EventData {
+    /// The objects an event refers to, for the collector.
+    pub(crate) fn trace(&self, visit: &mut dyn FnMut(ObjectId)) {
+        for value in [&self.target, &self.current_target].into_iter().chain(&self.path) {
+            if let Some(id) = value.as_object() { visit(id); }
+        }
     }
 }
 
@@ -72,7 +73,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
     let p = proto(class);
     let id = realm.new_object_with_proto(Some(p));
     let now = with_env(|env| env.now_ms());
-    realm.set_traced_host_data(
+    realm.set_host_data(
         id,
         Box::new(EventData {
             ty: ty.to_string(),
@@ -96,6 +97,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             focus_view_slot: None,
             sourced: None,
         }),
+        rabbithole_js::Holds::Objects,
     );
     realm.set_class_name(id, class);
     if class == "InputEvent" {
@@ -2271,7 +2273,7 @@ pub(crate) fn install_handler_props(realm: &mut Realm, obj: ObjectId, names: &[&
 // ------------------------------------------------------------ installation
 
 pub(crate) fn install(realm: &mut Realm) {
-    rabbithole_js::heap::set_host_trace_hook(trace_event);
+    rabbithole_js::heap::set_host_trace_hook(crate::host::trace_host_data);
     let et = define_class(realm, "EventTarget", None, et_ctor);
     realm.define_method(et, "addEventListener", 2, et_add_event_listener);
     realm.define_method(et, "removeEventListener", 2, et_remove_event_listener);

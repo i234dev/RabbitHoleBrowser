@@ -1852,7 +1852,7 @@ pub(super) fn register(realm: &mut Realm, intl: ObjectId) {
     let fallback = realm.new_symbol(Some(JsStr::new("IntlLegacyConstructedSymbol")));
     // %Intl%.[[FallbackSymbol]], shared with the other legacy constructors.
     let holder = realm.new_object_with_proto(None);
-    realm.set_host_data(holder, Box::new(FallbackSymbol(fallback)));
+    realm.set_host_data(holder, Box::new(FallbackSymbol(fallback)), crate::Holds::Nothing);
     realm.intrinsics.others.insert("Intl.FallbackSymbol", holder);
     let slot = realm.new_private_symbol(JsStr::new("BoundFormat"));
     let caps = vec![Value::Object(c), Value::Symbol(fallback), Value::Symbol(slot)];

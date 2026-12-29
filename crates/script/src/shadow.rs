@@ -1444,7 +1444,7 @@ fn bind_registry(realm: &mut Realm, object: ObjectId, definitions: Rc<RefCell<Re
     if let Some(id) = scoped {
         SCOPED_REGISTRIES.with(|registries| registries.borrow_mut().insert(id, Rc::downgrade(&registry)));
     }
-    realm.set_host_data(object, Box::new(registry));
+    realm.set_host_data(object, Box::new(registry), rabbithole_js::Holds::Kept);
 }
 
 fn ce_registry_ctor(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {

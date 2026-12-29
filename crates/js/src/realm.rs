@@ -1312,24 +1312,18 @@ impl Realm {
         self.define_property(g, name, value, HIDDEN);
     }
 
-    pub fn set_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
-        self.obj_mut(obj).kind = ObjectKind::Host(data);
+    /// Host data for `obj`; `holds` says what it refers to.
+    pub fn set_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>, holds: Holds) {
+        let o = self.obj_mut(obj);
+        o.kind = ObjectKind::Host(data);
+        o.props.set_traced_host(matches!(holds, Holds::Objects | Holds::NodeAndObjects));
     }
 
     /// Host data for an object with an indexed getter: array-index keys are
     /// answered by the installed [`crate::heap::IndexedHostHook`].
-    pub fn set_indexed_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
-        let o = self.obj_mut(obj);
-        o.kind = ObjectKind::Host(data);
-        o.set_indexed(true);
-    }
-
-    /// Host data that refers to other objects: the installed
-    /// [`crate::heap::HostTraceHook`] names them to the collector.
-    pub fn set_traced_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
-        let o = self.obj_mut(obj);
-        o.kind = ObjectKind::Host(data);
-        o.props.set_traced_host();
+    pub fn set_indexed_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>, holds: Holds) {
+        self.set_host_data(obj, data, holds);
+        self.obj_mut(obj).set_indexed(true);
     }
 
     /// The host keeps something under the number of `obj` that must go with
@@ -1402,7 +1396,7 @@ impl Realm {
 
     /// Give `obj` its slot, holding `data` for as long as `obj` lives. An
     /// object is given one only once: None, and `data` is dropped, when it
-    /// has a slot already.
+    /// has a slot already. The data may not refer to objects.
     pub fn set_slot(&mut self, obj: ObjectId, data: Box<dyn Any>) -> Option<ObjectId> {
         if self.slot(obj).is_some() {
             return None;
@@ -1415,7 +1409,7 @@ impl Realm {
             }
         };
         let holder = self.new_object_with_proto(None);
-        self.set_host_data(holder, data);
+        self.set_host_data(holder, data, Holds::Nothing);
         self.obj_mut(obj).props.insert(PropertyKey::Symbol(key), Property::data(Value::Object(holder), 0));
         Some(holder)
     }

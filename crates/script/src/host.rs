@@ -1149,7 +1149,7 @@ fn frame_roots(realm: &mut Realm, doc: u32) -> Option<ObjectId> {
     let marker = realm.new_object();
     let lifetime = Rc::new(());
     let weak = Rc::downgrade(&lifetime);
-    realm.set_host_data(marker, Box::new(lifetime));
+    realm.set_host_data(marker, Box::new(lifetime), rabbithole_js::Holds::Nothing);
     realm.define_property(array, rabbithole_js::PropertyKey::Symbol(key), Value::Object(marker), 0);
     let rooted = arena.0.retired.borrow().is_none();
     {
@@ -1509,7 +1509,7 @@ pub(crate) fn document_focused_node(doc: u32) -> Option<NodeId> {
 
 /// Attach a node of the running realm to an object.
 pub(crate) fn hold_node(realm: &mut Realm, obj: ObjectId, node: NodeRef) {
-    realm.set_host_data(obj, Box::new(HeldNode::new(node)));
+    realm.set_host_data(obj, Box::new(HeldNode::new(node)), rabbithole_js::Holds::Node);
     hold_frame_roots(realm, node.doc, obj);
 }
 
@@ -1590,6 +1590,15 @@ pub enum SessionChange {
     /// between `pushState` entries): the embedder moves its current entry
     /// by `delta`, now showing `url`, without touching the document.
     Traversed { delta: i32, url: String },
+}
+
+/// The host data stored with `Holds::Objects` or `Holds::NodeAndObjects`.
+pub(crate) fn trace_host_data(data: &dyn std::any::Any, visit: &mut dyn FnMut(ObjectId)) {
+    if let Some(event) = data.downcast_ref::<crate::events::EventData>() {
+        event.trace(visit);
+    } else {
+        debug_assert!(false, "host data that says it holds objects and does not name them");
+    }
 }
 
 /// `Realm::on_keyed_collected`: drop what the realms of the agent keep under the

@@ -350,7 +350,7 @@ fn new_collection(realm: &mut Realm, nodes: &[NodeRef], live: Option<LiveCollect
     // An HTMLCollection is a platform object with a prototype accessor,
     // so its length is not subject to Array's non-configurable own slot.
     let collection = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(collection, Box::new(HtmlCollectionState { len: Cell::new(nodes.len()), live }));
+    realm.set_host_data(collection, Box::new(HtmlCollectionState { len: Cell::new(nodes.len()), live }), rabbithole_js::Holds::Node);
     let named = fill_collection(realm, collection, nodes, 0, &[], !is_node_list);
     if let Some(live) = realm.host_data::<HtmlCollectionState>(collection).and_then(|s| s.live.as_ref()) {
         *live.names.borrow_mut() = named;
