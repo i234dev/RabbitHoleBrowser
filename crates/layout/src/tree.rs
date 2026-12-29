@@ -502,6 +502,9 @@ pub struct LayoutBox {
     /// Only overflowing inline formatting contexts need trailing margin
     /// data or a paint-time text marker.
     pub(crate) inline_overflow: Option<Box<crate::ellipsis::InlineOverflow>>,
+    /// The empty inline elements that no line of the box holds: each has a
+    /// box without size where it would be, from the corner of the content box.
+    pub(crate) empty_inlines: Option<Box<[(NodeId, f32, f32)]>>,
     pub(crate) intrinsic_cache: Option<(f32, f32)>,
     /// A flex item's row-axis content sizes measured without its own
     /// width and min/max-width (see `flex_content_sizes`), cached like
@@ -632,6 +635,12 @@ pub(crate) enum WmKind {
 }
 
 impl LayoutBox {
+    /// The empty inline elements of [`LayoutBox::empty_inlines`] and their boxes.
+    fn empty_inline_points(&self) -> impl Iterator<Item = (NodeId, Rect)> + '_ {
+        let c = self.content_rect;
+        self.empty_inlines.iter().flat_map(|e| e.iter()).map(move |&(n, x, y)| (n, Rect::new(c.x + x, c.y + y, 0.0, 0.0)))
+    }
+
     /// The positioned box that owns the element's top-layer geometry.
     pub(crate) fn is_top_layer_root(&self) -> bool {
         self.style.overlay && self.flow == Flow::Absolute && self.pseudo.is_none()
@@ -684,6 +693,7 @@ impl LayoutBox {
             clamped: false,
             pieces: None,
             inline_overflow: None,
+            empty_inlines: None,
             intrinsic_cache: None,
             flex_content_cache: None,
             layout_cache: None,
@@ -1427,6 +1437,7 @@ impl LayoutBox {
         self.lines = Vec::new();
         self.marker = None;
         self.inline_overflow = None;
+        self.empty_inlines = None;
         self.scroll_container = false;
         (self.scroll_width, self.scroll_height) = (0.0, 0.0);
         self.scroll_offset = (0.0, 0.0);
@@ -1994,6 +2005,7 @@ impl LayoutTree {
                 }
                 out.extend(acc.map(|r| physical_rect(coordinates, r)));
             }
+            out.extend(b.empty_inline_points().filter(|&(n, _)| n == node).map(|(_, r)| physical_rect(coordinates, r)));
             let coordinates = b.child_coordinates(coordinates);
             for c in &b.children {
                 if c.node.is_none_or(|n| ancestors.is_none_or(|a| a.binary_search(&n).is_ok())) {
@@ -2803,6 +2815,9 @@ fn index_lines(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Mat
                 guard += 1;
             }
         }
+    }
+    for (n, r) in b.empty_inline_points() {
+        out.entry(n).or_insert_with(|| physical_rect(coordinates, r));
     }
     let coordinates = b.child_coordinates(coordinates);
     for c in b.children.iter().filter(|c| enter(c)) {

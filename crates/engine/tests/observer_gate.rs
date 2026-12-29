@@ -209,3 +209,43 @@ fn the_walk_of_the_host_is_that_of_the_script() {
         }
     }
 }
+
+#[test]
+fn an_empty_inline_element_has_a_place() {
+    // The numbers are those of Chrome 157.
+    let (mut e, mut p) = load(
+        "<style>body { font: 16px/30px Arial } #sec > div { width: 200px; margin-left: 10px } p { margin: 0 }</style><div id=sec>
+         <div>text</div><i id=alone></i><div><span id=a></span></div><div>  <b id=b> </b> </div><div style='text-align:center'><span id=c></span></div>
+         <div style='text-align:right'><span id=d></span></div><div style='direction:rtl'><span id=e></span></div><div><span><span id=f></span></span></div>
+         <div>abc<br><span id=g></span></div><div><span id=h style='position:relative;top:7px;left:3px'></span></div><div style='text-indent:25px'><span id=i></span></div>
+         <div><span id=j></span><p>block</p><span id=k></span></div><div style='padding:5px;line-height:50px'><span id=l style='font-size:40px'></span></div>
+         <div><span id=m>x</span><span id=n></span></div><div><span id=o style='display:none'></span></div></div>",
+    );
+    let place = "[...document.querySelectorAll('#sec [id]')].map(e => { const r = e.getBoundingClientRect(); return e.id + ':' + [r.x, r.y, r.width, r.height, e.offsetLeft, e.offsetTop, e.getClientRects().length] }).filter(s => !/^[mn]:/.test(s)).join(' ')";
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), "alone:0,30,0,0,0,30,1 a:10,30,0,0,10,30,1 b:10,30,0,0,10,30,1 c:110,30,0,0,110,30,1 d:210,30,0,0,210,30,1 \
+         e:210,30,0,0,210,30,1 f:10,30,0,0,10,30,1 g:10,60,0,0,10,60,1 h:13,67,0,0,13,67,1 i:35,60,0,0,35,60,1 j:10,60,0,0,10,60,1 k:10,90,0,0,10,90,1 l:15,95,0,0,15,95,1 o:0,0,0,0,0,0,0");
+    // On a line with content it has the height of its text, as before.
+    assert_eq!(e.eval_in_page(&mut p, "n.getBoundingClientRect().height === m.getBoundingClientRect().height && n.getBoundingClientRect().x === m.getBoundingClientRect().right"), "true");
+    // It makes no line.
+    assert_eq!(e.eval_in_page(&mut p, "[alone, a, b, h].map(x => x.parentNode.id ? 0 : x.parentNode.offsetHeight).join()").trim_matches('\''), "0,0,0,0");
+}
+
+#[test]
+fn a_list_grows_when_the_empty_inline_at_its_end_comes_near() {
+    let (mut e, mut p) = load(
+        "<div id=list></div><script>
+         const end = document.body.appendChild(document.createElement('i')); end.id = 'end'; let n = 0;
+         const more = () => { for (let k = 0; k < 10; k++, n++) { const d = document.createElement('div'); d.style.height = '100px'; list.append(d) } };
+         more(); new IntersectionObserver(l => { if (l[0].isIntersecting && n < 200) more() }, { rootMargin: '100px' }).observe(end);</script>",
+    );
+    let count = |e: &mut Engine, p: &mut Page| e.eval_in_page(p, "n");
+    assert_eq!(count(&mut e, &mut p), "10", "far from it nothing is added");
+    for want in ["20", "30", "40"] {
+        e.eval_in_page(&mut p, "scrollTo(0, 1e6)");
+        frames(&mut e, &mut p);
+        assert_eq!(count(&mut e, &mut p), want);
+    }
+    // It is seen again when its place moves, though nothing else about it changes.
+    assert_eq!(after(&mut e, &mut p, "scrollTo(0, 0); io({}, end)"), "end-");
+    assert_eq!(after(&mut e, &mut p, "list.style.display = 'none'"), "end+");
+}

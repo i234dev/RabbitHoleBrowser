@@ -1000,6 +1000,7 @@ impl<'a> Layouter<'a> {
         self.ensure_pieces(b);
         let pieces = b.pieces.as_deref().unwrap_or_default();
         b.inline_overflow = None;
+        b.empty_inlines = None;
         let items = std::mem::take(&mut b.items);
         let clear_break = items.iter().any(|i| matches!(i, InlineItem::ClearBreak(_)));
         let cstyle = b.style.clone();
@@ -1103,6 +1104,7 @@ impl<'a> Layouter<'a> {
         let cuts;
         let clamped;
         let end_overflow;
+        let empty_inlines;
         let reversed;
         let height = {
             let mut il = InlineLayout {
@@ -1127,6 +1129,7 @@ impl<'a> Layouter<'a> {
                 join_next: false,
                 indent,
                 end_overflow: 0.0,
+                empty_inlines: Vec::new(),
                 reversed: None,
                 max_lines,
                 ellipsize_final,
@@ -1153,6 +1156,7 @@ impl<'a> Layouter<'a> {
             cuts = il.cuts;
             clamped = il.done;
             end_overflow = il.end_overflow;
+            empty_inlines = std::mem::take(&mut il.empty_inlines);
             reversed = il.reversed;
             h
         };
@@ -1244,6 +1248,7 @@ impl<'a> Layouter<'a> {
             None
         };
         b.lines = lines;
+        b.empty_inlines = (!empty_inlines.is_empty()).then(|| empty_inlines.into_boxed_slice());
         let mut marker = marker;
         if let Some(marker) = &mut marker {
             marker.prepare(b, &mut self.measurer);
@@ -1536,6 +1541,8 @@ struct InlineLayout<'l, 'a> {
     join_next: bool,
     indent: f32,
     end_overflow: f32,
+    /// See [`LayoutBox::empty_inlines`].
+    empty_inlines: Vec<(rabbithole_dom::NodeId, f32, f32)>,
     /// Plaintext lines that use the opposite paragraph direction.
     reversed: Option<Box<Vec<usize>>>,
     /// `line-clamp`: lines that may be shown.
@@ -3322,6 +3329,22 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
+    /// The empty inlines of a line that is not made (nothing on it takes
+    /// space) keep the place they would have on it, as in other browsers.
+    fn place_empty_inlines(&mut self) {
+        let free = self.cur.align_right - self.cur.x;
+        let shift = self.align_shift(self.line_align(true), free);
+        let rtl = self.cstyle.direction == Direction::Rtl;
+        let (l, r) = (self.cur.left, self.cur.right);
+        let y = self.line_y() - self.content_y;
+        for bg in &self.cur.bg {
+            let Some(node) = item_elem(self.items, bg.item) else { continue };
+            let (rx, ry) = self.rel_of(bg.item);
+            let x = if rtl { r - (bg.x - l) } else { bg.x };
+            self.empty_inlines.push((node, x + shift + rx - self.content_x, y + ry));
+        }
+    }
+
     fn mirror_line(&mut self) {
         let (l, r) = (self.cur.left, self.cur.right);
         let used = self.cur.x - l;
@@ -3657,6 +3680,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     let free = self.cur.align_right - self.cur.left;
                     let shift = self.align_shift(align, free);
                     self.place_line_abs(shift);
+                }
+                if !self.cur.bg.is_empty() {
+                    self.place_empty_inlines();
                 }
                 return;
             }

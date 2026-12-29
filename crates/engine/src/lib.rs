@@ -5894,8 +5894,9 @@ impl Page {
                 if self.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::Inline) {
                     for child_rect in self.split_block_rects(node) {
                         rect = Some(match rect {
-                            Some(r) => r.union(&child_rect),
-                            None => child_rect,
+                            // (An empty part of it adds nothing.)
+                            Some(r) if r.w > 0.0 || r.h > 0.0 => r.union(&child_rect),
+                            _ => child_rect,
                         });
                     }
                 }
