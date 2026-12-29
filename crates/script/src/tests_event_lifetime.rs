@@ -315,3 +315,34 @@ fn event_lifetime_prototypes_of_exports() {
         "#), ["[object WebAssembly.Memory] function false"], "{fill}");
     }
 }
+
+/// A walker keeps its filter, and the filter goes with the walker.
+#[test]
+fn event_lifetime_filter_of_a_walker() {
+    for make in ["createTreeWalker", "createNodeIterator"] {
+        let (mut env, mut host) = setup("<body><p><i></i></p></body>");
+        run(&mut env, &mut host, &format!(r#"
+            var made = [], walker = (() => {{
+                const filter = {{ acceptNode: (n) => n.localName === 'i' ? 1 : 3 }};
+                globalThis.saved = filter;
+                return document.{make}(document.body, 1, filter);
+            }})();
+            delete walker.filter;
+        "#));
+        let filter = global_object(&mut host, "saved");
+        run(&mut env, &mut host, "saved = null;");
+        host.gc();
+        host.gc();
+        assert!(host.realm().heap.try_get(filter).is_some());
+        assert_eq!(run(&mut env, &mut host, r#"
+            for (let i = 0; i < 4000; i++) made.push({ acceptNode: () => 2 });
+            console.log(walker.nextNode().localName, walker.nextNode());
+            made = null;
+        "#), ["i null"], "{make}");
+        run(&mut env, &mut host, "walker = null; void 0;");
+        host.gc();
+        host.gc();
+        assert!(host.realm().heap.try_get(filter).is_none(), "{make}: the filter stays");
+        assert!(env.errors().is_empty(), "{:?}", env.errors());
+    }
+}

@@ -1596,6 +1596,8 @@ pub enum SessionChange {
 pub(crate) fn trace_host_data(data: &dyn std::any::Any, visit: &mut dyn FnMut(ObjectId)) {
     if let Some(event) = data.downcast_ref::<crate::events::EventData>() {
         event.trace(visit);
+    } else if let Some(walker) = data.downcast_ref::<crate::misc::WalkerData>() {
+        walker.trace(visit);
     } else {
         debug_assert!(false, "host data that says it holds objects and does not name them");
     }
