@@ -4977,11 +4977,12 @@ fn dialog_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
 fn dialog_request_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "requestClose")?;
     let value = arg_str_opt(realm, args, 0)?;
-    request_dialog_close(realm, n, value, None)?;
+    request_dialog_close(realm, n, value, None, false)?;
     Ok(Value::Undefined)
 }
 
-pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Option<String>, source: Option<NodeRef>) -> JsResult<()> {
+/// `by_user`: the user asks, not a script.
+pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Option<String>, source: Option<NodeRef>, by_user: bool) -> JsResult<()> {
     if !dialog_document_is_active(node.doc)
         || with_doc(node.doc, |doc| !doc.is_connected(node.node) || doc.attr(node.node, "open").is_none())
     {
@@ -4991,8 +4992,10 @@ pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Opti
     if !host.borrow_mut().dialog_close_requests.insert(node) {
         return Ok(());
     }
-    let canceled = crate::events::dispatch(realm, TargetKey::Node(node), "cancel", crate::EventInit::simple(false, true), true).default_prevented;
+    let cancelable = !by_user || host.borrow().may_keep_open;
+    let canceled = crate::events::dispatch(realm, TargetKey::Node(node), "cancel", crate::EventInit::simple(false, cancelable), true).default_prevented;
     host.borrow_mut().dialog_close_requests.remove(&node);
+    if canceled && by_user { host.borrow_mut().may_keep_open = false; }
     if !canceled {
         close_dialog(realm, node, value, source)?;
     }
@@ -5048,7 +5051,7 @@ pub(crate) fn activate_dialog_command(realm: &mut Realm, target: NodeRef, source
             if command == "close" {
                 let _ = close_dialog(realm, target, value, Some(source));
             } else {
-                let _ = request_dialog_close(realm, target, value, Some(source));
+                let _ = request_dialog_close(realm, target, value, Some(source), false);
             }
         }
         _ => {}
@@ -5401,6 +5404,7 @@ pub(crate) fn set_user_activation(realm: &mut Realm, _: Value, args: &[Value]) -
         let mut st = state.borrow_mut();
         st.activation_until = until;
         st.has_been_active = true;
+        st.may_keep_open = true;
     } else {
         // Spending it takes it from every document.
         state().borrow_mut().activation_until = 0.0;
@@ -5451,6 +5455,23 @@ pub(crate) fn has_sticky_activation(_: &mut Realm, _: Value, _: &[Value]) -> JsR
 /// is enabled in this document.
 pub(crate) fn fullscreen_allowed(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Bool(with_env(|env| env.fullscreen_allowed())))
+}
+
+/// `N.closeWatchers(n)`: how many are active now.
+pub(crate) fn close_watchers(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = realm.to_number(arg(args, 0))?;
+    state().borrow_mut().close_watchers = n as u32;
+    Ok(Value::Undefined)
+}
+
+/// `N.mayKeepOpen(spend)`: may a page that cancels keep open what the user
+/// asks to close? (`spend`: it did.)
+pub(crate) fn may_keep_open(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let spend = realm.to_boolean(&arg(args, 0));
+    let host = state();
+    let may = host.borrow().may_keep_open;
+    if spend { host.borrow_mut().may_keep_open = false; }
+    Ok(Value::Bool(may))
 }
 
 pub(crate) fn open_popovers(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {

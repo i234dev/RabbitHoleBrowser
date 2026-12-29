@@ -1763,6 +1763,7 @@ impl App {
                 self.request_redraw();
             }
             BackStep::Ignore => {}
+            BackStep::History | BackStep::CloseTab | BackStep::Background if cfg!(target_os = "android") && self.tab().is_some_and(|tab| tab.close_in_page()) => {}
             BackStep::History => self.go_history(-1),
             BackStep::CloseTab => self.close_to_opener(),
             BackStep::Background => {

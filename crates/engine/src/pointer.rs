@@ -1170,7 +1170,14 @@ impl Engine {
         self.settle(page, false)
     }
 
-    /// Escape requests closure of the top layer or a script close watcher.
+    /// Is there something that a close request of the user closes: a dialog, a
+    /// popover or a script close watcher?
+    pub fn has_close_target(&self, page: &Page) -> bool {
+        page.doc.last_close_request_target().is_some_and(|(node, _)| page.doc.popover_open(node) || page.doc.dialog_closed_by(node) != "none")
+            || page.script.host.as_ref().is_some_and(|host| host.has_close_watcher())
+    }
+
+    /// Escape, or Back on a phone, requests closure of the top layer or a script close watcher.
     pub fn cancel_modal(&self, page: &mut Page) -> Option<ScriptOutcome> {
         let target = page.doc.last_close_request_target();
         if let Some(outcome) = self.close_request(page, None, target.map_or(0, |(_, sequence)| sequence)) {

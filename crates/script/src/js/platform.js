@@ -740,35 +740,39 @@
 
   // ------------------------------------------------------------- CloseWatcher
   const watchers = [];
+  // (Asked by the user, `cancel` keeps it open only if the user did something
+  // in the page since the last time it did.)
+  function requestClose(watcher, byUser) {
+    const state = watcher[S];
+    if (!state.active || state.canceling) return;
+    state.canceling = true;
+    try {
+      if (watcher.dispatchEvent(new Event('cancel', { cancelable: !byUser || N.mayKeepOpen(false) }))) watcher.close();
+      else if (byUser) N.mayKeepOpen(true);
+    } finally {
+      state.canceling = false;
+    }
+  }
   class CloseWatcher extends g.EventTarget {
     constructor(options = {}) {
       super();
       if (options.signal && options.signal.aborted) { hidden(this, S, { active: false }); return; }
       hidden(this, S, { active: true, canceling: false, order: N.nextCloseSequence() });
       watchers.push(this);
+      N.closeWatchers(watchers.length);
       if (options.signal) options.signal.addEventListener('abort', () => this.destroy());
     }
-    requestClose() {
-      const state = this[S];
-      if (!state.active || state.canceling) return;
-      state.canceling = true;
-      try {
-        if (this.dispatchEvent(new Event('cancel', { cancelable: true }))) this.close();
-      } finally {
-        state.canceling = false;
-      }
-    }
+    requestClose() { requestClose(this, false); }
     close() { if (!this[S].active) return; this.destroy(); this.dispatchEvent(new Event('close')); }
-    destroy() { this[S].active = false; const i = watchers.indexOf(this); if (i >= 0) watchers.splice(i, 1); }
+    destroy() { this[S].active = false; const i = watchers.indexOf(this); if (i >= 0) { watchers.splice(i, 1); N.closeWatchers(watchers.length); } }
   }
   tag(CloseWatcher, 'CloseWatcher');
   N.installHandlers(CloseWatcher.prototype, ['cancel', 'close']);
   define('CloseWatcher', CloseWatcher);
-  const requestCloseWatcher = CloseWatcher.prototype.requestClose;
   N.setFactory('closeWatcherRequest', (after) => {
     const watcher = watchers[watchers.length - 1];
     if (!watcher || watcher[S].order <= after) return false;
-    requestCloseWatcher.call(watcher);
+    requestClose(watcher, true);
     return true;
   });
 

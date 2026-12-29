@@ -185,6 +185,38 @@ fn close_watchers_and_modeless_dialogs_are_ordered_for_escape() {
 }
 
 #[test]
+fn a_page_keeps_open_what_the_user_closes_once_for_each_press() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=d></dialog><dialog id=held closedby=none></dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert!(!engine.has_close_target(&page));
+    eval(&engine, &mut page, "var log = []; d.oncancel = e => { log.push(e.cancelable); e.preventDefault() }; d.showModal()");
+    assert!(engine.has_close_target(&page));
+    assert!(engine.cancel_modal(&mut page).is_some());
+    assert_eq!(eval(&engine, &mut page, "d.open + '|' + log.splice(0)"), "false|false", "nobody touched the page");
+    eval(&engine, &mut page, "d.showModal()");
+    engine.key_input(&mut page, "a", "KeyA", true, Default::default());
+    assert!(engine.cancel_modal(&mut page).is_some());
+    assert_eq!(eval(&engine, &mut page, "d.open + '|' + log.splice(0)"), "true|true");
+    assert!(engine.cancel_modal(&mut page).is_some());
+    assert_eq!(eval(&engine, &mut page, "d.open + '|' + log.splice(0)"), "false|false", "the second time in a row");
+    // A script that asks is no user.
+    assert_eq!(eval(&engine, &mut page, "d.showModal(); d.requestClose(); const kept = d.open; d.close(); kept + '|' + log.splice(0)"), "true|true");
+
+    eval(&engine, &mut page, "var w = new CloseWatcher(); w.oncancel = e => { log.push(e.cancelable); e.preventDefault() }; w.onclose = () => log.push('close')");
+    assert!(engine.has_close_target(&page));
+    engine.cancel_modal(&mut page);
+    assert_eq!(eval(&engine, &mut page, "log.splice(0).join()"), "false,close");
+    assert!(!engine.has_close_target(&page));
+    // What the user cannot close does not take Back.
+    eval(&engine, &mut page, "held.showModal()");
+    assert!(!engine.has_close_target(&page));
+}
+
+#[test]
 fn modal_light_dismiss_requires_press_and_release_outside() {
     let mut engine = engine();
     let mut page = engine.load_html(

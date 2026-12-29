@@ -305,6 +305,8 @@ pub enum ToContent {
     /// The UI leaves fullscreen (Back, system gesture): the page's
     /// fullscreen elements are unfullscreened and `fullscreenchange` fires.
     ExitFullscreen,
+    /// Back on a phone: close the dialog, popover or close watcher on top.
+    CloseRequest,
     /// The system is short of memory (or the app went to the background):
     /// drop paint caches and unreferenced shared images, collect script
     /// garbage. The next paint rebuilds what was dropped.
@@ -499,6 +501,8 @@ pub struct PageState {
     pub manual_scroll: bool,
     /// The viewport meta does not rule out double-tap zoom.
     pub double_tap: bool,
+    /// Something in the page closes when the user asks (`CloseRequest`).
+    pub closable: bool,
 }
 
 impl PageState {

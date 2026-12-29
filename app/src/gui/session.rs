@@ -3610,6 +3610,38 @@ mod frame_link_tests {
         windows_without_a_press_are_blocked();
     }
 
+    /// Back on a phone closes what the page has on top, and a page that keeps
+    /// it open, or opens another one, holds Back only as often as it was pressed.
+    #[test]
+    fn back_closes_a_dialog_in_the_page_first_and_is_not_held_for_ever() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20")), 0);
+        let back = |s: &mut Session| s.app.tab().is_some_and(|tab| tab.close_in_page());
+        let closable = |s: &Session| s.app.tab().is_some_and(|tab| tab.state.closable);
+        assert!(!back(&mut s), "nothing is open");
+        s.eval("document.body.innerHTML = `<button style='position:fixed;left:0;top:0;width:90px;height:28px'>b</button><dialog id=d>d</dialog><div id=p popover>p</div>`; d.showModal(); 1").unwrap();
+        assert!(s.pump_until(LONG, |s| closable(s)));
+        assert!(back(&mut s), "without a press the page has Back once");
+        assert!(s.pump_until(LONG, |s| !closable(s)));
+        assert_eq!(s.eval("d.open").unwrap(), "false");
+        s.eval("p.showPopover(); 1").unwrap();
+        assert!(s.pump_until(LONG, |s| closable(s)));
+        assert!(!back(&mut s), "and not again");
+        press(&mut s, 0, 0, Modifiers::default());
+        s.eval("p.hidePopover(); window.n = 0; window.next = () => { n++; const w = new CloseWatcher(); w.onclose = next }; next(); 1").unwrap();
+        assert!(s.pump_until(LONG, |s| closable(s)));
+        assert!(back(&mut s), "once for the press");
+        s.run_script("wait 0.5");
+        assert_eq!(s.eval("n").unwrap(), "2", "it made another one");
+        assert!(closable(&s) && !back(&mut s), "for which Back goes on");
+        for _ in 0..9 { press(&mut s, 0, 0, Modifiers::default()); }
+        let mut times = 0;
+        while back(&mut s) { times += 1; s.run_script("wait 0.3"); }
+        assert_eq!(times, 4, "however often it was pressed");
+        s.finish();
+    }
+
     /// The notice of a page that also hangs is below the bar that says so,
     /// and both have their buttons.
     #[test]

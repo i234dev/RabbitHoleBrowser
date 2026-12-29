@@ -20,6 +20,8 @@ pub(super) const ACTIVATION: Duration = Duration::from_secs(5);
 /// How long after a press a page may cover the window. The renderer holds the
 /// page to `ACTIVATION`; its word of it may take longer on a busy page.
 const COVER_ACTIVATION: Duration = Duration::from_secs(10);
+/// How many times in a row a page may take Back at most.
+const MAX_CLOSES: u8 = 4;
 
 /// A page that has a fullscreen element, as the browser sees it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +104,9 @@ pub struct Tab {
     pub(super) app_ask: Option<super::app_links::Ask>,
     /// When the last press was that has not let the page cover the window.
     pressed: Cell<Option<Instant>>,
+    /// How many times in a row the page may still take Back to close
+    /// something of its own (see `close_in_page`).
+    closes: Cell<u8>,
     /// What the browser makes of the page's wish to cover the window.
     cover: Cover,
     /// The tab whose page opened this one in front of it: shown again when
@@ -294,6 +299,7 @@ impl Tab {
             led: None,
             app_ask: None,
             pressed: Cell::new(None),
+            closes: Cell::new(1),
             cover: Cover::default(),
             return_to: None,
             for_link: false,
@@ -390,6 +396,7 @@ impl Tab {
     fn dispatch(&self, msg: ToContent, at: Option<Instant>) {
         if let Some(press) = self.presses.note_at(&msg, at) {
             self.pressed.set(Some(press.at));
+            self.closes.set((self.closes.get() + 1).min(MAX_CLOSES));
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
@@ -407,6 +414,20 @@ impl Tab {
     pub fn forget_press(&self) {
         self.presses.forget();
         self.pressed.set(None);
+        self.closes.set(1);
+    }
+
+    /// Back closes a dialog, a popover or what a script watches in the page
+    /// first. The page says what it has open, so it could hold Back for ever:
+    /// it has it once, and once more for each press of the user in it.
+    pub fn close_in_page(&self) -> bool {
+        let Some(left) = self.closes.get().checked_sub(1) else { return false };
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.embeds.close_request() { self.closes.set(left); return true; }
+        if !self.state.closable { return false; }
+        self.closes.set(left);
+        if let Some(content) = &self.content { content.send(ToContent::CloseRequest); }
+        true
     }
 
     /// Does the page cover the window? The renderer says whether it has a

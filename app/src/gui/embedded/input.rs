@@ -530,6 +530,15 @@ impl Tree {
         state.inner_scroll_target = child.is_some();
     }
 
+    /// Ask the frame that has the focus to close what is on top in it.
+    /// `false`: it has nothing to close.
+    pub(in crate::gui) fn close_request(&self) -> bool {
+        let Target::Child(route) = self.input.focus.get() else { return false };
+        let Some(doc) = self.document(route).filter(|doc| doc.state.closable) else { return false };
+        doc.handle.send(ToContent::CloseRequest);
+        true
+    }
+
     pub(in crate::gui) fn captures_keyboard(&self) -> bool {
         self.input.focus.get() != Target::Root
     }

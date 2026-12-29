@@ -1644,6 +1644,7 @@ impl Worker {
         let Some(page) = self.page.as_mut() else { return };
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let overscroll_kept = self.engine.overscroll_kept(page);
+        let closable = self.engine.has_close_target(page);
         let lines = page.take_console();
         let favicon = page.favicon();
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
@@ -1685,6 +1686,7 @@ impl Worker {
             wide_viewport,
             manual_scroll,
             double_tap: !zoom.for_phones,
+            closable,
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -1963,6 +1965,7 @@ impl Worker {
                 self.refresh_find(true);
             }
             ToContent::FindStep(delta) => self.find_step(delta),
+            ToContent::CloseRequest => { self.close_top(); }
             ToContent::ExitFullscreen => {
                 if self.page.as_mut().is_some_and(|p| p.exit_fullscreen_all()) {
                     // Said now: a press that waits behind this may cover the
@@ -5851,10 +5854,7 @@ impl Worker {
             return;
         }
         // Escape closes the topmost modal dialog (after its `cancel`).
-        if k.key == "Escape" && self.page_op(|engine, page| engine.cancel_modal(page).map_or((false, ScriptOutcome::default()), |o| (true, o))).unwrap_or(false) {
-            self.dirty = true;
-            return;
-        }
+        if k.key == "Escape" && self.close_top() { return; }
         if self.control_default(k) {
             return;
         }
@@ -5863,6 +5863,13 @@ impl Worker {
         } else {
             self.page_key(k);
         }
+    }
+
+    /// The user asks to close what is on top in the page. Whether there was something.
+    fn close_top(&mut self) -> bool {
+        let closed = self.page_op(|engine, page| engine.cancel_modal(page).map_or((false, ScriptOutcome::default()), |o| (true, o))).unwrap_or(false);
+        if closed { self.dirty = true; }
+        closed
     }
 
     /// Copy, cut or paste as the document does it. False: it does not, and

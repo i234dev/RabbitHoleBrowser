@@ -739,6 +739,8 @@ impl ScriptHost {
         };
         let state = Rc::new(RefCell::new(HostState {
             has_been_active: false,
+            may_keep_open: false,
+            close_watchers: 0,
             activation_until: 0.0,
             agent_cluster,
             indexed_db: None,
@@ -1226,10 +1228,15 @@ impl ScriptHost {
         })
     }
 
+    /// Has the document an active `CloseWatcher`?
+    pub fn has_close_watcher(&self) -> bool { self.state.borrow().close_watchers > 0 }
+
+    /// The user asks to close `dialog`, or else the last close watcher made
+    /// after `after`. Whether there was one.
     pub fn close_request(&mut self, env: &mut dyn HostEnv, dialog: Option<NodeId>, after: u64) -> bool {
         self.enter(env, |realm| {
             if let Some(dialog) = dialog {
-                let _ = element::request_dialog_close(realm, NodeRef::main(dialog), None, None);
+                let _ = element::request_dialog_close(realm, NodeRef::main(dialog), None, None, true);
                 shadow::flush(realm);
                 return true;
             }

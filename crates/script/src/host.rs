@@ -289,6 +289,11 @@ impl HostState {
 pub struct HostState {
     /// The document has had a user activation.
     pub(crate) has_been_active: bool,
+    /// The user did something in the document since a `cancel` event last kept
+    /// open what the user asked to close (HTML history-action activation).
+    pub(crate) may_keep_open: bool,
+    /// How many `CloseWatcher`s are active.
+    pub(crate) close_watchers: u32,
     /// When the document's own transient user activation ends, on the clock
     /// of [`crate::env::HostEnv::now_ms`].
     pub(crate) activation_until: f64,
