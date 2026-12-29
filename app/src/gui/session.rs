@@ -1142,20 +1142,20 @@ mod process_tests {
         let server = Server::start();
         let mut s = Session::new(None, false).unwrap();
         let sleeps = || sites::SLEEPS.with(std::cell::Cell::get);
-        let before = sleeps();
+        let waits = || crate::gui::embedded::WAITS.with(std::cell::Cell::get);
+        let before = (sleeps(), waits());
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{}/opaque-swap", server.port)), 0);
-        let (mut waited, mut longest) = (0, Duration::ZERO);
+        let mut longest = Duration::ZERO;
         assert!(s.pump_until(Duration::from_secs(60), |s| {
-            waited += s.app.tab().unwrap().embeds.waiting_frames();
             // What the timer does at each turn of the loop, starts included.
             let at = Instant::now();
             s.app.check_embedded_loads();
             longest = longest.max(at.elapsed());
             s.app.tab().unwrap().title == "changed"
         }));
-        println!("longest turn {longest:?}, frames seen waiting {waited}");
-        assert_eq!(sleeps(), before);
-        assert!(waited > 0, "the places were never full");
+        println!("longest turn {longest:?}, waits {}", waits() - before.1);
+        assert_eq!(sleeps(), before.0);
+        assert!(waits() > before.1, "the places were never full");
         s.expect_frames(2, Duration::from_secs(20)).unwrap();
         assert_eq!(s.app.tab().unwrap().embeds.waiting_frames(), 0);
         assert_eq!(s.stats.crashes, 0);

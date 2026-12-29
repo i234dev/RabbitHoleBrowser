@@ -246,6 +246,12 @@ struct Waiting {
     until: Instant,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a sandboxed frame of this thread's browser had to wait.
+    pub(super) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a sandboxed frame can go now.
 enum Place {
     Free,
@@ -639,6 +645,8 @@ impl Tree {
                 Place::Soon => {
                     let until = waited.map_or_else(|| Instant::now() + PLACE_WAIT, |w| w.until);
                     self.nodes[pos].waiting = Some(Waiting { request, handoffs, tab, until });
+                    #[cfg(test)]
+                    WAITS.with(|n| n.set(n.get() + 1));
                     return;
                 }
                 Place::Full => {
