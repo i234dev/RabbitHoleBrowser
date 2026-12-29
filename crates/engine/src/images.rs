@@ -886,6 +886,11 @@ pub struct ImageState {
     bg_pending: HashMap<String, String>,
     /// Page scroll at the last sync (scroll-driven syncs are throttled).
     last_sync_scroll: (f32, f32),
+    /// Images wait to come near (`Status::Deferred`).
+    waiting: bool,
+    /// Offsets of the scroll containers at the last look at the waiting
+    /// images in them, since the last sync.
+    looked: HashMap<NodeId, (f32, f32)>,
     /// Image elements in the document at a DOM epoch.
     image_nodes: Option<(u64, Vec<NodeId>)>,
     /// A synchronous layout read can refresh image_nodes before sync_images.
@@ -965,6 +970,8 @@ impl Default for ImageState {
             favicon: None,
             bg_pending: HashMap::new(),
             last_sync_scroll: (0.0, 0.0),
+            waiting: false,
+            looked: HashMap::new(),
         }
     }
 }
@@ -1133,14 +1140,17 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
     }
 }
 
-fn collect_rects(b: &LayoutBox, want: &HashSet<NodeId>, out: &mut HashMap<NodeId, Rect>) {
+/// The boxes of the wanted elements, and whether they can be seen away from
+/// there: they are, or are in, a scroller or a moved box.
+fn collect_rects(b: &LayoutBox, moved: bool, want: &HashSet<NodeId>, out: &mut HashMap<NodeId, (Rect, bool)>) {
+    let moved = moved || b.scroll_container || b.fixed || b.style.position == rabbithole_style::Position::Sticky || b.style.has_transform();
     if let Some(n) = b.node {
         if want.contains(&n) && !out.contains_key(&n) {
-            out.insert(n, b.rect);
+            out.insert(n, (b.rect, moved));
         }
     }
     for c in &b.children {
-        collect_rects(c, want, out);
+        collect_rects(c, moved, want, out);
     }
 }
 
@@ -1536,6 +1546,7 @@ impl Engine {
         page.image_state.preloads_dirty = false;
         page.image_state.clock.get_or_insert(self.start);
         page.image_state.last_sync_scroll = page.page_scroll;
+        page.image_state.looked.clear();
         let vp = page.viewport;
         rabbithole_css::media::set_color_scheme(page.color_scheme());
         let dpr = self.device_pixel_ratio;
@@ -1581,7 +1592,7 @@ impl Engine {
             .collect();
         let mut rects = HashMap::new();
         if !want.is_empty() {
-            collect_rects(&page.layout.root, &want, &mut rects);
+            collect_rects(&page.layout.root, false, &want, &mut rects);
         }
         let view = Rect::new(page.page_scroll.0 - LAZY_MARGIN, page.page_scroll.1 - LAZY_MARGIN, vp.width + 2.0 * LAZY_MARGIN, vp.height + 2.0 * LAZY_MARGIN);
         // Images far from the visible area wait for scrolling (see
@@ -1601,7 +1612,7 @@ impl Engine {
         let mut csp: Option<Vec<rabbithole_net::csp::Policy>> = None;
         let mut blobs = HashMap::new();
         for n in nodes {
-            let layout_w = rects.get(&n).map(|r| r.w);
+            let layout_w = rects.get(&n).map(|(r, _)| r.w);
             // (Dangling markup: not fetched.)
             let preload = page.doc.is_element(n, "link");
             let choice = if preload {
@@ -1672,11 +1683,10 @@ impl Engine {
             page.image_state.skipped.remove(&n);
             let lazy = scripting && is_lazy(&page.doc, n);
             if lazy && !script_nodes.contains(&n) && page.doc.is_connected(n) {
-                let near = !page.frame_hidden && rects.get(&n).is_some_and(|r| {
+                let near = !page.frame_hidden && rects.get(&n).is_some_and(|&(r, moved)| {
                     !r.intersect(&view).is_empty() || r.is_empty() && r.y >= view.y && r.y <= view.bottom()
-                })
-                    // A sticky box can be far from where its page has it.
-                    || !page.frame_hidden && !page.display_list.sticky.is_empty() && page.layout.near_scrollports(&page.doc, n, auto_view, LAZY_MARGIN, page.page_scroll);
+                        || moved && page.layout.near_scrollports(&page.doc, n, auto_view, LAZY_MARGIN, page.page_scroll)
+                });
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     page.image_state.reqs.insert(n, Req { url: key, cors, density, status: Status::Deferred, delays_load: false, removed: false });
@@ -1826,17 +1836,17 @@ impl Engine {
                 let wanted: HashSet<NodeId> = fetch_nodes.iter().filter(|(_, k)| started.contains(k)).map(|(n, _)| *n).collect();
                 let mut boxes = HashMap::new();
                 if !wanted.is_empty() {
-                    collect_rects(&page.layout.root, &wanted, &mut boxes);
+                    collect_rects(&page.layout.root, false, &wanted, &mut boxes);
                 }
                 let dpr = self.device_pixel_ratio.max(1.0);
                 for (n, k) in &fetch_nodes {
-                    let Some(r) = boxes.get(n).filter(|r| r.w > 0.0 || r.h > 0.0) else { continue };
+                    let Some((r, _)) = boxes.get(n).filter(|(r, _)| r.w > 0.0 || r.h > 0.0) else { continue };
                     let e = hints.entry(k.clone()).or_insert((0.0, 0.0));
                     *e = (e.0.max(r.w * dpr), e.1.max(r.h * dpr));
                 }
                 // One use of the URL without a size is as big as anything.
                 for (n, k) in &fetch_nodes {
-                    if !boxes.get(n).is_some_and(|r| r.w > 0.0 || r.h > 0.0) {
+                    if !boxes.get(n).is_some_and(|(r, _)| r.w > 0.0 || r.h > 0.0) {
                         hints.remove(k);
                     }
                 }
@@ -1847,6 +1857,7 @@ impl Engine {
             page.image_state.set_loaded(!page.has_scripts_to_come());
             page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
         }
+        page.image_state.waiting = page.image_state.reqs.values().any(|r| r.status == Status::Deferred);
         changed
     }
 
@@ -1872,6 +1883,41 @@ impl Engine {
         let moved = (page.page_scroll.0 - lx).abs().max((page.page_scroll.1 - ly).abs());
         // Lazy images start 1250px ahead, so checking every 250px is plenty.
         if moved < 250.0 {
+            return;
+        }
+        if self.sync_images(page) {
+            self.relayout_only(page);
+        }
+        self.schedule_image_variants(page);
+    }
+
+    /// The same after a scroll of the container `node`, at `before` until now
+    /// (a strip of pictures, a list with a scrollbar of its own): only the
+    /// images still waiting inside it are looked at.
+    pub(crate) fn sync_scroller_images(&self, page: &mut Page, node: NodeId, before: (f32, f32)) {
+        if !page.image_state.waiting || page.frame_hidden {
+            return;
+        }
+        let Some(&at) = page.scroll_offsets.get(&node) else { return };
+        let from = *page.image_state.looked.entry(node).or_insert(before);
+        if (at.0 - from.0).abs().max((at.1 - from.1).abs()) < 250.0 {
+            return;
+        }
+        page.image_state.looked.insert(node, at);
+        let view = Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
+        let auto_margin = (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
+        let ahead = Rect::new(view.x - LAZY_MARGIN, view.y - LAZY_MARGIN, view.w + 2.0 * LAZY_MARGIN, view.h + 2.0 * LAZY_MARGIN);
+        let near = page.image_state.reqs.iter().any(|(&n, r)| {
+            r.status == Status::Deferred && page.doc.is_connected(n)
+                && std::iter::successors(page.doc.flat_parent(n), |&p| page.doc.flat_parent(p)).any(|p| p == node)
+                && if is_lazy(&page.doc, n) {
+                    page.layout.box_of(&page.doc, n).is_some_and(|b| !b.rect.intersect(&ahead).is_empty() || b.rect.is_empty() && b.rect.y >= ahead.y && b.rect.y <= ahead.bottom())
+                        || page.layout.near_scrollports(&page.doc, n, view, LAZY_MARGIN, page.page_scroll)
+                } else {
+                    page.layout.near_scrollports(&page.doc, n, view, auto_margin, page.page_scroll)
+                }
+        });
+        if !near {
             return;
         }
         if self.sync_images(page) {

@@ -4521,7 +4521,7 @@ impl Engine {
     /// The offset uses layout axes. Only relative scrolls carry a
     /// displacement, expressed in the physical axes of scroll-state().
     fn apply_scroll_motion(&self, page: &mut Page, node: NodeId, offset: (f32, f32), delta: Option<(f32, f32)>) {
-        page.scroll_offsets.insert(node, offset);
+        let before = page.scroll_offsets.insert(node, offset).unwrap_or_default();
         page.incr.element_moved = true;
         page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
         page.anim.tl_pending |= page.anim.has_timelines();
@@ -4548,6 +4548,7 @@ impl Engine {
         if !page.styles.carousel.is_empty() {
             self.flush_display_list(page);
         }
+        self.sync_scroller_images(page, node, before);
         self.resume_visible_lazy_frames(page);
     }
 
@@ -5894,8 +5895,9 @@ impl Page {
                 if self.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::Inline) {
                     for child_rect in self.split_block_rects(node) {
                         rect = Some(match rect {
-                            Some(r) => r.union(&child_rect),
-                            None => child_rect,
+                            // (An empty part of it adds nothing.)
+                            Some(r) if r.w > 0.0 || r.h > 0.0 => r.union(&child_rect),
+                            _ => child_rect,
                         });
                     }
                 }

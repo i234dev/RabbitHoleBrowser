@@ -2216,6 +2216,7 @@ pub(crate) fn translate_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
         m.x += dx;
         m.baseline += dy;
     }
+    b.move_empty_inlines(|_| (dx, dy));
     if let Some(r) = &mut b.col_rules {
         for r in r.iter_mut() {
             *r = r.translate(dx, dy);
