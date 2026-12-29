@@ -3036,6 +3036,18 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
     }
 }
 
+/// The file at `url` goes to the tab that was told to load it: from here on its
+/// document is one of the user's own files. Its scripts are asked for before
+/// it commits, as those of a page are after its response.
+fn own_file_delivered(process: &Process, url: &Url) {
+    let entries: Vec<_> = lock(&process.tabs).values().filter(|entry| entry.embedded.is_none()).cloned().collect();
+    for entry in entries {
+        if !lock(&entry.document).loads_file(url) { continue; }
+        let network = lock(&entry.loader).fetcher.local_network.clone();
+        if let Some(network) = network { network.delivered_file(); }
+    }
+}
+
 /// Serve bounded reads only within the selection held by this file process.
 fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     let reply = move |process: &Process, result: Result<rabbithole_engine::net::Response, FetchError>| process.send(&ToRenderer::Reply { id, payload: RpcReply::File(result) });
@@ -3060,6 +3072,7 @@ fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     let started = spawn_stream_thread(format!("rabbithole-file-{id}"), move || {
         let result = worker.selection.read(&url);
         worker.release_slot();
+        if result.is_ok() { own_file_delivered(&worker, &url); }
         reply(&worker, result);
     });
     if !started {
@@ -4872,6 +4885,44 @@ pub(crate) mod tests {
         assert!(matches!(file.call(2, RpcCall::ReadFile { url: u("http://127.0.0.1/") }), RpcReply::File(Err(FetchError::UnsupportedScheme(_)))));
         let result = file.fetch(3, Request::get(url));
         assert!(result.is_err(), "NetStart never reads files, even for a file process");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_the_user_opens_reaches_this_device_before_it_commits() {
+        use rabbithole_engine::net::local_network::LocalNetwork;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let script = u(&format!("http://127.0.0.1:{}/s.js", listener.local_addr().unwrap().port()));
+        std::thread::spawn(move || for mut conn in listener.incoming().flatten() {
+            let _ = conn.read(&mut [0; 2048]);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 2\r\nConnection: close\r\n\r\n1;");
+        });
+        let dir = std::env::temp_dir().join(format!("rh-ipc-own-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.html"), "own").unwrap();
+        let file = file_url(&dir.join("a.html"));
+        let (mut cfg, _jar) = cfg_with_jar();
+        cfg.loader.fetcher.local_network = Some(LocalNetwork::default());
+        let (process, end) = rig(&[sites::FILE], true, &cfg);
+        process.selection.select(&file);
+        let (entry, _rx) = rig_tab(&process, 1, 1, &cfg, &file.to_string());
+        let raw = Raw::new(end);
+        let ask = |id| {
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1, restrictions: Default::default() });
+            raw.fetch(id, Request::get(script.clone()).from_client(Initiator::Opaque(Some(file.clone()))).with_dest(Destination::Script)).is_ok()
+        };
+        // Reading a file the tab was not sent to says nothing of its document.
+        assert!(matches!(raw.call(1, RpcCall::ReadFile { url: file.clone() }), RpcReply::File(Ok(_))));
+        assert!(!ask(2));
+        {
+            let mut document = lock(&entry.document);
+            document.sent(&ToContent::Navigate { request: Request::get(file.clone()).from_client(Initiator::Browser), push_history: true });
+            let load = document.loads.sent();
+            assert!(document.accept_load(&FromContent::LoadSeen(load)));
+        }
+        assert!(!ask(3), "nothing was delivered yet");
+        assert!(matches!(raw.call(4, RpcCall::ReadFile { url: file.clone() }), RpcReply::File(Ok(_))));
+        assert!(ask(5));
         let _ = std::fs::remove_dir_all(dir);
     }
 

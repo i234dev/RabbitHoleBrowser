@@ -333,6 +333,11 @@ impl DocumentState {
         request
     }
 
+    /// Whether the tab was told to load the file at `url`.
+    pub(super) fn loads_file(&self, url: &Url) -> bool {
+        url.scheme == "file" && self.issued.as_ref().is_some_and(|request| same_target(&request.url, url))
+    }
+
     pub(super) fn issued_origin(&self) -> Option<String> {
         self.issued.as_ref().map(|request| request.url.origin())
     }
