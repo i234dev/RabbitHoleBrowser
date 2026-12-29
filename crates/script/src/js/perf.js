@@ -937,7 +937,10 @@
     // ---------------------------------------------------------------- Long Tasks
     // The host reports every task of 50 ms or more; they are kept apart from
     // the performance timeline (at most 200) and only reach observers.
-    if (g.document && N.setLongTaskHook) {
+    // (Not in a worker: these entries are of windows only. An entry made at the
+    // end of a big task, kept for good, would also hold the last place of a
+    // table of objects that is empty but for a few.)
+    if (N.workerInfo() === null && N.setLongTaskHook) {
       SUPPORTED_EXTRA.push('longtask');
       N.setLongTaskHook((start, duration) => {
         const attribution = entry(TaskAttributionTiming, { name: 'unknown', entryType: 'taskattribution', startTime: 0, duration: 0, containerType: 'window', containerSrc: '', containerId: '', containerName: '' });

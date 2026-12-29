@@ -44,6 +44,7 @@ onmessage = function (e) {
       resolve(t);
     }).then(function (t) { postMessage('churnedp ' + t + ' ' + kept.items.length); });
   }
+  else if (m === 'types') postMessage('long tasks ' + PerformanceObserver.supportedEntryTypes.includes('longtask') + ' ' + PerformanceObserver.supportedEntryTypes.includes('mark'));
   else if (m === 'bye') { postMessage('closing'); close(); }
 };
 postMessage('ready');";
@@ -232,8 +233,11 @@ enum Drive {
 }
 
 /// Run the executor churn in the worker and wait for its heap to get clean.
+/// Without `RH_GC_STRESS`: under it garbage never piles up, so the table of
+/// objects does not grow and there is nothing to give back.
 fn executor_garbage_is_collected(drive: Drive) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = StressEnv::set(false);
     let origin = serve();
     let mut engine = new_engine();
     let mut page = open(&mut engine, &origin, "/page");
@@ -318,6 +322,20 @@ fn worker_state_survives_collections_at_every_safe_point() {
 fn worker_in_an_iframe_is_collected_too() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     run(true, false);
+}
+
+/// The long tasks of a worker are not observed, so nothing is kept of them.
+#[test]
+fn long_tasks_of_a_worker_leave_no_entries() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = serve();
+    let mut engine = new_engine();
+    let mut page = open(&mut engine, &origin, "/page");
+    tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
+    say(&mut engine, &mut page, false, "types", &|t| t.ends_with("long tasks false true"));
+    assert_eq!(engine.eval_in_page(&mut page, "PerformanceObserver.supportedEntryTypes.includes('longtask')").trim(), "true");
+    drop(page);
+    teardown_finish();
 }
 
 #[test]
