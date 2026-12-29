@@ -194,6 +194,17 @@ fn untouched_again(e: &Engine, page: &mut Page) {
     assert!(!locked(e, page) && e.overlays_removed(page), "what was done stays done");
 }
 
+#[test]
+fn a_wall_of_few_words_goes_and_an_empty_layer_stays() {
+    for (words, hidden) in [("<p>Go on in the app</p>", 1), ("", 0)] {
+        let mut e = engine();
+        let wall = format!("<div style='position:fixed;inset:0;background:#fff;z-index:9'>{words}</div>");
+        let mut page = load(&mut e, &format!("{}{wall}", page!("dialog-press")));
+        assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden, ..Default::default() });
+        assert_eq!(reachable(&page), hidden == 1);
+    }
+}
+
 const BAR: &str = "<div id=cart style='position:fixed;left:0;right:0;bottom:0;height:60px;background:#fff;z-index:9'><button>Add to cart</button></div>";
 const LISTENS: &str = "<script>for (const t of ['wheel', 'touchmove']) document.addEventListener(t, () => {}, { passive: false })</script>";
 

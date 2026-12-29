@@ -92,7 +92,7 @@ fn shown(h: &ContentHandle, rx: &Received, wanted: &str) {
 #[test]
 fn what_comes_back_goes_by_itself_until_the_user_wants_to_see_it() {
     let (h, rx, load) = open(&format!("{}{WALL}", page!("dialog-press")));
-    // (With the wall alone, before a script writes the posts, it is the page.)
+    // (Until a script writes the posts there is no page but the wall.)
     until(&h, &rx, "document.links.length", "60");
     h.send(ToContent::RemoveOverlays { ask: 1, load, anyway: false });
     let (_, m) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::OverlaysDone { .. })).expect("an answer");

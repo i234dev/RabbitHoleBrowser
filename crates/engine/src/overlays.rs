@@ -444,6 +444,10 @@ impl Look {
         if !chosen.is_empty() || before || lock.styles && !self.kept {
             chosen.extend(layers.iter().filter(|l| l.backdrop).map(|l| l.root));
         }
+        // A few words over all of the page are a wall, and the user sees it.
+        if by.user() && chosen.is_empty() && !self.kept {
+            chosen.extend(layers.iter().filter(|l| l.backdrop && !visible_text(page, l.root, 200).trim().is_empty() && self.score(page, l, 0, lock) >= ENOUGH).map(|l| l.root));
+        }
         Ok(chosen)
     }
 }
