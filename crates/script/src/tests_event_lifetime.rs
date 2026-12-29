@@ -346,3 +346,22 @@ fn event_lifetime_filter_of_a_walker() {
         assert!(env.errors().is_empty(), "{:?}", env.errors());
     }
 }
+
+/// The tasks that the host remembers by the number of a wrapper.
+#[test]
+fn event_lifetime_tasks_by_number() {
+    let (mut env, mut host) = setup("<body></body>");
+    host.enter(&mut env, |realm| {
+        let id = realm.new_object();
+        realm.set_host_keyed(id);
+        let state = crate::host::state();
+        let mut st = state.borrow_mut();
+        st.element_toggle_tasks.insert(id, (1, "closed"));
+        st.pending_selectedcontent_updates.insert(id);
+        Ok(())
+    }).unwrap();
+    host.gc();
+    host.gc();
+    let st = host.state.borrow();
+    assert!(st.element_toggle_tasks.is_empty() && st.pending_selectedcontent_updates.is_empty());
+}

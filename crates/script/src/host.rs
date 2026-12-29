@@ -1629,6 +1629,8 @@ pub(crate) fn forget_objects(realm: &mut Realm, dead: &[ObjectId]) -> bool {
                 }
             }
             st.observers.retain(|reg| !dead.contains(&reg.observer) && !dead.contains(&reg.target_object));
+            st.element_toggle_tasks.retain(|wrapper, _| !dead.contains(wrapper));
+            st.pending_selectedcontent_updates.retain(|wrapper| !dead.contains(wrapper));
             st.aria_references.retain(|owner, _| !dead.contains(owner));
             for list in st.aria_references.values_mut().flat_map(|references| references.values_mut()) {
                 list.retain(|element| !dead.contains(element));

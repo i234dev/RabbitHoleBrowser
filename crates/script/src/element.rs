@@ -3403,6 +3403,7 @@ pub(crate) fn queue_selectedcontent_update(realm: &mut Realm, select: NodeRef) {
     if !state().borrow_mut().pending_selectedcontent_updates.insert(object) {
         return;
     }
+    realm.set_host_keyed(object);
     let _root = realm.root(wrapper.clone());
     let job = realm.new_native_function("", 1, run_selectedcontent_update);
     realm.enqueue_callback(Value::Object(job), Value::Undefined, vec![wrapper]);
@@ -5070,6 +5071,8 @@ fn queue_element_toggle(realm: &mut Realm, node: NodeRef, old: &'static str, new
     let source = source.map(|source| wrap(realm, source)).unwrap_or(Value::Null);
     let toggle = realm.new_native_function("toggleElementEvent", 4, fire_element_toggle);
     let timer = crate::window::add_timer(realm, Value::Object(toggle), 0.0, vec![wrapper, Value::str(old), Value::str(new), source], false);
+    // (The timer keeps the wrapper, but a page can clear it by its number.)
+    realm.set_host_keyed(object);
     host.borrow_mut().element_toggle_tasks.insert(object, (timer, old));
 }
 
