@@ -4035,6 +4035,57 @@ fn ws_echo_server() -> u16 {
     port
 }
 
+/// A WebSocket server on 127.0.0.1 that sends the numbers below `n` and closes.
+fn ws_counting_server(n: u32) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let (mut req, mut b) = (Vec::new(), [0u8; 1]);
+        while !req.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).unwrap() == 0 {
+                return;
+            }
+            req.push(b[0]);
+        }
+        let req = String::from_utf8_lossy(&req).to_ascii_lowercase().find("sec-websocket-key: ").map(|at| String::from_utf8_lossy(&req)[at + 19..].lines().next().unwrap().trim().to_string()).unwrap();
+        let mut out = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", rabbithole_net::websocket::accept_key(&req)).into_bytes();
+        for i in 0..n {
+            let text = i.to_string();
+            out.extend([0x81, text.len() as u8]);
+            out.extend(text.as_bytes());
+        }
+        out.extend([0x88, 2, 3, 232]);
+        s.write_all(&out).unwrap();
+        while s.read(&mut b).is_ok_and(|n| n > 0) {}
+    });
+    port
+}
+
+/// The processor time that 20,000 messages take, to compare two versions.
+/// (Zero where the system does not tell it: count the instructions there.)
+#[test]
+#[ignore = "a measurement"]
+fn the_cost_of_a_burst_of_messages() {
+    for round in 0..5 {
+        let port = ws_counting_server(20_000);
+        let (mut env, mut host) = setup("<html><body></body></html>");
+        env.net = Some(rabbithole_net::Fetcher::isolated());
+        run(&mut env, &mut host, &format!("let n = 0; const ws = new WebSocket('ws://127.0.0.1:{port}/'); ws.onmessage = e => {{ if (e.data == n) n++; }}; ws.onclose = () => console.log('closed ' + n);"));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let spent = || rabbithole_js::realm::thread_cpu_time().unwrap_or_default();
+        let (start, mut turns, mut t) = (spent(), 0, 1100.0);
+        while !env.logs.iter().any(|(_, m)| m == "closed 20000") {
+            assert!(turns < 20_000, "{:?}", env.logs);
+            host.run_timers(&mut env, t);
+            host.run_jobs(&mut env);
+            (turns, t) = (turns + 1, t + 16.0);
+        }
+        eprintln!("round {round}: {:?} in {turns} turns", spent() - start);
+    }
+}
+
 #[test]
 fn websocket_over_network_client() {
     let port = ws_echo_server();
