@@ -288,7 +288,7 @@ impl MetaCache {
 
     fn read(&mut self, page: &Page) -> Option<ZoomLimits> {
         let doc = &page.doc;
-        let parser = if page.visual.phone.is_some() { page.script.parser_waits_at } else { None };
+        let parser = if page.visual.phone.is_some() && page.script.load_script_runs { page.script.parser_waits_at } else { None };
         if !self.document.is_for(doc) || doc.node_count() < self.seen {
             *self = Self::new(doc);
         }

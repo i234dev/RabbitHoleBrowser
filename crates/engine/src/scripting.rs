@@ -95,6 +95,10 @@ pub struct ScriptState {
     /// The next script to run that blocks the parser, and the number of
     /// nodes the document had before any script ran.
     pub(crate) parser_waits_at: Option<(NodeId, usize)>,
+    /// A load-time script is running. Only it takes the document for as long
+    /// as the parser had come: what is painted before and between scripts
+    /// goes by the viewport tags already known.
+    pub(crate) load_script_runs: bool,
     /// Loading state belongs to the document, including documents without JS.
     pub(crate) load_complete: bool,
     pub(crate) waiting_for_load: bool,
@@ -3373,6 +3377,7 @@ impl Engine {
         } else {
             host.set_current_script(Some(script.node));
         }
+        env.page.set_load_script_runs(true);
         let mut script = script;
         Self::prepare_script(host, env, &mut script);
         let mut fetched = !script.failed;
@@ -3414,6 +3419,7 @@ impl Engine {
             host.dispatch_event(env, script.node, event_type, EventInit::simple(false, false));
             host.run_jobs(env);
         }
+        env.page.set_load_script_runs(false);
         if debug {
             eprintln!("[script] done  {name} in {:?}", t.elapsed());
         }
@@ -4609,9 +4615,14 @@ impl Page {
     fn advance_parser_position(&mut self, next: Option<NodeId>) {
         let Some((_, nodes)) = self.script.parser_waits_at else { return };
         self.script.parser_waits_at = next.map(|node| (node, nodes));
-        // Reaching a viewport tag changes no DOM epoch. The next script
-        // must still flush style and layout on its first geometry read.
-        if self.visual.phone.is_some() && self.layout_viewport() != self.viewport {
+    }
+
+    /// A viewport tag after the script changes the layout for it alone, and
+    /// no DOM epoch. Its first geometry read must flush style and layout; if
+    /// it reads none, nothing is laid out for it.
+    fn set_load_script_runs(&mut self, runs: bool) {
+        self.script.load_script_runs = runs;
+        if self.script.parser_waits_at.is_some() && self.visual.phone.is_some() && self.layout_viewport() != self.viewport {
             self.script.dom_dirty = true;
         }
     }
