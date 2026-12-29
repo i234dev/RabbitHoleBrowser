@@ -344,6 +344,8 @@ pub enum Action {
     RemoveOverlays,
     /// Undo it.
     ShowOverlays,
+    /// The same without being asked on the current site, or no longer.
+    ToggleSiteOverlays,
     /// Android: pin the page to the home screen.
     AddToHomeScreen,
     /// Cycle the cookie-dialog mode (off → reject → accept).

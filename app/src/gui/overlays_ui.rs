@@ -1,16 +1,63 @@
 //! "Remove intrusive overlays" in the menu, and the notice of what came of
 //! it. The page's process does the work and only answers what it was asked:
 //! an answer nobody waits for changes nothing here.
+//!
+//! "Always on this site" is kept here too ([`Kept`]). Which site that is says
+//! the browser, from the address it knows the tab to show; the rules a page's
+//! process offers for it are read again as if a stranger had written them,
+//! and nothing is kept until the user presses.
 
 use std::time::Instant;
 
 use rabbithole_engine::gfx::Rect;
-use rabbithole_engine::overlays::Left;
+use rabbithole_engine::net::site_of;
+use rabbithole_engine::overlays::{rules::{Rule, Rules, MAX_RULE, MAX_TEXT}, valid_rule, Left, MOST_RULES};
 
 use super::chrome::{Action, MenuItem, TOAST_H};
 use super::content::{OverlaysDone, ToContent};
+use super::pages::OverlaySection;
 use super::popup::{NOTICE_GUARD, NOTICE_LIFE};
 use super::App;
+use crate::profile::{AdblockSites, Profile};
+
+/// What the user keeps: the sites, and the rules for them and for others.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Kept {
+    sites: AdblockSites,
+    rules: Rules,
+}
+
+impl Kept {
+    pub(super) fn load(profile: &Profile) -> Kept {
+        Kept { sites: AdblockSites::load(&profile.overlay_sites_path()), rules: read_rules(&profile.overlay_rules_path()).map(|r| r.0).unwrap_or_default() }
+    }
+
+    fn save(&self, profile: &Profile) {
+        self.sites.save(&profile.overlay_sites_path());
+        let _ = std::fs::write(profile.overlay_rules_path(), self.rules.serialize());
+    }
+
+    /// What the pages' processes are told, each only of its own site
+    /// (`frame_gate::settings_for_site`).
+    pub(super) fn told(&self) -> std::collections::BTreeMap<String, String> {
+        self.sites.sites.iter().map(|site| (site.clone(), self.rules.for_site(site).serialize())).collect()
+    }
+
+    /// Choose `site`, with what its page offered.
+    pub(super) fn turn_on(&mut self, site: &str, offered: &[String]) {
+        self.sites.sites.insert(site.to_string());
+        for rule in offered.iter().filter_map(|act| Rule::new(site, act, &valid_rule)) { self.rules.add(rule); }
+    }
+}
+
+/// The rules in a file, however it is written, and the lines that are none.
+fn read_rules(path: &std::path::Path) -> std::io::Result<(Rules, usize)> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    // (One byte more: it says that there is more.)
+    std::fs::File::open(path)?.take(MAX_TEXT as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(Rules::parse(&String::from_utf8_lossy(&bytes), &valid_rule))
+}
 
 /// What the user asked of the document a tab shows.
 #[derive(Default)]
@@ -24,12 +71,14 @@ pub struct Overlays {
     asked: Option<u32>,
     /// Something is hidden, or the page freed.
     removed: bool,
+    /// Rules the page offered for that.
+    offered: Vec<String>,
     notice: Option<Notice>,
 }
 
 struct Notice {
     text: &'static str,
-    button: Option<Button>,
+    buttons: Vec<Button>,
     made: Instant,
 }
 
@@ -39,6 +88,17 @@ pub(super) enum Button {
     Undo,
     /// Hide also what could not be looked at.
     Anyway,
+    /// From now on without being asked, on this site.
+    Always,
+}
+
+/// The notice on screen.
+pub(super) struct OverlayBar {
+    pub(super) bar: Rect,
+    /// Where the text goes.
+    pub(super) line: Rect,
+    pub(super) text: &'static str,
+    pub(super) buttons: Vec<(Rect, Button)>,
 }
 
 impl Button {
@@ -46,6 +106,7 @@ impl Button {
         match self {
             Button::Undo => "Undo",
             Button::Anyway => "Hide",
+            Button::Always => "Always on this site",
         }
     }
 }
@@ -60,7 +121,7 @@ impl Overlays {
     }
 
     fn say_changed(&mut self) {
-        self.notice = Some(Notice { text: "Nothing removed: the page changed", button: None, made: Instant::now() });
+        self.notice = Some(Notice { text: "Nothing removed: the page changed", buttons: Vec::new(), made: Instant::now() });
     }
 
     /// The document that is now shown.
@@ -79,17 +140,21 @@ impl Overlays {
     }
 
     /// The answer to question `ask`; whether it was waited for.
-    fn answer(&mut self, ask: u32, done: OverlaysDone) -> bool {
+    fn answer(&mut self, ask: u32, done: OverlaysDone, rules: Vec<String>, always: bool) -> bool {
         if self.asked != Some(ask) { return false; }
         self.asked = None;
         let removed = done.hidden || done.freed;
         self.removed |= removed;
-        let button = match done.left {
-            _ if removed => Some(Button::Undo),
-            Some(Left::Frame | Left::Large) => Some(Button::Anyway),
-            _ => None,
+        for rule in rules.into_iter().take(MOST_RULES) {
+            if rule.len() <= MAX_RULE && self.offered.len() < 2 * MOST_RULES && !self.offered.contains(&rule) { self.offered.push(rule); }
+        }
+        let buttons = match done.left {
+            _ if removed && always && !done.consent => vec![Button::Always, Button::Undo],
+            _ if removed => vec![Button::Undo],
+            Some(Left::Frame | Left::Large) => vec![Button::Anyway],
+            _ => Vec::new(),
         };
-        self.notice = Some(Notice { text: text(done), button, made: Instant::now() });
+        self.notice = Some(Notice { text: text(done), buttons, made: Instant::now() });
         true
     }
 
@@ -117,10 +182,89 @@ impl App {
     /// The entries of the main menu.
     pub(super) fn overlay_menu_items(&self) -> Vec<MenuItem> {
         let mut items = vec![MenuItem::new("Remove intrusive overlays", Action::RemoveOverlays).disabled(self.active_web_site().is_none())];
-        if self.tab().is_some_and(|t| t.overlays.removed) {
+        if self.tab().is_some_and(|t| t.overlays.removed || t.state.overlays_removed) {
             items.push(MenuItem::new("Show removed overlays", Action::ShowOverlays));
         }
+        let site = self.overlay_site();
+        let on = site.as_ref().is_some_and(|s| self.overlay_keep.sites.sites.contains(s));
+        let label = if on { "Always remove overlays on this site: on" } else { "Always remove overlays on this site: off" };
+        items.push(MenuItem::new(label, Action::ToggleSiteOverlays).disabled(site.is_none()));
         items
+    }
+
+    /// The site the document on screen may speak for. One with an opaque
+    /// origin (a sandboxed one) does not, whatever its address.
+    fn overlay_site(&self) -> Option<String> {
+        if self.tab()?.opaque { return None; }
+        self.active_web_site()
+    }
+
+    /// "Always on this site", on or off. The pages that are open follow.
+    pub(super) fn toggle_site_overlays(&mut self) {
+        let Some(site) = self.overlay_site() else { return };
+        let on = !self.overlay_keep.sites.sites.contains(&site);
+        self.always_remove_overlays(&site, on);
+    }
+
+    fn always_remove_overlays(&mut self, site: &str, on: bool) {
+        let offered = self.tabs.get(self.active).map(|t| t.overlays.offered.clone()).unwrap_or_default();
+        self.keep_overlays(|kept| {
+            if on { kept.turn_on(site, &offered); } else { kept.sites.sites.remove(site); }
+        });
+        if !on { self.show_overlays(); }
+        self.set_status(if on { format!("Overlays are removed always on {site}") } else { format!("Overlays are no longer removed on {site}") });
+    }
+
+    /// Change what is kept. (Another window may have changed it as well. A
+    /// private one keeps it until it is closed.)
+    fn keep_overlays(&mut self, change: impl FnOnce(&mut Kept)) {
+        if !self.options.private { self.overlay_keep = Kept::load(&self.profile); }
+        change(&mut self.overlay_keep);
+        if !self.options.private { self.overlay_keep.save(&self.profile); }
+        self.broadcast_settings();
+    }
+
+    /// What `about:settings` shows.
+    pub(super) fn overlay_section(&self) -> OverlaySection {
+        let Kept { sites, rules } = &self.overlay_keep;
+        let sites: Vec<(String, Vec<String>)> = sites.sites.iter().map(|s| (s.clone(), rules.for_site(s).iter().map(|r| r.to_string()).collect())).collect();
+        let idle = rules.iter().filter(|r| !sites.iter().any(|(site, _)| r.is_about(site))).count();
+        OverlaySection { sites, idle, private: self.options.private }
+    }
+
+    /// `rabbithole://overlays/<verb>`; returns a notice for the settings page.
+    pub(super) fn overlay_action(&mut self, verb: &str, arg: Option<&str>, path: Option<&str>) -> Option<String> {
+        match verb {
+            "remove" => {
+                let site = arg.filter(|s| self.overlay_keep.sites.sites.contains(*s))?.to_string();
+                self.keep_overlays(|kept| {
+                    kept.sites.sites.remove(&site);
+                    kept.rules.forget_site(&site);
+                });
+                Some(format!("Overlays are no longer removed on {site}, and its rules are forgotten"))
+            }
+            "export" if !self.options.private => {
+                let target = super::downloads::unique_path(&self.download_dir(), "overlay-rules.txt");
+                Some(match std::fs::write(&target, self.overlay_keep.rules.serialize()) {
+                    Ok(()) => format!("Exported {} rules to {}", self.overlay_keep.rules.len(), target.display()),
+                    Err(e) => format!("Export failed: {e}"),
+                })
+            }
+            "import" => {
+                let path = path.unwrap_or_default().trim().trim_matches('"').to_string();
+                Some(match read_rules(std::path::Path::new(&path)) {
+                    Ok((rules, mut refused)) => {
+                        let mut new = 0;
+                        self.keep_overlays(|kept| for rule in rules.iter() {
+                            if kept.rules.add(rule.clone()) { new += 1; } else if !kept.rules.iter().any(|r| r == rule) { refused += 1; }
+                        });
+                        format!("Imported {new} new rules; {refused} lines are not supported or do not fit")
+                    }
+                    Err(e) => format!("Could not read \u{201c}{path}\u{201d}: {e}"),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// `anyway`: the user was told that it cannot be looked at whole.
@@ -146,8 +290,12 @@ impl App {
         self.request_redraw();
     }
 
-    pub(super) fn overlays_done(&mut self, idx: usize, ask: u32, done: OverlaysDone) {
-        if self.tabs[idx].overlays.answer(ask, done) && idx == self.active { self.request_redraw(); }
+    pub(super) fn overlays_done(&mut self, idx: usize, ask: u32, done: OverlaysDone, rules: Vec<String>) {
+        // (Offered where it can be kept, and once.)
+        let tab = &self.tabs[idx];
+        let site = tab.current_url.as_ref().filter(|u| u.is_http() && !tab.opaque).map(|u| site_of(&u.host));
+        let always = site.is_some_and(|s| !self.overlay_keep.sites.sites.contains(&s));
+        if self.tabs[idx].overlays.answer(ask, done, rules, always) && idx == self.active { self.request_redraw(); }
     }
 
     /// When the notice on screen goes.
@@ -155,32 +303,48 @@ impl App {
         self.tab()?.overlays.shown().map(|n| n.made + NOTICE_LIFE)
     }
 
-    /// The notice, its text and its button, below the one of the pop-ups.
-    pub(super) fn overlay_bar(&self, area: Rect) -> Option<(Rect, &'static str, Option<(Rect, Button)>)> {
+    /// The notice, below the one of the pop-ups. With two buttons on a narrow
+    /// window they go below the text.
+    pub(super) fn overlay_bar(&self, area: Rect) -> Option<OverlayBar> {
         let notice = self.tab()?.overlays.shown()?;
         let s = self.chrome().s;
-        let w = (area.w - 32.0 * s).min(360.0 * s);
-        let h = if cfg!(target_os = "android") { 44.0 } else { TOAST_H } * s;
+        let two = notice.buttons.len() > 1;
+        let most = if two { 560.0 } else { 360.0 } * s;
+        let w = (area.w - 32.0 * s).min(most);
+        let row = if cfg!(target_os = "android") { 44.0 } else { TOAST_H } * s;
+        let stacked = two && w < most;
         let top = self.popup_bar(area).map_or_else(|| self.notices_top(area), |(bar, _)| bar.bottom() + 6.0 * s);
-        let bar = Rect::new(area.x + (area.w - w) / 2.0, top, w, h);
-        Some((bar, notice.text, notice.button.map(|b| (Rect::new(bar.right() - 72.0 * s, bar.y, 72.0 * s, h), b))))
+        let bar = Rect::new(area.x + (area.w - w) / 2.0, top, w, if stacked { 2.0 * row } else { row });
+        let y = bar.bottom() - row;
+        let mut right = bar.right();
+        let mut buttons: Vec<(Rect, Button)> = Vec::new();
+        for &b in notice.buttons.iter().rev() {
+            let w = match b {
+                Button::Always if stacked => right - bar.x,
+                Button::Always => 170.0 * s,
+                _ if stacked => w * 0.35,
+                _ => 72.0 * s,
+            };
+            right -= w;
+            buttons.push((Rect::new(right, y, w, row), b));
+        }
+        Some(OverlayBar { bar, line: Rect::new(bar.x, bar.y, w, row), text: notice.text, buttons })
     }
 
     /// A press at (x, y) of the window: true when the notice takes it.
     pub(super) fn press_overlay_bar(&mut self, x: f32, y: f32, left: bool) -> bool {
-        let Some((bar, _, button)) = self.overlay_bar(self.chrome().page_area()) else { return false };
+        let Some(OverlayBar { bar, buttons, .. }) = self.overlay_bar(self.chrome().page_area()) else { return false };
         if !bar.contains(x, y) { return false; }
         let settled = self.tab().and_then(|t| t.overlays.shown()).is_some_and(|n| n.made.elapsed() >= NOTICE_GUARD);
-        match button.filter(|(r, _)| left && settled && r.contains(x, y)) {
-            Some((_, Button::Undo)) => self.show_overlays(),
-            Some((_, Button::Anyway)) => {
-                // (Asked once.)
-                if let Some(tab) = self.tabs.get_mut(self.active) { tab.overlays.notice = None; }
-                self.remove_overlays(true);
-                self.request_redraw();
-            }
-            None => {}
+        let Some(&(_, button)) = buttons.iter().find(|(r, _)| left && settled && r.contains(x, y)) else { return true };
+        // (Asked once.)
+        if let Some(tab) = self.tabs.get_mut(self.active) { tab.overlays.notice = None; }
+        match button {
+            Button::Undo => self.show_overlays(),
+            Button::Anyway => self.remove_overlays(true),
+            Button::Always => if let Some(site) = self.overlay_site() { self.always_remove_overlays(&site, true); },
         }
+        self.request_redraw();
         true
     }
 
@@ -188,7 +352,7 @@ impl App {
     pub(super) fn overlay_notice_for_test(&mut self) {
         let overlays = &mut self.tabs[self.active].overlays;
         let ask = overlays.ask();
-        overlays.answer(ask, OverlaysDone { hidden: true, ..Default::default() });
+        overlays.answer(ask, OverlaysDone { hidden: true, ..Default::default() }, Vec::new(), true);
     }
 
     #[cfg(test)]
@@ -225,24 +389,24 @@ mod tests {
     fn only_the_answer_that_was_asked_for_counts() {
         let mut app = app("overlays-ask");
         let (idx, area) = (app.active, app.chrome().page_area());
-        app.overlays_done(idx, 0, DONE);
-        app.overlays_done(idx, 1, DONE);
+        app.overlays_done(idx, 0, DONE, vec![".wall".into()]);
+        app.overlays_done(idx, 1, DONE, vec![".wall".into()]);
         assert!(app.overlay_bar(area).is_none() && !app.tabs[idx].overlays.removed, "nothing asked");
         app.remove_overlays(false);
         let ask = app.tabs[idx].overlays.asked.unwrap();
-        app.overlays_done(idx, ask + 1, DONE);
+        app.overlays_done(idx, ask + 1, DONE, Vec::new());
         assert!(app.overlay_bar(area).is_none());
-        app.overlays_done(idx, ask, DONE);
-        assert_eq!(app.overlay_bar(area).unwrap().1, "Overlay removed, scrolling restored");
+        app.overlays_done(idx, ask, DONE, Vec::new());
+        assert_eq!(app.overlay_bar(area).unwrap().text, "Overlay removed, scrolling restored");
         app.age_overlay_notice(NOTICE_LIFE);
-        app.overlays_done(idx, ask, DONE);
+        app.overlays_done(idx, ask, DONE, Vec::new());
         assert!(app.overlay_bar(area).is_none(), "answered once");
         // An answer that comes when there is another document is of the last one.
         app.remove_overlays(false);
         let ask = app.tabs[idx].overlays.asked.unwrap();
         app.tabs[idx].new_document();
-        assert_eq!(app.overlay_bar(area).unwrap().1, "Nothing removed: the page changed");
-        app.overlays_done(idx, ask, DONE);
+        assert_eq!(app.overlay_bar(area).unwrap().text, "Nothing removed: the page changed");
+        app.overlays_done(idx, ask, DONE, Vec::new());
         assert!(!app.tabs[idx].overlays.removed);
         app.tabs[idx].new_document();
         assert!(app.overlay_bar(area).is_none(), "nothing was asked of that one");
@@ -264,7 +428,7 @@ mod tests {
         let (second, sent) = ContentHandle::detached(7, 2, None);
         app.tabs[idx].content = Some(second);
         app.remove_overlays(false);
-        assert!(app.overlay_bar(area).unwrap().1.starts_with("Nothing removed") && app.tabs[idx].overlays.asked.is_none());
+        assert!(app.overlay_bar(area).unwrap().text.starts_with("Nothing removed") && app.tabs[idx].overlays.asked.is_none());
         app.show_overlays();
         assert_eq!(wishes(sent()), 0);
         app.tabs[idx].overlays.committed(2, 1);
@@ -279,9 +443,9 @@ mod tests {
         for left in [Left::Frame, Left::Large] {
             app.remove_overlays(false);
             let ask = app.tabs[idx].overlays.asked.unwrap();
-            app.overlays_done(idx, ask, OverlaysDone { left: Some(left), ..Default::default() });
-            let (_, text, button) = app.overlay_bar(area).unwrap();
-            let (r, button) = button.unwrap();
+            app.overlays_done(idx, ask, OverlaysDone { left: Some(left), ..Default::default() }, Vec::new());
+            let OverlayBar { text, buttons, .. } = app.overlay_bar(area).unwrap();
+            let (r, button) = buttons[0];
             assert!(text.ends_with("Hide anyway?") && button == Button::Anyway && !app.tabs[idx].overlays.removed);
             app.age_overlay_notice(Duration::from_secs(1));
             assert!(app.press_overlay_bar(r.x + 5.0, r.y + 5.0, true));
@@ -293,23 +457,22 @@ mod tests {
     fn the_notice_undoes_and_leaves_the_page_the_rest() {
         let mut app = app("overlays-undo");
         let (idx, area) = (app.active, app.chrome().page_area());
-        assert_eq!(labels(&app), [("Remove intrusive overlays".to_string(), true)]);
+        assert_eq!(labels(&app), [("Remove intrusive overlays".to_string(), true), ("Always remove overlays on this site: off".to_string(), true)]);
         app.remove_overlays(false);
         let ask = app.tabs[idx].overlays.asked.unwrap();
-        app.overlays_done(idx, ask, DONE);
-        assert_eq!(labels(&app).last().unwrap().0, "Show removed overlays");
-        let (bar, _, undo) = app.overlay_bar(area).unwrap();
-        let (undo, button) = undo.unwrap();
-        assert_eq!(button, Button::Undo);
+        app.overlays_done(idx, ask, DONE, Vec::new());
+        assert_eq!(labels(&app)[1].0, "Show removed overlays");
+        let OverlayBar { bar, line, buttons, .. } = app.overlay_bar(area).unwrap();
+        let undo = buttons.iter().find(|b| b.1 == Button::Undo).unwrap().0;
         let (x, y) = (undo.x + undo.w / 2.0, undo.y + undo.h / 2.0);
         assert!(app.over_page_bar(x, y) && !app.press_overlay_bar(x, bar.bottom() + 5.0, true));
         assert!(app.press_overlay_bar(x, y, true) && app.tabs[idx].overlays.removed, "too new for a press");
         app.age_overlay_notice(Duration::from_secs(1));
-        assert!(app.press_overlay_bar(bar.x + 5.0, y, true) && app.tabs[idx].overlays.removed, "beside the button");
+        assert!(app.press_overlay_bar(line.x + 5.0, line.y + 5.0, true) && app.tabs[idx].overlays.removed, "beside the button");
         assert!(app.press_overlay_bar(x, y, true) && !app.tabs[idx].overlays.removed);
-        assert!(app.overlay_bar(area).is_none() && labels(&app).len() == 1);
+        assert!(app.overlay_bar(area).is_none() && labels(&app).len() == 2);
         app.tabs[idx].current_url = Url::parse("about:settings");
-        assert_eq!(labels(&app), [("Remove intrusive overlays".to_string(), false)]);
+        assert!(labels(&app).iter().all(|(_, enabled)| !enabled));
     }
 
     #[test]
@@ -318,5 +481,134 @@ mod tests {
         assert_eq!(left(None), "Nothing to remove on this page");
         assert!([Left::SignIn, Left::Typed, Left::Opened].into_iter().all(|l| left(Some(l)).starts_with("Not removed: ")));
         assert_eq!(text(OverlaysDone { consent: true, ..DONE }), "Cookie dialog hidden, not answered");
+    }
+
+    fn press(app: &mut App, wanted: Button) {
+        app.age_overlay_notice(Duration::from_secs(1));
+        let area = app.chrome().page_area();
+        let (r, _) = app.overlay_bar(area).unwrap().buttons.into_iter().find(|b| b.1 == wanted).unwrap();
+        assert!(app.press_overlay_bar(r.x + 3.0, r.y + 3.0, true));
+    }
+
+    fn remove(app: &mut App, done: OverlaysDone, rules: &[&str]) {
+        let idx = app.active;
+        app.remove_overlays(false);
+        let ask = app.tabs[idx].overlays.asked.unwrap();
+        app.overlays_done(idx, ask, done, rules.iter().map(|r| r.to_string()).collect());
+    }
+
+    fn kept(app: &App) -> (Vec<(String, String)>, String) {
+        (app.content_settings().overlays.into_iter().collect(), std::fs::read_to_string(app.profile.overlay_rules_path()).unwrap_or_default())
+    }
+
+    #[test]
+    fn a_site_is_kept_with_its_rules_when_the_user_says_always() {
+        let mut app = app("overlays-always");
+        remove(&mut app, DONE, &[".wall", "+js(rh-unlock-scroll)"]);
+        assert_eq!(kept(&app), (vec![], String::new()), "not before");
+        press(&mut app, Button::Always);
+        let rules = "a.test##.wall\na.test##+js(rh-unlock-scroll)\n".to_string();
+        assert_eq!(kept(&app), (vec![("a.test".to_string(), rules.clone())], rules.clone()));
+        assert_eq!(labels(&app).last().unwrap().0, "Always remove overlays on this site: on");
+        assert_eq!(Kept::load(&app.profile), app.overlay_keep, "after a restart");
+        // It is not offered again, and can be left. The rules wait.
+        remove(&mut app, DONE, &[".wall"]);
+        assert!(app.overlay_bar(app.chrome().page_area()).unwrap().buttons.iter().all(|b| b.1 == Button::Undo));
+        app.toggle_site_overlays();
+        assert_eq!(kept(&app), (vec![], rules));
+        assert_eq!((app.overlay_section().sites.len(), app.overlay_section().idle), (0, 2));
+        app.toggle_site_overlays();
+        assert!(app.overlay_action("remove", Some("other.test"), None).is_none());
+        app.overlay_action("remove", Some("a.test"), None).unwrap();
+        assert_eq!(kept(&app), (vec![], String::new()));
+    }
+
+    /// What a page's process says is taken for what a stranger says.
+    #[test]
+    fn what_a_page_offers_is_for_its_own_site_and_nothing_but_a_rule() {
+        let mut app = app("overlays-forged");
+        let idx = app.active;
+        // Unasked: nothing to press, nothing kept.
+        app.overlays_done(idx, 1, DONE, vec![".wall".into()]);
+        app.toggle_site_overlays();
+        assert_eq!(kept(&app).1, "");
+        app.toggle_site_overlays();
+        let long = format!(".{}", "x".repeat(600));
+        let forged = [".a\nb.test##.b", "b.test##.b", "*", "html", "body", ".c{}*", ".d, body", "+js(other)", &long, ".fine"];
+        remove(&mut app, DONE, &forged);
+        press(&mut app, Button::Always);
+        // (No more are read than may be offered.)
+        assert_eq!(kept(&app), (vec![("a.test".to_string(), String::new())], String::new()));
+        app.toggle_site_overlays();
+        app.tabs[idx].new_document();
+        remove(&mut app, DONE, &forged[5..]);
+        press(&mut app, Button::Always);
+        assert_eq!(kept(&app).1, "a.test##.fine\n");
+    }
+
+    #[test]
+    fn a_document_that_cannot_speak_for_its_address_is_offered_nothing() {
+        let mut app = app("overlays-opaque");
+        let idx = app.active;
+        app.tabs[idx].opaque = true;
+        remove(&mut app, DONE, &[".wall"]);
+        assert_eq!(app.overlay_bar(app.chrome().page_area()).unwrap().buttons.len(), 1);
+        app.toggle_site_overlays();
+        assert_eq!(kept(&app).0, []);
+        assert!(!labels(&app).last().unwrap().1);
+        // Nor is a cookie dialog kept hidden.
+        app.tabs[idx].opaque = false;
+        remove(&mut app, OverlaysDone { consent: true, ..DONE }, &[]);
+        assert_eq!(app.overlay_bar(app.chrome().page_area()).unwrap().buttons.len(), 1);
+    }
+
+    /// What was offered for one page is not kept for the next one.
+    #[test]
+    fn the_rules_of_a_page_go_with_it() {
+        let mut app = app("overlays-next");
+        let idx = app.active;
+        remove(&mut app, DONE, &[".wall"]);
+        app.tabs[idx].new_document();
+        app.tabs[idx].current_url = Url::parse("https://b.test/");
+        app.toggle_site_overlays();
+        assert_eq!(kept(&app), (vec![("b.test".to_string(), String::new())], String::new()));
+    }
+
+    #[test]
+    fn a_private_window_leaves_no_trace() {
+        let mut app = app("overlays-private");
+        app.options.private = true;
+        remove(&mut app, DONE, &[".wall"]);
+        press(&mut app, Button::Always);
+        let (told, saved) = kept(&app);
+        assert_eq!((told, saved.as_str()), (vec![("a.test".to_string(), "a.test##.wall\n".to_string())], ""));
+        assert!(!app.profile.overlay_sites_path().exists());
+        assert!(app.overlay_action("export", None, None).is_none());
+    }
+
+    #[test]
+    fn rules_are_imported_without_choosing_a_site() {
+        let mut app = app("overlays-import");
+        let file = app.profile.dir.join("rules of mine.txt");
+        std::fs::write(&file, b"! mine\nb.test##.wall\nb.test##.wall\n||ads.test^\nb.test##.x:has-text(a)\nb.test##\xff\xfe\n##.all\nb.test##body\n").unwrap();
+        let said = app.overlay_action("import", None, Some(&format!("\"{}\"", file.display()))).unwrap();
+        assert!(said.starts_with("Imported 1 new rules; 5 "), "{said}");
+        assert_eq!(kept(&app), (vec![], "b.test##.wall\n".to_string()));
+        assert!(app.overlay_action("import", None, Some("/nowhere")).unwrap().starts_with("Could not read"));
+        app.settings.download_dir = app.profile.dir.display().to_string();
+        assert!(app.overlay_action("export", None, None).unwrap().starts_with("Exported 1 rules"));
+        assert_eq!(std::fs::read_to_string(app.profile.dir.join("overlay-rules.txt")).unwrap(), "b.test##.wall\n");
+    }
+
+    #[test]
+    fn the_notice_fits_a_phone() {
+        let mut app = app("overlays-narrow");
+        remove(&mut app, DONE, &[".wall"]);
+        for w in [320.0, 1200.0] {
+            let OverlayBar { bar, line, buttons, .. } = app.overlay_bar(Rect::new(0.0, 0.0, w * app.chrome().s, 600.0)).unwrap();
+            assert_eq!(buttons.len(), 2);
+            assert!(buttons.iter().all(|(r, _)| r.x >= bar.x - 0.1 && r.right() <= bar.right() + 0.1 && r.bottom() <= bar.bottom() + 0.1 && r.w >= 70.0));
+            assert!(buttons[1].0.right() <= buttons[0].0.x + 0.1 && (w > 400.0 || buttons[0].0.y >= line.bottom() - 0.1));
+        }
     }
 }

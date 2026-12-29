@@ -205,7 +205,7 @@ impl App {
     #[cfg(any(test, target_os = "android"))]
     pub(super) fn over_page_bar(&self, x: f32, y: f32) -> bool {
         let area = self.chrome().page_area();
-        let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0), self.popup_bar(area).map(|b| b.0), self.overlay_bar(area).map(|b| b.0)];
+        let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0), self.popup_bar(area).map(|b| b.0), self.overlay_bar(area).map(|b| b.bar)];
         self.network_prompt.is_some() || self.dialog_covers(x, y) || bars.iter().flatten().any(|bar| bar.contains(x, y))
     }
 

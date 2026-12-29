@@ -28,6 +28,7 @@ pub(super) fn settings_for_site(mut settings: super::ContentSettings, key: Optio
     settings.download_dir.clear();
     settings.adblock_allowed.retain(|allowed| Some(allowed.as_str()) == site);
     settings.autoplay_allowed.retain(|allowed| Some(allowed.as_str()) == site);
+    settings.overlays.retain(|chosen, _| Some(chosen.as_str()) == site);
     settings.consent.sites.retain(|host, _| {
         site.is_some_and(|s| rabbithole_engine::net::site_of(host) == s)
     });

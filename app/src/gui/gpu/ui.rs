@@ -213,7 +213,7 @@ impl App {
             out.push((r, "press"));
         }
         out.extend([self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0)].into_iter().flatten().map(|r| (r, "notice-bar")));
-        for r in [self.popup_bar(area).map(|b| b.0), self.overlay_bar(area).map(|b| b.0)].into_iter().flatten() {
+        for r in [self.popup_bar(area).map(|b| b.0), self.overlay_bar(area).map(|b| b.bar)].into_iter().flatten() {
             let s = self.chrome().s;
             out.push((Rect::new(r.x, r.y, r.w + 1.0 * s, r.h + 2.0 * s), "toast"));
         }

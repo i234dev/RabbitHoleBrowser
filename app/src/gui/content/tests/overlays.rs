@@ -70,3 +70,48 @@ fn a_wish_for_the_last_document_leaves_this_one_alone() {
     let (_, m) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::EvalResult(_))).expect("an answer");
     assert!(matches!(m, FromContent::EvalResult(r) if r.contains("none")), "nor is it undone");
 }
+
+const WALL: &str = "<div id=wall class='app-wall' style='position:fixed;inset:0;background:#fff;z-index:9'><p>Get the app to go on</p></div>";
+
+fn shown(h: &ContentHandle, rx: &Received, wanted: &str) {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        h.send(ToContent::Eval("getComputedStyle(document.querySelector('.app-wall')).display".into()));
+        let (_, m) = wait_for(rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::EvalResult(_))).expect("an answer");
+        if matches!(&m, FromContent::EvalResult(r) if r.contains(wanted)) { return; }
+        assert!(Instant::now() < end, "{m:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Nobody asks a second time.
+#[test]
+fn what_comes_back_goes_by_itself_until_the_user_wants_to_see_it() {
+    let (h, rx, load) = open(&format!("{}{WALL}", page!("dialog-press")));
+    h.send(ToContent::RemoveOverlays { ask: 1, load, anyway: false });
+    let (_, m) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::OverlaysDone { .. })).expect("an answer");
+    assert!(matches!(m, FromContent::OverlaysDone { rules, .. } if rules == ["#wall"]));
+    h.send(ToContent::Eval("wall.replaceWith(wall.cloneNode(true)); 1".into()));
+    wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::EvalResult(_))).unwrap();
+    shown(&h, &rx, "none");
+    h.send(ToContent::ShowOverlays { load });
+    shown(&h, &rx, "block");
+}
+
+/// The settings say which sites the user chose, for the page that is open too.
+#[test]
+fn a_site_the_user_chose_shows_no_wall() {
+    let (h, rx, _) = open(&format!("{}{WALL}", page!("dialog-press")));
+    shown(&h, &rx, "block");
+    let site = |site: &str| {
+        let mut s = ContentSettings::new(true, true, false);
+        s.overlays.insert(site.into(), format!("{site}##.app-wall\n"));
+        s
+    };
+    h.send(ToContent::Settings(site("other.test")));
+    shown(&h, &rx, "block");
+    h.send(ToContent::Settings(site("example.test")));
+    shown(&h, &rx, "none");
+    h.send(ToContent::Settings(ContentSettings::new(true, true, false)));
+    shown(&h, &rx, "block");
+}

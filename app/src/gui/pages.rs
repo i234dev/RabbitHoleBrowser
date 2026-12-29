@@ -445,6 +445,37 @@ fn adblock_section_html(a: &AdblockSection, blocking: bool) -> String {
     out
 }
 
+/// What the settings page shows about the overlays of pages.
+#[derive(Debug, Clone, Default)]
+pub struct OverlaySection {
+    /// The sites the user chose, with the rules of each.
+    pub sites: Vec<(String, Vec<String>)>,
+    /// Rules there are for sites that are not chosen.
+    pub idle: usize,
+    pub private: bool,
+}
+
+fn overlay_section_html(o: &OverlaySection) -> String {
+    let mut out = String::from("<h2>Intrusive overlays</h2><p class=\"muted\">Removed without being asked only on the sites you choose, with the main menu on a page of the site.</p>");
+    if o.sites.is_empty() {
+        out.push_str("<div class=\"empty\">No site chosen.</div>");
+    } else {
+        out.push_str("<ul>");
+        for (site, rules) in &o.sites {
+            let rules = if rules.is_empty() { "no rules: only what plainly is a wall".to_string() } else { rules.join(" \u{b7} ") };
+            out.push_str(&format!(
+                "<li><span class=\"actions\"><a href=\"rabbithole://overlays/remove?{}\">remove</a></span><b>{}</b><span class=\"u\">{}</span></li>",
+                escape(&percent_encode(site)), escape(site), escape(&rules)
+            ));
+        }
+        out.push_str("</ul>");
+    }
+    if o.idle > 0 { out.push_str(&format!("<p class=\"muted\">{} rule{} for sites that are not chosen: not in use.</p>", o.idle, if o.idle == 1 { "" } else { "s" })); }
+    if !o.private && (o.idle > 0 || o.sites.iter().any(|s| !s.1.is_empty())) { out.push_str("<p><a class=\"toggle\" href=\"rabbithole://overlays/export\">Export rules</a></p>"); }
+    out.push_str("<form action=\"rabbithole://overlays/import\" method=\"get\"><p class=\"muted\">Import rules from a text file (<code>example.org##.selector</code>). It does not choose any site:</p><input type=\"text\" name=\"path\" style=\"width:420px\"> <input type=\"submit\" value=\"Import\"></form>");
+    out
+}
+
 // This action can only open a native confirmation. It deliberately has no
 // key or value accepted by the general settings form or external intents.
 #[cfg(any(test, target_os = "android"))]
@@ -469,7 +500,7 @@ fn isolation_card(on: bool) -> String {
 }
 
 /// `about:settings`
-pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool, adblock: &AdblockSection) -> String {
+pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool, adblock: &AdblockSection, overlays: &OverlaySection) -> String {
     let mut body = String::new();
     if let Some(n) = notice {
         body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
@@ -526,6 +557,7 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     body.push_str("</table></div>");
 
     body.push_str(&adblock_section_html(adblock, s.block_trackers));
+    body.push_str(&overlay_section_html(overlays));
 
     body.push_str("<h2>Downloads</h2><div class=\"card\"><table>");
     if cfg!(target_os = "android") && private {
@@ -1056,7 +1088,7 @@ mod tests {
             updating: false,
             private: false,
         };
-        let page = settings_page(&s, &sites, "/home/u/Downloads", None, false, &ad);
+        let page = settings_page(&s, &sites, "/home/u/Downloads", None, false, &ad, &OverlaySection::default());
         assert!(page.contains("rabbithole://adblock/update"));
         assert!(page.contains("rabbithole://adblock/remove?example.com"));
         assert!(page.contains("202612090942") && page.contains("bundled"));
@@ -1064,7 +1096,7 @@ mod tests {
         assert!(page.contains("rabbithole://settings/set?key=javascript&amp;value=0"));
         assert!(page.contains("rabbithole://settings/set?key=block_trackers&amp;value=1"));
         let enabled = Settings { block_trackers: true, ..s };
-        let enabled_page = settings_page(&enabled, &[], "/home/u/Downloads", None, false, &ad);
+        let enabled_page = settings_page(&enabled, &[], "/home/u/Downloads", None, false, &ad, &OverlaySection::default());
         assert!(enabled_page.contains("rabbithole://settings/set?key=block_trackers&amp;value=0"));
         assert!(enabled_page.contains("1234 rules"));
         assert!(page.contains("<option value=\"duckduckgo\" selected>"));

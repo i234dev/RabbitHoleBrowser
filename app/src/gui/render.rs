@@ -1079,7 +1079,7 @@ impl App {
         let s = self.chrome().s;
         let h = chrome::TOAST_H * s;
         let w = (area.w - 32.0 * s).min(640.0 * s);
-        let notice = self.overlay_bar(area).map(|b| b.0).or_else(|| self.popup_bar(area).map(|b| b.0));
+        let notice = self.overlay_bar(area).map(|b| b.bar).or_else(|| self.popup_bar(area).map(|b| b.0));
         let top = notice.map_or(area.y + 8.0 * s, |bar| bar.bottom() + 6.0 * s);
         (0..self.toasts.len()).map(|i| Rect::new(area.x + (area.w - w) / 2.0, top + i as f32 * (h + 6.0 * s), w, h)).collect()
     }
@@ -1087,24 +1087,25 @@ impl App {
     fn draw_popup_bar(&mut self, area: Rect) {
         self.popup_notice_painted();
         if let Some(((bar, open), text)) = self.popup_bar(area).zip(self.popup_notice().map(|n| n.text())) {
-            self.draw_notice(bar, &text, open, "Open");
+            self.draw_notice(bar, bar, &text, open.map(|r| (r, "Open")).as_slice());
         }
-        if let Some((bar, text, button)) = self.overlay_bar(area) {
-            self.draw_notice(bar, text, button.map(|b| b.0), button.map_or("", |b| b.1.label()));
+        if let Some(notice) = self.overlay_bar(area) {
+            let buttons: Vec<(Rect, &str)> = notice.buttons.iter().map(|(r, b)| (*r, b.label())).collect();
+            self.draw_notice(notice.bar, notice.line, notice.text, &buttons);
         }
     }
 
-    /// A notice over the page, with a button at its end.
-    fn draw_notice(&mut self, bar: Rect, text: &str, button: Option<Rect>, action: &str) {
+    /// A notice over the page: its text in `line`, before the buttons there.
+    fn draw_notice(&mut self, bar: Rect, line: Rect, text: &str, buttons: &[(Rect, &str)]) {
         let (s, p, size) = (self.chrome().s, *pal(), 13.0 * self.chrome().s);
         let fonts = self.engine.fonts.clone();
         self.canvas.fill_rounded_rect(Rect::new(bar.x + 1.0 * s, bar.y + 2.0 * s, bar.w, bar.h), 6.0 * s, p.shadow);
         self.canvas.fill_rounded_rect(bar, 6.0 * s, p.toast_bg);
-        let room = button.map_or(bar.right(), |r| r.x) - bar.x - 20.0 * s;
-        let label = ellipsize(&fonts, self.ui_font, size, text, room);
-        self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline_in(&fonts, self.ui_font, size, bar), p.toast_fg);
-        if let Some(r) = button {
-            self.canvas.fill_rect(Rect::new(r.x, r.y + 7.0 * s, 1.0 * s, r.h - 14.0 * s), p.text_muted);
+        let end = buttons.iter().filter(|(r, _)| r.y < line.bottom()).map(|(r, _)| r.x).fold(line.right(), f32::min);
+        let label = ellipsize(&fonts, self.ui_font, size, text, end - line.x - 20.0 * s);
+        self.canvas.draw_text(&fonts, self.ui_font, size, &label, line.x + 12.0 * s, baseline_in(&fonts, self.ui_font, size, line), p.toast_fg);
+        for &(r, action) in buttons {
+            if r.x > bar.x { self.canvas.fill_rect(Rect::new(r.x, r.y + 7.0 * s, 1.0 * s, r.h - 14.0 * s), p.text_muted); }
             draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, size, action, r, p.toast_fg);
         }
     }

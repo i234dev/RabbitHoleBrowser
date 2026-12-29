@@ -615,6 +615,7 @@ impl Encode for ContentSettings {
         self.block_trackers.encode(w);
         self.adblock_allowed.encode(w);
         self.autoplay_allowed.encode(w);
+        self.overlays.encode(w);
         self.accept_language.encode(w);
         self.download_dir.encode(w);
         self.ask_download.encode(w);
@@ -631,6 +632,7 @@ impl Decode for ContentSettings {
             block_trackers: bool::decode(r)?,
             adblock_allowed: std::collections::BTreeSet::decode(r)?,
             autoplay_allowed: std::collections::BTreeSet::decode(r)?,
+            overlays: std::collections::BTreeMap::decode(r)?,
             accept_language: String::decode(r)?,
             download_dir: std::path::PathBuf::decode(r)?,
             ask_download: bool::decode(r)?,
@@ -713,6 +715,7 @@ impl Encode for PageState {
         self.zoom_layout.encode(w);
         self.wide_viewport.encode(w);
         self.manual_scroll.encode(w);
+        self.overlays_removed.encode(w);
         self.double_tap.encode(w);
     }
 }
@@ -746,6 +749,7 @@ impl Decode for PageState {
             zoom_layout: f32::decode(r)?,
             wide_viewport: bool::decode(r)?,
             manual_scroll: bool::decode(r)?,
+            overlays_removed: bool::decode(r)?,
             double_tap: bool::decode(r)?,
         })
     }
@@ -2088,7 +2092,7 @@ impl Encode for FromContent {
                 }
             }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
-            FromContent::OverlaysDone { ask, done } => { w.tag(51); ask.encode(w); done.hidden.encode(w); done.freed.encode(w); done.consent.encode(w); done.left.encode(w); }
+            FromContent::OverlaysDone { ask, done, rules } => { w.tag(51); rules.encode(w); ask.encode(w); done.hidden.encode(w); done.freed.encode(w); done.consent.encode(w); done.left.encode(w); }
             FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
             FromContent::Reveal(rect) => { w.tag(43); rect.encode(w); }
             FromContent::BlockAt(rect) => { w.tag(44); rect.encode(w); }
@@ -2193,6 +2197,7 @@ impl FromContent {
             }
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
             51 => FromContent::OverlaysDone {
+                rules: Vec::decode(r)?,
                 ask: u32::decode(r)?,
                 done: OverlaysDone { hidden: bool::decode(r)?, freed: bool::decode(r)?, consent: bool::decode(r)?, left: Option::<Left>::decode(r)? },
             },
@@ -2246,6 +2251,7 @@ mod tests {
         let mut s = ContentSettings::new(true, false, true);
         s.adblock_allowed.insert("example.test".into());
         s.autoplay_allowed.insert("example.test".into());
+        s.overlays.insert("example.test".into(), "example.test##.wall\n".into());
         s.download_dir = "/tmp/dl".into();
         s.ask_download = true;
         s.dark = true;
@@ -2496,6 +2502,7 @@ mod tests {
                 zoom_layout: 1.25,
                 wide_viewport: true,
                 manual_scroll: true,
+                overlays_removed: true,
                 double_tap: true,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
@@ -2546,7 +2553,7 @@ mod tests {
             F::FormState(saved_controls()),
             F::TextField(Some(Box::new(FieldText { field: 1, session: 2, n: 3, input: TextInput { kind: TextKind::Search, enter: EnterKey::Send, capitals: Capitals::Words, before: "ñ".into(), whole: (true, false), composing: true, ..Default::default() } }))),
             F::NavigateTop(request()),
-            F::OverlaysDone { ask: 7, done: OverlaysDone { hidden: true, freed: false, consent: true, left: Some(Left::Typed) } },
+            F::OverlaysDone { ask: 7, done: OverlaysDone { hidden: true, freed: false, consent: true, left: Some(Left::Typed) }, rules: vec![".wall".into()] },
         ]
     }
 

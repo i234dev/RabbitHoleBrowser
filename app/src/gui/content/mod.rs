@@ -174,6 +174,9 @@ pub struct ContentSettings {
     pub adblock_allowed: std::collections::BTreeSet<String>,
     /// Sites where video may start without a tap (registrable domains).
     pub autoplay_allowed: std::collections::BTreeSet<String>,
+    /// Sites whose overlays are removed without being asked, with the rules
+    /// of each.
+    pub overlays: std::collections::BTreeMap<String, String>,
     /// `Accept-Language` header.
     pub accept_language: String,
     /// Where downloads go.
@@ -197,6 +200,7 @@ impl ContentSettings {
             block_trackers,
             adblock_allowed: Default::default(),
             autoplay_allowed: Default::default(),
+            overlays: Default::default(),
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             download_dir: std::env::temp_dir(),
             ask_download: false,
@@ -505,6 +509,8 @@ pub struct PageState {
     /// The page scrolls itself when it is gone back to
     /// (`history.scrollRestoration`).
     pub manual_scroll: bool,
+    /// Something the page has is not shown (`overlays`).
+    pub overlays_removed: bool,
     /// The viewport meta does not rule out double-tap zoom.
     pub double_tap: bool,
 }
@@ -700,7 +706,9 @@ pub enum FromContent {
     /// Answer to `ToContent::ShortcutLinks`.
     ShortcutLinks(crate::gui::shortcut::PageLinks),
     /// Answer to `ToContent::RemoveOverlays`.
-    OverlaysDone { ask: u32, done: OverlaysDone },
+    /// `rules` would have done the same: they are offered to the user, for
+    /// the site the browser knows this to be.
+    OverlaysDone { ask: u32, done: OverlaysDone, rules: Vec<String> },
     /// The history entry the UI is on is another document after all: load
     /// it as the UI recorded it.
     ReloadEntry(Url),
