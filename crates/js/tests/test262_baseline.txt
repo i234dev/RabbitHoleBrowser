@@ -1,5 +1,5 @@
 # RabbitHole test262 baseline (serialized from measured runner results)
-# Source: aad94685 (JavaScript code of 0.2.83); date: 2026-12-26; Rust: 1.101.0; TZ: Europe/Madrid; JIT: off and on (same outcomes); GC: normal; workers: 8.
+# Source: c1e9cde1 (0.2.84 candidate, same counts as 0.2.83); date: 2026-12-28; Rust: 1.101.0; TZ: Europe/Madrid; JIT: off and on (same outcomes); GC: normal; workers: 8.
 # Four failures are explained in crates/js/tests/test262_support/mod.rs (time zone, Annex B text). The fifth: Unicode 18 in the Rust library
 # gives U+0277 an upper case that this corpus does not know yet; built with Rust 1.99.1 the test passes.
 commit 2e58f87d8350ad51224617a041c6e041d52f8444
