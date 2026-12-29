@@ -55,6 +55,46 @@ public class MainActivity extends RendererActivity {
 
     private static native void nativePrivateReady(long ticket, boolean ready);
 
+    private static native void nativeImeEdit(long session, int n, int what, String text, int a, int b);
+
+    private static native void nativeImeKey(long session, int key, boolean down);
+
+    /** An edit of the on-screen keyboard. */
+    static void imeEdit(long session, int n, int what, String text, int a, int b) {
+        try {
+            nativeImeEdit(session, n, what, text, a, b);
+        } catch (UnsatisfiedLinkError e) {
+            // No session starts before the native side is registered.
+        }
+    }
+
+    static void imeKey(long session, int key, boolean down) {
+        try {
+            nativeImeKey(session, key, down);
+        } catch (UnsatisfiedLinkError e) {
+            // As above.
+        }
+    }
+
+    private TextInputView textInput;
+
+    /** The field that has the keyboard, told by the native side. */
+    public final void textStart(long session, int kind, int options, String before, String selected, String after) {
+        runOnUiThread(() -> textInput.start(session, kind, options, before, selected, after));
+    }
+
+    public final void textNow(long session, int n, String before, String selected, String after, boolean fromStart, boolean toEnd, boolean composing) {
+        runOnUiThread(() -> textInput.now(session, n, before, selected, after, fromStart, toEnd, composing));
+    }
+
+    public final void textStop() {
+        runOnUiThread(() -> textInput.stop());
+    }
+
+    public final void showKeyboard(boolean on) {
+        runOnUiThread(() -> textInput.show(on));
+    }
+
     // Owned by the UI thread. A delayed frame or timeout from one visit
     // must never expose or open the next one.
     private long secureOwner;
@@ -246,6 +286,8 @@ public class MainActivity extends RendererActivity {
         setIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
         holdWindow();
         super.onCreate(state);
+        textInput = new TextInputView(this);
+        addContentView(textInput, new android.view.ViewGroup.LayoutParams(1, 1));
         // A cancelled pre-draw is retried at the next frame, so the flag is
         // seen without any further call.
         getWindow().getDecorView().getViewTreeObserver().addOnPreDrawListener(() -> !holdFrame);

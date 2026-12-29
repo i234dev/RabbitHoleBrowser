@@ -2478,6 +2478,10 @@ impl crate::focus::FocusContext for Realm {
     fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
         let target = TargetKey::Node(NodeRef::main(node));
         if event_type == "blur" {
+            if let Some(data) = with_env(|env| env.take_composition(node)) {
+                let init = crate::EventInit { bubbles: true, cancelable: false, detail: Some(crate::EventDetail::Composition { data }) };
+                crate::events::dispatch(self, target.clone(), "compositionend", init, true);
+            }
             // Leaving a control the user edited gives it user validity.
             with_doc(0, |doc| {
                 if doc.attr(node, rabbithole_css::selector::USER_EDITED_ATTR).is_some() {

@@ -121,6 +121,8 @@ struct Document {
     /// paint a sharp picture for.
     sharpened: Option<(f32, rabbithole_engine::gfx::Rect)>,
     state: PageState,
+    /// Told by this document of itself.
+    text_field: Option<Box<super::content::FieldText>>,
     revision: u64,
     handoffs: u8,
     /// The GET that started this document, for a placeholder retry.
@@ -606,7 +608,7 @@ impl Tree {
         #[cfg(not(target_os = "android"))]
         let _ = binding;
         let old = self.nodes[pos].document.replace(Document {
-            handle, view, owner_scale: root.scale, url: None, state: PageState::default(), scroll: (0.0, 0.0),
+            handle, view, owner_scale: root.scale, url: None, state: PageState::default(), text_field: None, scroll: (0.0, 0.0),
             frame: None, sharpened: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
             touched: Default::default(), first_url: None, started: Instant::now(),
         });
@@ -923,6 +925,18 @@ impl Tree {
         gap(r.x - scroll.0, r.w, viewport.0).max(gap(r.y - scroll.1, r.h, viewport.1))
     }
 
+    /// The frame of the page with the text field that has the keyboard, in it
+    /// or in a frame of its own.
+    fn typed_in(&self) -> Option<usize> {
+        let mut route = self.input.typed_in()?;
+        self.nodes[self.position(route)?].document.as_ref()?.text_field.as_ref()?;
+        loop {
+            let pos = self.position(route)?;
+            if self.nodes[pos].owner.tab & CHILD == 0 { return Some(pos); }
+            route = self.nodes[pos].owner;
+        }
+    }
+
     /// A frame more than a third of a screen from the viewport is far (it
     /// stops being drawn and is throttled); it is near again within a
     /// quarter, so there is no flicker at the border. Evictable and
@@ -933,11 +947,13 @@ impl Tree {
         let scroll = app.tabs[idx].scroll;
         let active = idx == app.active && !app.in_background;
         let mut restore = Vec::new();
+        let typed = self.typed_in();
         for pos in 0..self.nodes.len() {
             let node = &mut self.nodes[pos];
             let d = Self::distance(node, scroll, (vw, vh));
             node.distance = d;
-            let far = next_far(node.far, d, vh);
+            // (The keyboard of a phone makes the window short: what is typed in stays.)
+            let far = next_far(node.far, d, vh) && typed != Some(pos);
             node.distant = next_distant(node.distant, d, vh);
             if far != node.far {
                 node.far = far;
@@ -1104,6 +1120,10 @@ impl Tree {
                 return;
             }
             FromContent::VideoReady | FromContent::RasterReleased | FromContent::RasterQuiet => {}
+            FromContent::TextField(field) => {
+                doc.text_field = field;
+                return;
+            }
             FromContent::State(state) => {
                 doc.state = state;
                 self.sync_fullscreen(app, idx, pos);
@@ -1334,7 +1354,7 @@ impl Tree {
         };
         let document = Document {
             handle, owner_scale: 1.0, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
-            state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: std::cell::Cell::new(false),
+            state: PageState::default(), text_field: None, revision: 0, handoffs: 0, retry: None, touched: std::cell::Cell::new(false),
             first_url: Some(url), started: Instant::now(),
         };
         let owner = Route { tab: 1, epoch: 2 };
@@ -1504,6 +1524,22 @@ mod tests {
         let (idx, route) = (covering.app.active, covering.route);
         covering.tree.event(&mut covering.app, idx, route, FromContent::State(PageState { typed: true, ..PageState::default() }));
         assert!(covering.tree.holds_user_work());
+    }
+
+    #[test]
+    fn a_frame_is_not_far_while_its_field_has_the_keyboard() {
+        use rabbithole_engine::{gfx::Rect, ime::TextInput};
+        let mut covering = Covering::new("frame-keyboard");
+        let (idx, route) = (covering.app.active, covering.route);
+        covering.tree.nodes[0].spec.rect = Rect::new(0.0, 5000.0, 100.0, 50.0);
+        let field = crate::gui::content::FieldText { field: 1, session: 0, n: 0, input: TextInput::default() };
+        covering.tree.event(&mut covering.app, idx, route, FromContent::TextField(Some(Box::new(field))));
+        covering.tree.input.focus_for_test(route);
+        covering.tree.balance(&mut covering.app, idx);
+        assert!(!covering.tree.nodes[0].far);
+        covering.tree.event(&mut covering.app, idx, route, FromContent::TextField(None));
+        covering.tree.balance(&mut covering.app, idx);
+        assert!(covering.tree.nodes[0].far);
     }
 
     #[test]

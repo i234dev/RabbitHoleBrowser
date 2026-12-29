@@ -158,6 +158,7 @@ impl App {
         self.modifiers = Default::default();
         self.sync_compositor(false);
         if let Some(window) = &self.window {
+            #[cfg(not(target_os = "android"))]
             window.set_ime_allowed(false);
             window.set_ime_purpose(winit::window::ImePurpose::Normal);
         }

@@ -9,6 +9,8 @@ use super::view::Placement;
 use super::{App, ContentHandle, Document, Frame, PageState, Route, ToContent, Tree};
 use crate::gui::content::{KeyInput, TouchPhase};
 #[cfg(any(test, target_os = "android"))]
+use crate::gui::content::FieldText;
+#[cfg(any(test, target_os = "android"))]
 use crate::gui::touch::TouchPoint;
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::field_menu::FieldEdit;
@@ -180,6 +182,15 @@ impl Input {
             && intent.take().is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn focus_for_test(&self, route: Route) {
+        self.focus(Target::Child(route));
+    }
+
+    pub(super) fn typed_in(&self) -> Option<Route> {
+        match self.focus.get() { Target::Child(route) => Some(route), _ => None }
+    }
+
     pub(super) fn revoke(&self, route: Route) {
         let target = Target::Child(route);
         if self.focus.get() == target { self.focus(Target::Blocked); }
@@ -343,7 +354,7 @@ impl Tree {
     #[cfg(target_os = "android")]
     pub(in crate::gui) fn editor_y(&self, scroll: Point) -> Option<f32> {
         let Target::Child(route) = self.input.focus.get() else { return None };
-        if !self.document(route)?.state.editing || !self.display.current(scroll) { return None; }
+        if self.document(route)?.text_field.is_none() || !self.display.current(scroll) { return None; }
         self.display.exposed(route, self.input.point.get())
     }
 
@@ -506,7 +517,7 @@ impl Tree {
         if self.input.focus.get() == Target::Root { return; }
         let child = match self.input.focus.get() {
             Target::Child(route) => {
-                let child = self.document(route).filter(|_| self.display.interactive(route) != Some(false));
+                let child = self.document(route).filter(|_| self.display.interactive(route) != Some(false) || self.display.is_away(route));
                 if child.is_none() { self.input.revoke(route); }
                 child
             }
@@ -571,8 +582,16 @@ impl Tree {
     }
 
     pub(super) fn focused(&self, route: Route, scroll: Point) -> Option<&Document> {
-        if self.input.paused.get() || self.input.focus.get() != Target::Child(route)
-            || !self.ready(route) || !self.display.current(scroll) { return None; }
+        if self.input.paused.get() || self.input.focus.get() != Target::Child(route) { return None; }
+        if self.display.is_away(route) {
+            // Scrolled away, by the user or as the on-screen keyboard came:
+            // the field pressed keeps what is typed.
+            return self.document(route).filter(|doc| match self.input.control.get() {
+                Some(control) => doc.state.focused && doc.state.focus_control == Some(control),
+                None => !doc.state.editing && doc.state.focus_control.is_none(),
+            });
+        }
+        if !self.ready(route) || !self.display.current(scroll) { return None; }
         let doc = self.document(route)?;
         if let Some(control) = self.input.control.get() {
             // The clicked pixel can scroll out while part of the very same
@@ -601,6 +620,37 @@ impl Tree {
     /// May the frame `route` put a text on the clipboard?
     pub(super) fn take_copy(&self, route: Route) -> bool {
         self.input.take_field_intent(&self.input.copy_intent, route)
+    }
+
+    /// The text field that has the keyboard, in the document of a frame.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn text_field(&self) -> Option<(FieldFrame, &FieldText)> {
+        let Target::Child(route) = self.input.focus.get() else { return None };
+        if self.input.paused.get() { return None; }
+        Some((FieldFrame(route), self.document(route)?.text_field.as_deref()?))
+    }
+
+    /// What the on-screen keyboard wrote, for that field alone.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn ime(&self, frame: FieldFrame, msg: ToContent, scroll: Point) {
+        let Some(doc) = self.focused(frame.0, scroll) else { return };
+        doc.touched.set(true);
+        doc.handle.send(msg);
+    }
+
+    /// Where the pressed point of a frame out of the window is, in the page
+    /// (document CSS px).
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn away_y(&self) -> Option<f32> {
+        let Target::Child(mut route) = self.input.focus.get() else { return None };
+        if !self.display.is_away(route) { return None; }
+        let mut y = self.input.point.get().1;
+        loop {
+            let node = &self.nodes[self.position(route)?];
+            y += node.spec.rect.y - node.document.as_ref()?.scroll.1;
+            if node.owner.tab & super::CHILD == 0 { return Some(y); }
+            route = node.owner;
+        }
     }
 
     pub(in crate::gui) fn has_field(&self, frame: FieldFrame, scroll: Point) -> bool {
@@ -1236,7 +1286,7 @@ mod tests {
             };
             let document = Document {
                 handle, owner_scale: 1.0, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: Some(frame(content, Vec::new())),
-                state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: Default::default(),
+                state: PageState::default(), text_field: None, revision: 0, handoffs: 0, retry: None, touched: Default::default(),
                 first_url: None, started: Instant::now(),
             };
             tree.nodes.push(Node {
@@ -1283,6 +1333,41 @@ mod tests {
         tree.input.menu_intent.set(Some((route, Instant::now() - Duration::from_secs(6))));
         assert!(tree.take_field_menu(route).is_none(), "too late");
         assert_eq!(pasted(), 0);
+    }
+
+    #[test]
+    fn the_keyboard_writes_in_the_frame_pressed_even_out_of_the_window() {
+        use rabbithole_engine::ime::{ImeEdit, TextInput};
+        let (mut tree, routes, inboxes) = nest(&[(None, FITS)]);
+        let (route, zero) = (routes[0], (0.0, 0.0));
+        let text = || Some(Box::new(FieldText { field: 1, session: 0, n: 0, input: TextInput::default() }));
+        let edit = || ToContent::Ime { field: 1, session: 1, n: 1, edit: ImeEdit::Finish };
+        let typed = || inboxes[0]().into_iter().filter(|m| matches!(m, ToContent::Ime { .. })).count();
+        // It has a field, and says so: nobody pressed there.
+        tree.nodes[0].document.as_mut().unwrap().text_field = text();
+        assert!(tree.text_field().is_none());
+        tree.ime(FieldFrame(route), edit(), zero);
+        assert_eq!(typed(), 0);
+        tree.input.focus(Target::Child(route));
+        let frame = tree.text_field().expect("pressed").0;
+        tree.ime(frame, edit(), zero);
+        tree.ime(FieldFrame(NEXT), edit(), zero);
+        assert_eq!(typed(), 1);
+        // The keyboard leaves the frame below the window.
+        tree.display = Display::staged(&[], 300);
+        tree.display.put_away(route);
+        let mut state = PageState::default();
+        tree.update_focus(&mut state);
+        assert!(state.focused && tree.text_field().is_some());
+        tree.ime(frame, edit(), zero);
+        assert_eq!(typed(), 1);
+        assert_eq!(tree.away_y(), Some(tree.input.point.get().1));
+        // Gone for another reason: nothing more goes there.
+        tree.display = Display::staged(&[], 300);
+        tree.update_focus(&mut state);
+        assert!(!state.focused && tree.text_field().is_none());
+        tree.ime(frame, edit(), zero);
+        assert_eq!(typed(), 0);
     }
 
     /// The last scroll step the frame was sent.

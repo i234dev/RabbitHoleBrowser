@@ -58,6 +58,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::field_menu::{FieldEdit, FieldMenu};
+use rabbithole_engine::ime::{ImeEdit, TextInput};
 use rabbithole_engine::gfx::{Image, Rect};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::{LocalStorage, Loader, Modifiers, PhoneLayout, PhoneViewport, Viewport};
@@ -241,6 +242,17 @@ pub struct KeyInput {
     pub clipboard: Option<String>,
 }
 
+/// The text field of a document that has the keyboard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldText {
+    /// Another number for each field that gets it.
+    pub field: u64,
+    /// The last edit of the on-screen keyboard that `input` includes.
+    pub session: u64,
+    pub n: u32,
+    pub input: TextInput,
+}
+
 /// Messages from the UI thread to a content thread.
 #[derive(Debug, Clone)]
 pub enum ToContent {
@@ -359,6 +371,9 @@ pub enum ToContent {
     CopySelection,
     /// What the user chose in the menu of a text field.
     EditField(FieldEdit),
+    /// An edit of the on-screen keyboard, the `n`th since it began to write
+    /// (`session`), for the field the page told of as `field`.
+    Ime { field: u64, session: u64, n: u32, edit: ImeEdit },
     /// Evaluate a console line.
     Eval(String),
     JavascriptUrl(Url),
@@ -641,6 +656,8 @@ pub enum FromContent {
     /// Open a `<select>` popup: (label, selected, disabled) per option;
     /// `rect` in document coordinates.
     SelectDropdown { node: NodeId, options: Vec<(String, bool, bool)>, rect: Rect },
+    /// (Only where an on-screen keyboard writes.)
+    TextField(Option<Box<FieldText>>),
     Clipboard(String),
     Status(String),
     FindResult { count: usize, current: usize },
