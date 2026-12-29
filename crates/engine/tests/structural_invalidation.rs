@@ -97,6 +97,36 @@ fn sheet(r: &mut Rng) -> String {
     css
 }
 
+/// Selectors with compounds that name nothing (`.a > :last-child .b`, `.a :has(.b) *`), also in nested rules.
+fn unnamed_sheet(r: &mut Rng) -> String {
+    fn unnamed(r: &mut Rng) -> String {
+        match r.below(6) {
+            0 => "*".into(),
+            1 => format!(":not({})", structural(r)),
+            2 => format!("{}{}", r.pick(&TAGS), structural(r)),
+            3 => format!(":has({}{})", r.pick(&["", "> ", "+ ", "~ "]), compound(r, 1)),
+            4 => format!(":not(:has({}{}))", r.pick(&["", "> ", "+ ", "~ "]), compound(r, 1)),
+            _ => structural(r),
+        }
+    }
+    let props = ["color: rgb(1, 2, 3)", "margin-left: 7px", "--v: 1", "padding-top: 3px", "text-indent: 4px"];
+    let mut css = String::new();
+    for i in 0..3 + r.below(5) {
+        let prop = r.pick(&props).replace("rgb(1", &format!("rgb({}", 10 + i)).replace("7px", &format!("{}px", 7 + i));
+        let mut s = String::new();
+        for _ in 0..1 + r.below(3) {
+            let left = if r.below(4) == 0 { format!(":is({})", simple(r)) } else { compound(r, 1) };
+            s.push_str(&format!("{left}{}{}{}", r.pick(&[" ", " > ", " > ", " + ", " ~ "]), unnamed(r), r.pick(&[" ", " > ", " + "])));
+        }
+        s.push_str(&if r.below(2) == 0 { "*".to_string() } else { simple(r) });
+        css.push_str(&match r.below(4) {
+            0 => format!("{} {{ {}{} {{ {prop} }} }}\n", complex(r, 1), r.pick(&["> ", "& ", "+ "]), s),
+            _ => format!("{s} {{ {prop} }}\n"),
+        });
+    }
+    css
+}
+
 /// A sheet about controls, whose state other controls of the form decide.
 fn form_sheet(r: &mut Rng) -> String {
     let states = [":default", ":indeterminate", ":valid", ":invalid", ":checked", ":disabled", ":enabled", ":required", ":placeholder-shown"];
@@ -375,6 +405,16 @@ fn random_child_changes_match_a_full_restyle_with_values_that_depend_on_siblings
 }
 
 #[test]
+fn random_child_changes_match_a_full_restyle_with_compounds_that_name_nothing() {
+    sequences_with(7000..7600, "<!doctype html>", false, false, unnamed_sheet);
+}
+
+#[test]
+fn random_child_changes_in_a_shadow_tree_match_a_full_restyle_with_compounds_that_name_nothing() {
+    sequences_with(8000..8300, "<!doctype html>", true, false, unnamed_sheet);
+}
+
+#[test]
 fn random_child_changes_match_a_full_restyle_with_controls() {
     sequences_with(5000..5500, "<!doctype html>", false, true, form_sheet);
 }
@@ -439,6 +479,71 @@ fn a_node_appended_to_the_body_restyles_few_elements() {
         page.doc.detach(s);
     });
     assert!(n <= 3, "a <div> passing through <html>: {n} elements");
+}
+
+/// A `<div>` that a script appends to `<body>`, measures and removes: rules whose compound names nothing but
+/// asks a class of an ancestor (or of the same element, around a `:not()`) that `<body>` does not have.
+#[test]
+fn a_probe_in_the_body_restyles_few_elements_with_rules_about_other_parents() {
+    for css in [
+        ".grid > :not(:last-child) .stack > :not(:last-child) { color: red }",
+        ".grid > :not(:last-child) * { color: red }",
+        ".grid > div:last-child * { color: red }",
+        ".grid > :first-child ~ * > * { color: red }",
+        ".grid { > :not(:last-child) { & > * { color: red } } }",
+        ":is(.grid) :nth-last-child(2) * { color: red }",
+        ".edit .field :has([data-x]) > fieldset { color: red } .edit :has(> p + :last-child b) * { color: blue }",
+        ".head:not(:has(.hidden)) * { color: red } .edit .field :has(.a ~ :last-child b) * { color: blue }",
+    ] {
+        let (engine, mut page) = long_page(css);
+        let body = page.doc.body().unwrap();
+        let mut probe = 0;
+        // (The first change of a page asks every `:has()` for the first time.)
+        for round in 0..3 {
+            let n = restyled(&engine, &mut page, css, |page| {
+                probe = page.doc.create_element("div", vec![("id".into(), "probe".into())]);
+                page.doc.append_child(body, probe);
+            });
+            assert!(n <= 45, "{css}: appended, round {round}: {n} elements");
+            let n = restyled(&engine, &mut page, css, |page| page.doc.detach(probe));
+            assert!(n <= 45, "{css}: removed, round {round}: {n} elements");
+        }
+    }
+}
+
+/// The same rules where the parent is the one they ask for, also when it gets the class with the same change.
+#[test]
+fn rules_about_a_parent_follow_the_children_of_that_parent() {
+    let css = ".grid > :not(:last-child) * { color: red } .grid :last-child > * { margin: 1px } .grid > div:first-child { padding: 1px }
+        .grid :has(> .k) * { color: blue } .grid { > :nth-child(2) { & > * { margin: 4px } } }";
+    let (engine, mut page) = load(&format!(
+        "<!doctype html><html><head><style>{css}</style></head><body><main id=m><div><p><b>1</b></p></div><div><p><b>2</b></p></div></main></body></html>"
+    ));
+    let m = page.doc.element_by_id("m").unwrap();
+    let new = |page: &mut Page| {
+        let (d, p) = (page.doc.create_element("div", vec![]), page.doc.create_element("p", vec![("class".into(), "k".into())]));
+        page.doc.append_child(d, p);
+        d
+    };
+    let mut last = 0;
+    restyled(&engine, &mut page, "a child without the class", |page| {
+        last = new(page);
+        page.doc.append_child(m, last);
+    });
+    restyled(&engine, &mut page, "the class and another child", |page| {
+        page.doc.set_attr(m, "class", Some("grid"));
+        last = new(page);
+        page.doc.append_child(m, last);
+    });
+    let n = restyled(&engine, &mut page, "a child with the class", |page| {
+        last = new(page);
+        page.doc.append_child(m, last);
+    });
+    assert!(n >= 4, "the former last child and what is in it: {n} elements");
+    restyled(&engine, &mut page, "the class and a child go", |page| {
+        page.doc.set_attr(m, "class", None);
+        page.doc.detach(last);
+    });
 }
 
 /// `:last-of-type` depends on the siblings of the same type only.
