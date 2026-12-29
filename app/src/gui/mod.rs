@@ -1664,7 +1664,10 @@ impl App {
     /// `enter_foreground` runs.
     #[cfg(target_os = "android")]
     fn enter_background(&mut self, what: &str) {
-        if self.in_background {
+        // Started with the screen off, Android sends this before there is a
+        // window. Nothing is in view to put away: the session on disk is
+        // still to be opened, and an empty one must not take its place.
+        if self.in_background || self.window.is_none() {
             return;
         }
         self.in_background = true;
@@ -4630,6 +4633,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.open_initial_tabs();
         #[cfg(target_os = "android")]
         self.open_pending_web_links();
+        #[cfg(target_os = "android")]
+        if self.hidden { self.enter_background("window made while hidden"); }
         self.request_redraw();
     }
 
