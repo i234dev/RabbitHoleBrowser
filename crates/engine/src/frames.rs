@@ -2610,6 +2610,7 @@ impl Engine {
             let marks = if writing == Some(c.node) { self.marks_on_frame(child, c.size) } else { Vec::new() };
             let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural, backdrop, (&c.marks, &marks));
             c.marks = marks;
+            page.incr.frame_raster_px += std::mem::take(&mut child.incr.own_raster_px);
             if raster.is_some() && backdrop == Backdrop::Clear { page.incr.clear_frame_rasters += 1; }
             // A new video picture in the frame is a video update of this
             // page too (paint statistics, video-only damage).
@@ -2700,6 +2701,7 @@ impl Engine {
         if redraw {
             damage.extend(before.iter().chain(marks).map(|m| m.rect()));
         }
+        child.incr.own_raster_px = damage.iter().map(|r| (r.w * r.h) as u64).sum();
         // The previous raster holds this canvas' pixels before the repaint.
         let old = old.filter(|o| !fresh && o.width == pw && o.height == ph && o.anim.is_none() && o.vector.is_none());
         // The canvas has no transparency: a frame that shows the page under it

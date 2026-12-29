@@ -4344,11 +4344,15 @@ impl Engine {
 
     /// Repaint when the document selection or the custom highlights
     /// changed since the display list was built (cheap when they did not).
-    /// Returns whether it was rebuilt.
+    /// Returns whether there is something to paint: it was rebuilt, or a
+    /// caret, which is no part of it, moved in editable content.
     pub fn sync_selection(&self, page: &mut Page) -> bool {
-        let now = page.doc.selection().filter(|s| !s.is_collapsed());
+        let selection = page.doc.selection();
+        let caret = selection.filter(|s| s.is_collapsed()).map(|s| s.start);
+        let before = std::mem::replace(&mut page.incr.caret_at, caret);
+        let now = selection.filter(|s| !s.is_collapsed());
         if now == page.display_list.selection && page.doc.custom_highlights_key() == page.display_list.highlights_key {
-            return false;
+            return before != caret && [before, caret].into_iter().flatten().any(|p| page.doc.editing_host(p.node).is_some());
         }
         if page.incr.dirty() {
             self.flush_display_list(page);

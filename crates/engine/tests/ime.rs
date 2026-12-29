@@ -250,3 +250,46 @@ fn the_word_being_composed_is_underlined() {
         assert!(e.field_marks(&p).unwrap().composed.is_empty());
     }
 }
+
+#[test]
+fn a_caret_moved_by_a_script_is_painted_at_its_two_places() {
+    use rabbithole_engine::gfx::Color;
+    // (What is edited, the script that starts to edit it, and the text the caret is in; `d` is the
+    // document, `r` moves the caret.)
+    for (body, start, text) in [
+        ("<div id=i contenteditable>abcd</div>", "d.getElementById('i').focus()", "d.getElementById('i').firstChild"),
+        ("<div id=o contenteditable><p>one <b id=i contenteditable>abcd</b> two</p></div>", "d.getElementById('o').focus()", "d.getElementById('i').firstChild"),
+        ("<div contenteditable>one <span contenteditable=false>two <b id=i contenteditable>abcd</b></span></div>", "d.getElementById('i').focus()", "d.getElementById('i').firstChild"),
+        ("<p id=i>abcd</p>", "d.designMode='on'", "d.getElementById('i').firstChild"),
+    ] {
+        for framed in [false, true] {
+            let style = "<style>*{outline:0}body{margin:20px;font:16px/20px monospace}</style>";
+            let html = if framed { format!("<iframe id=f style='width:300px;height:200px' srcdoc=\"{style}{body}\"></iframe>") } else { format!("{style}{body}") };
+            let (mut e, mut p) = open(&html);
+            e.frame_caret = Some(Color::BLACK);
+            let name = format!("{body} framed={framed}");
+            let doc = if framed { "f.focus();window.d=f.contentDocument" } else { "window.d=document" };
+            eval(&e, &mut p, &format!("{doc};{start};window.r=n=>d.getSelection().collapse({text},n);r(1)"));
+            e.present(&mut p);
+            // (Until nothing of the start is left to paint.)
+            for _ in 0..5 {
+                e.eval_with_outcome(&mut p, "0");
+                e.present(&mut p);
+            }
+            let first = e.text_caret(&p).expect(&name).1;
+            assert!(!e.eval_with_outcome(&mut p, "0").1.relayout, "{name}: a paint at rest");
+            for n in [3, 2, 4] {
+                let (rasters, px) = (p.incr.frame_rasters, p.incr.frame_raster_px);
+                assert!(e.eval_with_outcome(&mut p, &format!("r({n})")).1.relayout, "{name}: no paint for the caret at {n}");
+                e.present(&mut p);
+                let at = e.text_caret(&p).expect(&name).1;
+                assert!(at.x > first.x + 6.0 * (n - 1) as f32 && at.y == first.y, "{name}: {first:?} to {at:?} at {n}");
+                let px = p.incr.frame_raster_px - px;
+                if framed { assert!(px >= 20 && px <= 60, "{name}: {px} pixels painted again at {n}"); }
+                assert!(!e.eval_with_outcome(&mut p, &format!("r({n})")).1.relayout, "{name}: a paint for a caret that stays");
+                e.present(&mut p);
+                assert_eq!(p.incr.frame_rasters - rasters, framed as u64, "{name}: rasters of the frame at {n}");
+            }
+        }
+    }
+}

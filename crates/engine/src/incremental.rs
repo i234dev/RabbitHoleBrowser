@@ -116,6 +116,10 @@ pub struct IncrementalState {
     pub frame_rasters: u64,
     /// Those of them painted twice, for a frame the page shows through.
     pub clear_frame_rasters: u64,
+    /// Pixels painted again for the rasters of the frames directly in the page.
+    pub frame_raster_px: u64,
+    /// Of the last raster of this page, when it is in a frame.
+    pub(crate) own_raster_px: u64,
     /// Paint every frame the page shows through twice, whatever is under it:
     /// what tests compare the shorter way with.
     pub clear_frames_only: bool,
@@ -147,6 +151,8 @@ pub struct IncrementalState {
     rects: std::cell::RefCell<HashMap<NodeId, Option<rabbithole_gfx::Rect>>>,
     /// Where the caret of the focused field is, until the layout changes.
     pub(crate) field_marks: std::cell::RefCell<Option<crate::ime::KnownMarks>>,
+    /// The collapsed selection last seen by [`crate::Engine::sync_selection`].
+    pub(crate) caret_at: Option<rabbithole_dom::BoundaryPoint>,
     /// Text fragments looked at to place carets, for tests.
     pub caret_looks: std::cell::Cell<u64>,
     /// Border-box unions of the line fragments of inline elements, by the

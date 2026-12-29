@@ -64,9 +64,10 @@ fn caret_at(px: &[u32]) -> Option<(usize, usize, usize)> {
 fn in_a_frame(field: &str) -> String { framed(field, "", "") }
 
 /// The same with more style for the page and for the frame, which shows the page under it.
+/// (No ring around the frame that has the focus: only the caret is to change.)
 fn framed(field: &str, page: &str, frame: &str) -> String {
     let body = format!("<style>#i{{font:16px/20px monospace;color:red;outline:0;border:0;padding:0;background:none;resize:none}}</style><body style='margin:20px;font:16px/20px monospace;color:red'>{field}<ul id=l style='margin:200px 0 0;height:200px'></ul>");
-    format!("<!doctype html><body style='margin:0;{page}'><iframe id=f style='border:0;width:700px;height:500px;{frame}' srcdoc=\"{body}\"></iframe>")
+    format!("<!doctype html><body style='margin:0;{page}'><iframe id=f style='border:0;outline:0;width:700px;height:500px;{frame}' srcdoc=\"{body}\"></iframe>")
 }
 
 /// A thousand items put in and taken out of the list, forty at a time.
@@ -133,9 +134,14 @@ fn the_caret_in_a_frame_shows_and_moves_with_its_text() {
         let select = |n: usize| select.replace('N', &n.to_string());
         let first = after(&format!("w.i.focus();{}", select(1))).expect(field);
         assert!(first.2 >= 10, "{field}: {first:?}");
-        // The caret alone moves: from the first letter to the third.
+        // The caret alone moves: with a key, and by a script to the third letter.
+        for pressed in [true, false] {
+            h.send(ToContent::Key(KeyInput { key: "ArrowRight".into(), code: "ArrowRight".into(), pressed, ..Default::default() }));
+        }
+        let second = after("").expect(field);
+        assert!(second.0 > first.0 + 6 && second.0 < first.0 + 14 && second.1 == first.1, "{field}: {first:?} to {second:?} with a key");
         let third = after(&select(3)).expect(field);
-        assert!(third.0 > first.0 + 12 && third.1 == first.1, "{field}: {first:?} to {third:?}");
+        assert!(third.0 > second.0 + 6 && third.1 == first.1, "{field}: {second:?} to {third:?}");
         // Something else changes, and it stays.
         assert_eq!(after("w.l.innerHTML='<li>one<li>two'"), Some(third), "{field}");
         // Its text moves, and it goes along.
@@ -171,6 +177,9 @@ fn caret_of_the_page(tab: u64, tiles: bool) {
         if let Some(f) = last_within(&rx, tab, Duration::from_millis(1500)) { last = f; }
         caret_at(&present(&last, (0.0, 0.0), DEV1))
     };
+    // (Nothing else changes with it.)
+    let second = after("setTimeout(()=>getSelection().collapse(near.firstChild,2),400)").expect("a caret");
+    assert!(second.0 > first.0 + 6 && second.0 < first.0 + 14, "tiles {tiles}: {first:?} to {second:?}");
     let third = after("later(near,3)").expect("a caret");
     assert!(third.0 > first.0 + 12, "tiles {tiles}: {first:?} to {third:?}");
     assert_eq!(after("later(far,1)"), None, "tiles {tiles}: it went out of view");
