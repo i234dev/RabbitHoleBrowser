@@ -2909,6 +2909,13 @@ mod frame_link_tests {
                         "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
                         "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
                         "/web" => (local_links(), ""),
+                        _ if path.starts_with("/up-") || path.starts_with("/auto-") => {
+                            let (name, sandbox) = path.trim_start_matches('/').split_once('-').unwrap();
+                            let attrs = if sandbox == "none" { String::new() } else { format!("sandbox='allow-scripts allow-same-origin allow-forms {sandbox}'") };
+                            (frame(&attrs, &format!("http://localhost:{port}/{name}")), "")
+                        }
+                        "/up" => (format!("<body style='margin:0'><a target=_top href='http://127.0.0.1:{port}/went-link' {}>x</a><form method=post target=_top action='http://127.0.0.1:{port}/went-form'><button name=a value=1 {}>f</button></form>", row(0), row(1)), ""),
+                        "/auto" => (format!("<script>setTimeout(() => {{ top.location = 'http://127.0.0.1:{port}/went-alone' }}, 100)</script>"), ""),
                         _ => ("<p>page</p>".to_string(), ""),
                     };
                     if path != "/favicon.ico" {
@@ -3490,6 +3497,58 @@ mod frame_link_tests {
         tap(&mut s);
         assert_eq!(s.app.tabs.len(), 2, "a tap: {:?}", seen.lock().unwrap());
         s.finish();
+    }
+
+    /// A frame of another origin sends the tab elsewhere with a press of the
+    /// user, or by itself if its sandbox says so, and never against it.
+    fn frames_that_leave(processes: bool) {
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let path = |s: &Session| s.app.tabs[0].current_url.as_ref().map(|u| u.path.clone()).unwrap_or_default();
+        for (sandbox, press_goes, alone_goes) in [("none", true, false), ("", false, false), ("allow-top-navigation-by-user-activation", true, false), ("allow-top-navigation", true, true)] {
+            let sandbox = if sandbox.is_empty() { "allow-popups" } else { sandbox };
+            for (row, to) in [(0, "/went-link"), (1, "/went-form")] {
+                seen.lock().unwrap().clear();
+                assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/up-{sandbox}\nwait-load 20")), 0);
+                asked(&mut s, &seen, "/up");
+                s.run_script("wait 1");
+                press(&mut s, row, 0, Modifiers::default());
+                if press_goes {
+                    reach(&mut s, path, to.to_string(), sandbox);
+                    let seen = seen.lock().unwrap();
+                    let line = seen.iter().find(|line| line.starts_with(to)).unwrap();
+                    assert!(line.contains(&format!("referer=http://localhost:{port}/")) && line.ends_with("site=cross-site"), "{line}");
+                } else {
+                    s.run_script("wait 1.5");
+                    assert_eq!(path(&s), format!("/up-{sandbox}"));
+                }
+                assert_eq!(s.app.tabs.len(), 1);
+            }
+            // (One process lets a frame without a sandbox go by itself.)
+            if !processes && sandbox == "none" { continue; }
+            seen.lock().unwrap().clear();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/auto-{sandbox}\nwait-load 20")), 0);
+            if alone_goes {
+                reach(&mut s, path, "/went-alone".to_string(), sandbox);
+            } else {
+                asked(&mut s, &seen, "/auto");
+                s.run_script("wait 1.5");
+                assert_eq!(path(&s), format!("/auto-{sandbox}"));
+            }
+        }
+        s.finish();
+    }
+
+    #[test]
+    fn a_frame_sends_the_tab_elsewhere_for_a_press() {
+        frames_that_leave(false);
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_frame_in_another_process_sends_the_tab_elsewhere_for_a_press() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        frames_that_leave(true);
     }
 
     /// A tap as Android sends it, on the first row.

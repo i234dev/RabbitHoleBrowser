@@ -1282,7 +1282,7 @@ mod tests {
                 name: String::new(), id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: true,
                 anchor: RemoteAnchor::Document, rect: area, clip: area, interactive: true, warped: false, ancestors: Vec::new(),
                 frame_policy: Vec::new(), scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
-                popups_disabled: false, apps_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
+                popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
             };
             let document = Document {
                 handle, owner_scale: 1.0, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: Some(frame(content, Vec::new())),

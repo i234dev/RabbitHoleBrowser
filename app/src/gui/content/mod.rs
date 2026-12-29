@@ -615,6 +615,9 @@ pub enum FromContent {
     /// task: the UI may be asleep and has a bar to draw. Browser only.
     Hanging,
     OpenTab(Request),
+    /// An embedded document sends the whole tab to another address (a link
+    /// with `target=_top`). The browser asks for a press, or the sandbox.
+    NavigateTop(Request),
     /// A service worker answered the navigation the browser sent with a
     /// redirect to `url`, a site this process is not for. The browser makes
     /// the request for it (a renderer sends this, and the UI never sees it).

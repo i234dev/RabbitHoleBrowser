@@ -291,6 +291,11 @@ pub struct RemoteFrame {
     pub popups_disabled: bool,
     /// Sandboxed so that the frame may not ask for other programs.
     pub apps_disabled: bool,
+    /// Sandboxed so that the frame may never send the tab elsewhere.
+    pub top_disabled: bool,
+    /// Its sandbox lets it do so without a press of the user
+    /// (`allow-top-navigation`). A frame without a sandbox needs one.
+    pub top_unasked: bool,
     /// The frame elements from this one up to the owner's root, nearest
     /// first: the browser decides the permissions policy from them.
     pub containers: Vec<FrameContainer>,
@@ -363,6 +368,8 @@ pub(crate) struct FrameIsolation {
     pub(super) site: String,
     parent: Option<RemoteParent>,
     messages: RefCell<Vec<RemoteMessage>>,
+    /// Where a document here wants the tab to go; the browser decides.
+    top_navigation: RefCell<Option<Request>>,
     descendants: RefCell<Vec<DescendantProxy>>,
 }
 
@@ -693,6 +700,7 @@ impl Engine {
     pub(crate) fn attach_remote_parent(&self, page: &mut Page) {
         let Some(state) = &self.frame_isolation else { return };
         state.messages.borrow_mut().clear();
+        state.top_navigation.take();
         for old in state.descendants.take() {
             self.frames.borrow_mut().entries.remove(&old.frame);
         }
@@ -995,6 +1003,9 @@ impl Page {
                         & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0,
                     // (The browser asks for a press of the user itself.)
                     apps_disabled: !crate::frames::sandbox_opens_apps(crate::frames::DocumentSandbox::for_frame(self, frame.node).flags, true),
+                    top_disabled: crate::frames::DocumentSandbox::for_frame(self, frame.node).flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION != 0,
+                    top_unasked: self.doc.attr(frame.node, "sandbox").is_some()
+                        && crate::frames::DocumentSandbox::for_frame(self, frame.node).flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED == 0,
                     containers: self.frame_containers(frame.node, outer),
                     fullscreen: self.doc.is_fullscreen(frame.node),
                     dark: self.styles.get(frame.node).is_some_and(|s| s.color_scheme_dark),
@@ -1203,6 +1214,20 @@ impl Engine {
             });
         }
         true
+    }
+
+    /// `target` is the top page, in another renderer: `request` is for the tab.
+    /// Any other ancestor there belongs to another document, and stays.
+    pub(crate) fn ask_for_top(&self, target: u64, request: Request) {
+        let Some(state) = &self.frame_isolation else { return };
+        let top = state.parent.as_ref().and_then(|parent| parent.proxies.borrow().last().copied());
+        if top == Some(target) && request.url.is_http() && allowed_remote_payload(&request) {
+            *state.top_navigation.borrow_mut() = Some(request);
+        }
+    }
+
+    pub fn take_top_navigation(&self) -> Option<Request> {
+        self.frame_isolation.as_ref()?.top_navigation.take()
     }
 
     pub fn take_remote_messages(&self) -> Vec<RemoteMessage> {

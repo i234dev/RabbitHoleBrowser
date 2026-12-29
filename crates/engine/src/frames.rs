@@ -4204,6 +4204,7 @@ impl EngineEnv<'_> {
     /// Load a prepared request in auxiliary context `id`.
     pub(crate) fn load_aux_request(&mut self, id: u64, mut request: Request) {
         request.set_client(self.page.client());
+        if self.engine.is_remote_ancestor(id) { return self.engine.ask_for_top(id, request); }
         self.queue_frame_navigation(id, FrameNavigation::Load(Box::new(request)));
     }
 

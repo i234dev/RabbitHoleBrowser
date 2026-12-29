@@ -151,6 +151,9 @@ impl Worker {
             // Even a pure clip/placement change needs a matching raster.
             self.dirty = true;
         }
+        if let Some(request) = self.engine.take_top_navigation() {
+            self.send(FromContent::NavigateTop(request));
+        }
         for message in self.engine.take_remote_messages() {
             self.send(FromContent::RemoteMessage(message));
         }

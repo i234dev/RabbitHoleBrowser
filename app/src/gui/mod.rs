@@ -3512,6 +3512,8 @@ impl App {
                 if let Some(idx) = self.tab_index(tab_id) { self.tabs[idx].page_asks = false; }
             }
             FromContent::OpenTab(request) => self.open_page_tab(idx, request),
+            // (Only a frame's document has another one above it.)
+            FromContent::NavigateTop(_) => {}
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
             FromContent::NoDocument { .. } => self.no_document(idx),
