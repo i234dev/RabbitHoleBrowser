@@ -1764,7 +1764,9 @@ newtab http://127.0.0.1:{p}/opaque-quiet\nwait-load 20\nexpect-frames 2 20")), 0
         }
 
         /// A page that paints all the time sends frames until it hears that the
-        /// app is hidden. The next page of its site leaves none of them.
+        /// app is hidden. The next page of its site leaves none of them. That one
+        /// can come before the page's thread hears it, for the two go by different
+        /// threads, and then paints too: its own picture, kept as any other.
         #[test]
         fn frames_sent_as_the_app_is_hidden_do_not_outlive_their_page() {
             let _host = TestHost::new(ProcessModel::Site, 12);
@@ -1774,17 +1776,33 @@ newtab http://127.0.0.1:{p}/opaque-quiet\nwait-load 20\nexpect-frames 2 20")), 0
             s.command("eval document.body.style.background = '#c00'; var n = document.body.appendChild(document.createElement('p')); setInterval(() => n.textContent = +n.textContent + 1, 5)").unwrap();
             let red = Some(rabbithole_engine::gfx::Color::rgb(0xcc, 0, 0));
             for round in 0..6 {
+                // Every other time the thread hears it after the next page.
+                let late = round % 2 == 1;
                 assert!(s.pump_until(Duration::from_secs(20), |s| color(s) == red), "round {round}: {:?}", color(&s));
                 seen.lock().unwrap().clear();
                 s.command("eval location.href = '/held'").unwrap();
                 assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET 127.0.0.1/held") == 1));
-                s.app.tab().unwrap().send(ToContent::SetActive(false));
+                if !late { s.app.tab().unwrap().send(ToContent::SetActive(false)); }
                 s.app.in_background = true;
                 s.app.release_for_background();
+                // Its answer comes after all it sent before it heard.
+                if !late { s.command("eval 0").unwrap(); }
+                let mut sent = s.stats.frames;
                 release.send(()).unwrap();
                 assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "held"), "round {round}");
+                if late {
+                    assert!(s.pump_until(Duration::from_secs(20), |s| { assert_ne!(color(s), red, "round {round}"); color(s).is_some() }), "round {round}: it did not paint");
+                    let (tab, area) = (s.app.tab().unwrap(), s.app.chrome().page_area());
+                    let bytes = tab.frame.as_ref().unwrap().pixel_bytes();
+                    assert!(tab.kept && tab.stale && bytes <= (area.w * area.h) as usize * 4, "round {round}: more than what is on screen is held: {bytes}");
+                    s.app.tab().unwrap().send(ToContent::SetActive(false));
+                    s.command("eval 0").unwrap();
+                    sent = s.stats.frames;
+                }
                 s.pump(Duration::from_millis(100));
-                assert_eq!(color(&s), None, "round {round}: a picture under the next address");
+                assert_eq!(s.stats.frames, sent, "round {round}: it paints though it knows that the app is hidden");
+                if !late { assert_eq!(color(&s), None, "round {round}: a picture under the next address"); }
+                assert_ne!(color(&s), red, "round {round}: a picture of the last page under the next address");
                 s.app.in_background = false;
                 s.app.tab().unwrap().send(ToContent::SetActive(true));
                 assert!(s.pump_until(Duration::from_secs(10), |s| color(s).is_some_and(|c| Some(c) != red)), "round {round}: its own picture");

@@ -25,7 +25,9 @@ fn gif_uri(plays: u16) -> String {
 /// `GIF` in `body` stands for the picture's address.
 fn load(body: &str, plays: u16) -> (Engine, Page, Canvas) {
     let mut engine = Engine::new_bundled_fonts_only();
-    let html = format!("<!doctype html><body style='margin:0'>{}", body.replace("GIF", &gif_uri(plays)));
+    // (With an icon of its own: the page would ask the network for one, and look for it until the answer comes.)
+    let icon = "<link rel=icon href='data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='>";
+    let html = format!("<!doctype html>{icon}<body style='margin:0'>{}", body.replace("GIF", &gif_uri(plays)));
     let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
     let mut canvas = Canvas::new(600, 400);
     let _ = engine.render_damage(&mut page, &mut canvas);
