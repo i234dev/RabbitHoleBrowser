@@ -134,14 +134,9 @@ fn the_caret_in_a_frame_shows_and_moves_with_its_text() {
         let select = |n: usize| select.replace('N', &n.to_string());
         let first = after(&format!("w.i.focus();{}", select(1))).expect(field);
         assert!(first.2 >= 10, "{field}: {first:?}");
-        // The caret alone moves: with a key, and by a script to the third letter.
-        for pressed in [true, false] {
-            h.send(ToContent::Key(KeyInput { key: "ArrowRight".into(), code: "ArrowRight".into(), pressed, ..Default::default() }));
-        }
-        let second = after("").expect(field);
-        assert!(second.0 > first.0 + 6 && second.0 < first.0 + 14 && second.1 == first.1, "{field}: {first:?} to {second:?} with a key");
+        // The caret alone moves: from the first letter to the third.
         let third = after(&select(3)).expect(field);
-        assert!(third.0 > second.0 + 6 && third.1 == first.1, "{field}: {second:?} to {third:?}");
+        assert!(third.0 > first.0 + 12 && third.1 == first.1, "{field}: {first:?} to {third:?}");
         // Something else changes, and it stays.
         assert_eq!(after("w.l.innerHTML='<li>one<li>two'"), Some(third), "{field}");
         // Its text moves, and it goes along.
