@@ -4958,6 +4958,9 @@ impl Worker {
             if !self.find.query.is_empty() {
                 self.refresh_find(false);
             }
+        }
+        let titled = self.page.as_mut().is_some_and(|page| std::mem::take(&mut page.script.title_set));
+        if out.relayout || titled {
             self.update_title();
         }
         for request in out.new_windows {

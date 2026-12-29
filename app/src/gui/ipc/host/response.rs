@@ -66,9 +66,12 @@ pub(super) fn limit_request(req: &mut Request) -> Result<(), &'static str> {
 }
 
 /// Fonts are CORS loads even without a mode (CSS Fonts 4, 4.9).
-pub(super) fn cors_allows(req: &Request, response: &BrokeredResponse) -> bool {
+pub(super) fn cors_allows(req: &Request, response: &BrokeredResponse, opaque_frame: bool) -> bool {
     if req.mode.is_some() || req.dest != Destination::Font {
         return true;
+    }
+    if opaque_frame {
+        return cors::cors_check(&response.headers, "null", false).is_ok();
     }
     // A sandboxed document may still load from the server it came from.
     let home = req.client().creator().map(Url::origin);

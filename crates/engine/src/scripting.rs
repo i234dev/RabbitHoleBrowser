@@ -85,6 +85,9 @@ pub struct ScriptState {
     pub new_windows: Vec<Request>,
     pub console: Vec<(String, String)>,
     pub dialogs: Vec<Dialog>,
+    /// A script set `document.title`, which alone moves nothing on the page.
+    /// The embedder takes it when it shows the title.
+    pub title_set: bool,
     pub scripts_ran: bool,
     /// The document's scripts (or, without any, the end of its parsing) are
     /// still to come: see [`Page::holds_image_event`].
@@ -2363,6 +2366,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn title_changed(&mut self, title: &str) {
         self.page.title = title.to_string();
+        self.page.script.title_set = true;
     }
     fn now_ms(&self) -> f64 {
         self.engine.start.elapsed().as_secs_f64() * 1000.0

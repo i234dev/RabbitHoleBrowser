@@ -20,6 +20,8 @@ struct Placement {
     warped: bool,
     scripts_disabled: bool,
     forms_disabled: bool,
+    origin_sandboxed: bool,
+    sandbox_flags: u32,
     popups_disabled: bool,
     ancestors: Vec<String>,
     frame_policy: Vec<String>,
@@ -33,6 +35,7 @@ impl From<&RemoteFrame> for Placement {
         Self {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
             interactive: frame.interactive, warped: frame.warped, scripts_disabled: frame.scripts_disabled,
+            origin_sandboxed: frame.origin_sandboxed, sandbox_flags: frame.sandbox_flags,
             forms_disabled: frame.forms_disabled, popups_disabled: frame.popups_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
             containers: frame.containers.clone(), fullscreen: frame.fullscreen, dark: frame.dark,
         }
@@ -73,7 +76,8 @@ impl State {
             engine.isolate_frames(site.clone());
         }
         if let Some(parent) = &config.embedding {
-            engine.set_remote_parent(parent.ancestors.clone(), parent.scripts_disabled, false);
+            engine.set_remote_parent(parent.ancestors.clone(), parent.scripts_disabled, parent.origin_sandboxed);
+            engine.restrict_remote_sandbox(parent.sandbox_flags);
             engine.set_remote_frame_name(parent.name.clone());
             if parent.forms_disabled { engine.disable_remote_forms(); }
             if !parent.popups_disabled { engine.allow_remote_popups(); }

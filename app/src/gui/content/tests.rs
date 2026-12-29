@@ -751,6 +751,15 @@ fn page_scrolls_are_reported_to_the_ui() {
     assert!(matches!(m, FromContent::ScrollTo { y, .. } if y > 2000.0), "{m:?}");
 }
 
+#[test]
+fn a_title_set_by_a_script_that_changes_nothing_else_is_told() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<title>first</title><body>text<script>setTimeout(() => { document.title = 'second'; }, 700);</script>");
+    let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Title(_))).expect("title");
+    assert!(matches!(m, FromContent::Title(ref t) if t == "second"), "{m:?}");
+}
+
 /// A tiny HTTP server: `/` answers at once and references `/slow.js`,
 /// which takes `delay` to arrive; `/hang` never answers in time.
 fn serve(delay: Duration) -> String {

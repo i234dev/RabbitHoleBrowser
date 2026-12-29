@@ -36,6 +36,21 @@ pub(super) fn used(slots: &[Slot<'_>], partition: Option<u64>) -> usize {
     slots.iter().filter(|s| counts(s, partition)).count()
 }
 
+/// Sandboxed frames never share a process, so a page full of them could take
+/// every place. They get half of the places of embedded documents.
+fn opaque_share(limit: usize) -> usize {
+    (limit / 2).max(1)
+}
+
+fn opaque_frame(slot: &Slot<'_>) -> bool {
+    slot.partition.is_some() && slot.site.is_some_and(sites::is_opaque)
+}
+
+/// The process of a sandboxed frame that has gone or moved to another one.
+pub(super) fn leaving(slot: &Slot<'_>) -> bool {
+    opaque_frame(slot) && (slot.retiring || slot.sole.is_none())
+}
+
 /// Top-level pages and embedded documents have independent budgets. Entries
 /// from other embedding trees count towards the latter but cannot be joined.
 /// Reserve one internal process so a full browser can still show its own UI.
@@ -56,20 +71,25 @@ pub(super) fn choose(
         }
     }
     let used = used(slots, partition);
-    if used < limit {
-        return Choice::New;
-    }
-    if used == limit {
-        // There is room for at most one temporary replacement per pool.
-        // Count its predecessor until Shutdown actually removes it.
-        if let Some(i) = slots.iter().position(|s| {
-            counts(s, partition) && !s.retiring && s.partition == partition
+    // There is room for at most one temporary replacement per pool.
+    // Count its predecessor until Shutdown actually removes it.
+    let replace = |among: fn(&Slot<'_>) -> bool| {
+        slots.iter().position(|s| {
+            counts(s, partition) && among(s) && !s.retiring && s.partition == partition
                 && s.sole.is_some_and(|(id, old)| id == tab && old < epoch)
-        }) {
-            return Choice::Replace(i);
+        }).map_or(Choice::Full, Choice::Replace)
+    };
+    if partition.is_some() && site.is_some_and(sites::is_opaque) {
+        let (opaque, share) = (slots.iter().filter(|s| opaque_frame(s)).count(), opaque_share(limit));
+        if opaque >= share {
+            return if opaque == share && used <= limit { replace(opaque_frame) } else { Choice::Full };
         }
     }
-    Choice::Full
+    match used {
+        n if n < limit => Choice::New,
+        n if n == limit => replace(|_| true),
+        _ => Choice::Full,
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +138,57 @@ mod tests {
         assert_eq!(full(&[retiring], 7, 2), Choice::Full);
         assert_eq!(full(&[retiring, slot(A, 8)], 8, 2), Choice::Full);
         assert_eq!(choose(&[retiring], Some(A), None, 1, 8, 1), Choice::Full);
+    }
+
+    #[test]
+    fn each_opaque_frame_uses_its_own_slot_but_can_replace_it_on_navigation() {
+        let slots = [
+            Slot { partition: Some(3), ..slot(A, 10) },
+            Slot { partition: Some(3), ..slot(sites::OPAQUE, 11) },
+        ];
+        let pick = |limit, tab| choose(&slots, Some(sites::OPAQUE), Some(3), limit, tab, 2);
+        assert_eq!(pick(4, 12), Choice::New);
+        assert_eq!(pick(2, 12), Choice::Full);
+        assert_eq!(pick(2, 11), Choice::Replace(1));
+        assert_eq!(choose(&slots[1..], Some(A), Some(3), 1, 12, 2), Choice::Full);
+    }
+
+    #[test]
+    fn sandboxed_frames_take_half_of_the_places_and_the_others_all() {
+        fn of(site: &str, tab: u64) -> Slot<'_> {
+            Slot { partition: Some(3), ..slot(site, tab) }
+        }
+        let pick = |slots: &[Slot<'_>], site: &str, limit, tab| choose(slots, Some(site), Some(3), limit, tab, 2);
+        for limit in [4, 12] {
+            let half = limit as u64 / 2;
+            let mut slots: Vec<_> = (0..half).map(|n| of(sites::OPAQUE, 10 + n)).collect();
+            assert_eq!(pick(&slots[1..], sites::OPAQUE, limit, 90), Choice::New);
+            assert_eq!(pick(&slots, sites::OPAQUE, limit, 90), Choice::Full);
+            // Another page's sandboxed frames count too.
+            assert_eq!(choose(&slots, Some(sites::OPAQUE), Some(4), limit, 90, 2), Choice::Full);
+            // One that navigates replaces its own process, once at a time.
+            assert_eq!(pick(&slots, sites::OPAQUE, limit, 10), Choice::Replace(0));
+            let mut moving = slots.clone();
+            moving[0].retiring = true;
+            moving.push(of(sites::OPAQUE, 10));
+            assert_eq!(pick(&moving, sites::OPAQUE, limit, 11), Choice::Full);
+            moving.retain(|s| !leaving(s));
+            assert!(matches!(pick(&moving, sites::OPAQUE, limit, 11), Choice::Replace(_)));
+            // The rest of the places are for frames with a site.
+            let sites: Vec<_> = (0..half).map(|n| format!("https://s{n}.test")).collect();
+            for (n, site) in sites.iter().enumerate() {
+                assert_eq!(pick(&slots, site, limit, 50 + n as u64), Choice::New);
+                slots.push(of(site, 50 + n as u64));
+            }
+            assert_eq!(pick(&slots, B, limit, 90), Choice::Full);
+            // A frame that becomes sandboxed does not take a place over the share.
+            assert_eq!(pick(&slots, sites::OPAQUE, limit, 50), Choice::Full);
+        }
+        // Without sandboxed frames the others use every place.
+        let names: Vec<_> = (0..4).map(|n| format!("https://s{n}.test")).collect();
+        let slots: Vec<_> = names.iter().zip(10..).map(|(s, tab)| of(s.as_str(), tab)).collect();
+        assert_eq!(pick(&slots[..3], B, 4, 90), Choice::New);
+        assert_eq!(pick(&slots, B, 4, 90), Choice::Full);
     }
 
     #[test]

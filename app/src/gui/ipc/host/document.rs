@@ -210,6 +210,12 @@ impl DocumentState {
         answer
     }
 
+    /// Where the embedded document came from: what the browser delivered, or
+    /// what committed since. Never what its renderer says.
+    pub(super) fn address(&self) -> Option<&Url> {
+        self.delivered.as_ref().map(|(url, _)| url).or(self.committed.as_ref())
+    }
+
     /// Who the committed page is, for a request that names nobody.
     pub(super) fn page_client(&self) -> Initiator {
         self.committed.as_ref().filter(|url| url.is_http()).map_or_else(Initiator::default, |url| self.client_of(url))

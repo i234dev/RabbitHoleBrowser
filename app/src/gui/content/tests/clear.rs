@@ -26,6 +26,7 @@ impl Tab {
         if embedded {
             cfg.embedding = Some(Embedding {
                 name: String::new(), partition: 0, ancestors: vec!["https://parent.test".to_string()],
+                origin_sandboxed: false, sandbox_flags: 0,
                 scripts_disabled: false, forms_disabled: false, popups_disabled: false,
                 frame_policy: Vec::new(), delegation: Default::default(),
             });

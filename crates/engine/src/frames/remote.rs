@@ -32,9 +32,14 @@ pub(crate) fn refuses_embedding(url: &Url, headers: &[(String, String)], ancesto
 /// Broker-side embedding check, before sending a response body or
 /// discovering any subresources in a child renderer.
 pub fn allows_embedded_headers(url: &Url, headers: &[(String, String)], ancestors: &[String]) -> bool {
+    allows_frame_response(url, headers, ancestors, false)
+}
+
+/// Only a renderer already isolated before the request can accept an
+/// opaque sandbox from the response. Ancestor checks apply in both cases.
+pub fn allows_frame_response(url: &Url, headers: &[(String, String)], ancestors: &[String], origin_sandboxed: bool) -> bool {
     if !url.is_http() || ancestors.is_empty() || ancestors.len() > MAX_DEPTH as usize { return false; }
-    // An opaque origin of its own has no place in a site's renderer.
-    if super::response_sandbox(headers, url).opaque_origin { return false; }
+    if !origin_sandboxed && super::response_sandbox(headers, url).opaque_origin { return false; }
     let (csp, xfo) = embedding_headers(headers);
     !frame_response_blocked(&csp, xfo.as_deref(), url, ancestors).0
 }
@@ -287,6 +292,8 @@ pub struct RemoteFrame {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub origin_sandboxed: bool,
+    /// Restrictions in force when the frame began navigating.
+    pub sandbox_flags: u32,
     /// Sandboxed without `allow-popups`: the frame opens no tabs.
     pub popups_disabled: bool,
     /// Sandboxed so that the frame may not ask for other programs.
@@ -416,9 +423,7 @@ pub(super) struct RemoteNavigation {
     request: Arc<Request>,
     placement_only: bool,
     loaded_document: Option<u64>,
-    scripts_disabled: bool,
-    forms_disabled: bool,
-    origin_sandboxed: bool,
+    sandbox: Sandbox,
 }
 
 /// Snapshot at navigation start. A beforeunload handler or another script
@@ -428,6 +433,7 @@ pub(super) struct Sandbox {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub opaque: bool,
+    pub flags: u32,
 }
 
 impl Sandbox {
@@ -436,6 +442,7 @@ impl Sandbox {
             scripts_disabled: self.scripts_disabled || other.scripts_disabled,
             forms_disabled: self.forms_disabled || other.forms_disabled,
             opaque: self.opaque || other.opaque,
+            flags: self.flags | other.flags,
         }
     }
 }
@@ -447,9 +454,11 @@ impl ChildFrame {
 
     pub(super) fn remote_policy_tightened(&self, sandbox: Sandbox) -> bool {
         self.remote.as_ref().is_some_and(|remote| {
-            (sandbox.opaque && !remote.origin_sandboxed)
-                || (sandbox.scripts_disabled && !remote.scripts_disabled)
-                || (sandbox.forms_disabled && !remote.forms_disabled)
+            let issued = remote.sandbox;
+            (sandbox.opaque && !issued.opaque)
+                || (sandbox.scripts_disabled && !issued.scripts_disabled)
+                || (sandbox.forms_disabled && !issued.forms_disabled)
+                || sandbox.flags & !issued.flags != 0
         })
     }
 
@@ -487,9 +496,8 @@ impl Engine {
         }
     }
 
-    /// Validate before the loader, including inline resources. A remote
-    /// opaque sandbox may be described, but must be denied by the browser
-    /// until a credential-free process is available.
+    /// Validate before the loader, including inline resources. An opaque
+    /// sandbox needs a browser-issued, credentialless HTTP(S) navigation.
     pub(super) fn frame_preflight(&self, page: &Page, node: NodeId, mut sandbox: Sandbox, target: Option<&Url>) -> (Sandbox, Vec<String>, bool) {
         if self.frame_isolation.is_none() { return (sandbox, Vec::new(), true); }
         let policy = self.frame_policy(page, node);
@@ -502,7 +510,7 @@ impl Engine {
                 return (sandbox, policy, false);
             }
         }
-        let allowed = !sandbox.opaque || target.is_some_and(|url| self.requires_remote_frame(url));
+        let allowed = !sandbox.opaque || target.is_some_and(Url::is_http);
         (sandbox, policy, allowed)
     }
 
@@ -514,7 +522,15 @@ impl Engine {
 
     /// Configure a worker whose root document is itself embedded.
     pub fn set_remote_parent(&mut self, ancestors: Vec<String>, scripts_disabled: bool, origin_sandboxed: bool) {
-        self.loader.sandbox = super::DocumentSandbox { opaque_origin: origin_sandboxed, scripts_disabled, ..Default::default() };
+        self.loader.sandbox = super::DocumentSandbox {
+            sandboxed: origin_sandboxed || scripts_disabled,
+            opaque_origin: origin_sandboxed, scripts_disabled, ..Default::default()
+        };
+        if origin_sandboxed {
+            super::refuse_files_if_opaque(&mut self.loader);
+            self.loader.fetcher.cookie_broker = None;
+            self.loader.fetcher.cookies = None;
+        }
         let isolation = self.frame_isolation.get_or_insert_with(Default::default);
         isolation.parent = Some(RemoteParent {
             siblings: RefCell::default(),
@@ -595,11 +611,20 @@ impl Engine {
         self.frame_isolation.as_ref().is_some_and(|state| state.parent.is_some())
     }
 
+    /// Carry the element's restrictions into the loader, including those
+    /// on modals, downloads and top navigation.
+    pub fn restrict_remote_sandbox(&mut self, flags: u32) {
+        self.loader.sandbox.flags |= flags;
+        self.loader.sandbox.sandboxed |= flags != 0;
+    }
+
     /// Apply the embedding sandbox after set_remote_parent and before
     /// building a document. The policy survives in-worker navigations.
     pub fn disable_remote_forms(&mut self) {
         if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
             parent.forms_disabled = true;
+            self.loader.sandbox.forms_disabled = true;
+            self.loader.sandbox.sandboxed = true;
         }
     }
 
@@ -619,10 +644,12 @@ impl Engine {
 
     pub(super) fn frame_sandbox(&self, page: &Page, node: NodeId) -> Sandbox {
         if self.frame_isolation.is_none() { return Sandbox::default(); }
+        let policy = super::DocumentSandbox::for_frame(page, node);
         Sandbox {
-            scripts_disabled: frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node),
-            forms_disabled: page.frame_forms_disabled || lacks_frame_sandbox_permission(&page.doc, node, "allow-forms"),
-            opaque: page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"),
+            scripts_disabled: policy.scripts_disabled,
+            forms_disabled: policy.forms_disabled,
+            opaque: policy.opaque_origin,
+            flags: policy.flags,
         }
     }
 
@@ -679,9 +706,12 @@ impl Engine {
         page.frame_depth >= MAX_DEPTH || (self.has_remote_parent() && page.frame_ancestor_origins.len() >= MAX_DEPTH as usize)
     }
 
-    pub(super) fn requires_remote_frame(&self, url: &Url) -> bool {
+    /// Check before consulting a service worker or the local loader. Even
+    /// a same-URL iframe needs its own process under the origin sandbox.
+    pub(super) fn requires_remote_frame(&self, url: &Url, origin_sandboxed: bool) -> bool {
         self.frame_isolation.as_ref().is_some_and(|state| {
-            (url.is_http() || url.scheme == "file") && rabbithole_net::site_key(url) != state.site
+            (url.is_http() && origin_sandboxed)
+                || ((url.is_http() || url.scheme == "file") && rabbithole_net::site_key(url) != state.site)
         })
     }
 
@@ -691,7 +721,7 @@ impl Engine {
     pub fn allows_remote_response(&self, loaded: &crate::LoadedPage) -> bool {
         let Some(state) = &self.frame_isolation else { return true };
         let Some(parent) = &state.parent else { return true };
-        !parent.origin_sandboxed && !loaded.sandbox.opaque_origin && !parent.ancestors.is_empty()
+        parent.origin_sandboxed == loaded.sandbox.opaque_origin && !parent.ancestors.is_empty()
             && parent.ancestors.len() <= MAX_DEPTH as usize
             && loaded.url.is_http() && rabbithole_net::site_key(&loaded.url) == state.site
             && !frame_response_blocked(&loaded.csp_headers, loaded.x_frame_options.as_deref(), &loaded.url, &parent.ancestors).0
@@ -709,6 +739,10 @@ impl Engine {
         page.frame_scripts_disabled = parent.scripts_disabled;
         page.frame_forms_disabled = parent.forms_disabled;
         page.frame_origin_sandboxed = parent.origin_sandboxed;
+        if parent.origin_sandboxed {
+            page.frame_origin = Some(opaque_origin_of(page.frame_id));
+            page.local_files = false;
+        }
         // The embedder says only what its sandbox takes away, so one that
         // allows all of it cannot be told from no sandbox here.
         page.frame_sandboxed = parent.scripts_disabled || parent.forms_disabled || !parent.popups_allowed || parent.origin_sandboxed;
@@ -786,9 +820,7 @@ impl Engine {
         frame.remote = Some(Box::new(RemoteNavigation {
             name: page.doc.attr(node, "name").unwrap_or_default().into(),
             serial: new_frame_id(), request: Arc::new(request), placement_only: false,
-            frame_policy, loaded_document: None, forms_disabled,
-            scripts_disabled: sandbox.scripts_disabled,
-            origin_sandboxed: sandbox.opaque,
+            frame_policy, loaded_document: None, sandbox,
         }));
         if !frame.script_only {
             // Going through ordinary image painting preserves clips and
@@ -996,10 +1028,11 @@ impl Page {
                     placement_only: remote.placement_only,
                     frame_policy: remote.frame_policy.clone(),
                     rect, clip, anchor, interactive, warped, ancestors: ancestor_origins_of(self),
-                    scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
+                    scripts_disabled: remote.sandbox.scripts_disabled, forms_disabled: remote.sandbox.forms_disabled,
+                    origin_sandboxed: remote.sandbox.opaque, sandbox_flags: remote.sandbox.flags,
                     // A tab cannot inherit a sandbox, so one that would keep it
                     // is refused like one the sandbox forbids.
-                    popups_disabled: crate::frames::DocumentSandbox::for_frame(self, frame.node).flags
+                    popups_disabled: remote.sandbox.flags
                         & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0,
                     // (The browser asks for a press of the user itself.)
                     apps_disabled: !crate::frames::sandbox_opens_apps(crate::frames::DocumentSandbox::for_frame(self, frame.node).flags, true),
@@ -1265,6 +1298,9 @@ impl Engine {
         } else {
             let Some((owner, remote)) = page.remote_owner(message.id) else { return ScriptOutcome::default() };
             if remote.serial != message.navigation { return ScriptOutcome::default(); }
+            if message.desc == 0 && remote.sandbox.opaque != (origin == "null") {
+                return ScriptOutcome::default();
+            }
             let Some(to) = page.local_chain(owner).and_then(|chain| chain.get(hop).copied()) else { return ScriptOutcome::default() };
             let from = if message.desc == 0 && message.frame == 0 { Some(message.id) }
                 else { self.descendant_proxy(message.id, message.navigation, message.desc, message.proof, message.frame, &origin) };

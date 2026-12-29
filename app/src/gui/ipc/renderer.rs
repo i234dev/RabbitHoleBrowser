@@ -1808,6 +1808,10 @@ impl Proc {
         // The tab's own loader: the same network broker, but one that knows
         // the tab (its top-level navigation is reported as such).
         let mut loader = base.loader.clone();
+        if config.embedding.as_ref().is_some_and(|e| e.origin_sandboxed) {
+            loader.fetcher.cookie_broker = None;
+            loader.fetcher.cookies = None;
+        }
         loader.fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { restrictions: Default::default(), net: self.net.clone(), rpc: self.rpc.clone(), tab: Some((tab, epoch)) }));
         let content = ContentConfig {
             window_context,

@@ -1122,6 +1122,7 @@ mod tests {
             window: None, site: Some("https://child.test".into()),
             embedding: Some(Embedding {
                 name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
+                origin_sandboxed: false, sandbox_flags: 0,
                 scripts_disabled: true, forms_disabled: false, popups_disabled: true, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
             }),
         };
@@ -1359,7 +1360,7 @@ mod tests {
             ancestors: vec!["https://parent.test:8443".into()],
             scripts_disabled: false,
             forms_disabled: false,
-            origin_sandboxed: false, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false,
+            origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false,
             frame_policy: Vec::new(),
             containers: Vec::new(),
             fullscreen: false,
