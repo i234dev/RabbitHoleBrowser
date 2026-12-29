@@ -26,7 +26,7 @@ const MADE: &[&str] = &["css-", "sc-", "jsx-", "jss", "emotion-", "styled-", "sv
 /// told by a name, a custom element or a dialog; and it is an element, not
 /// part of one or the host of the tree the rule is in.
 pub fn valid_rule(text: &str) -> bool {
-    if text.is_empty() || text.len() > rabbithole_adblock::overlay::MAX_RULE || text.contains(['{', '}', ';', '\\', '@']) || text.contains("/*") || text.chars().any(char::is_control) { return false; }
+    if text.is_empty() || text.len() > rabbithole_adblock::overlay::MAX_RULE || text.contains(['{', '}', ';', '\\', '@', '<']) || text.contains("/*") || text.chars().any(char::is_control) { return false; }
     let sheet = rabbithole_css::parse_stylesheet(&format!("{text}{{display:none}}"));
     let [Rule::Style(rule)] = &sheet.rules[..] else { return false };
     !rule.selectors.is_empty() && rule.selectors.iter().all(|s| names_something(s) && s.compounds.iter().all(plain))
@@ -142,7 +142,7 @@ mod tests {
         for good in [".app-wall", "#wall", "app-sheet", "dialog", "div[data-testid=\"wall\"]", ".a > .wall", ".wall:has(> .x)", ".wall:not(.menu)", ".a, .b", "body > .wall", ".list .wall:first-child"] {
             assert!(valid_rule(good), "{good}");
         }
-        for bad in ["", "*", "html", "body", "body.locked", "div", ":root", ":not(.a)", ".a, div", ".a::before", "::part(x)", ":host", ":host(.a)", ".a:hover", ".a:has(::slotted(b))", ".a{} .b", ".a{display:block}.b", ".a;", ".a\\{", "@media x", ".a /* b */", ".a,", ">", ".wall:active"] {
+        for bad in ["", "*", "html", "body", "body.locked", "div", ":root", ":not(.a)", ".a, div", ".a::before", "::part(x)", ":host", ":host(.a)", ".a:hover", ".a:has(::slotted(b))", ".a{} .b", ".a{display:block}.b", ".a;", ".a\\{", "@media x", ".a /* b */", ".a,", ">", ".wall:active", "<![CDATA[.wall", "<!-- .wall"] {
             assert!(!valid_rule(bad), "{bad}");
         }
         assert!(!valid_rule(&format!(".{}", "a".repeat(600))));

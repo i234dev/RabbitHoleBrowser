@@ -73,10 +73,10 @@ fn a_wish_for_the_last_document_leaves_this_one_alone() {
 
 const WALL: &str = "<div id=wall class='app-wall' style='position:fixed;inset:0;background:#fff;z-index:9'><p>Get the app to go on</p></div>";
 
-fn shown(h: &ContentHandle, rx: &Received, wanted: &str) {
+fn until(h: &ContentHandle, rx: &Received, js: &str, wanted: &str) {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
-        h.send(ToContent::Eval("getComputedStyle(document.querySelector('.app-wall')).display".into()));
+        h.send(ToContent::Eval(js.into()));
         let (_, m) = wait_for(rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::EvalResult(_))).expect("an answer");
         if matches!(&m, FromContent::EvalResult(r) if r.contains(wanted)) { return; }
         assert!(Instant::now() < end, "{m:?}");
@@ -84,13 +84,20 @@ fn shown(h: &ContentHandle, rx: &Received, wanted: &str) {
     }
 }
 
+fn shown(h: &ContentHandle, rx: &Received, wanted: &str) {
+    until(h, rx, "getComputedStyle(document.querySelector('.app-wall')).display", wanted);
+}
+
 /// Nobody asks a second time.
 #[test]
 fn what_comes_back_goes_by_itself_until_the_user_wants_to_see_it() {
     let (h, rx, load) = open(&format!("{}{WALL}", page!("dialog-press")));
+    // (With the wall alone, before a script writes the posts, it is the page.)
+    until(&h, &rx, "document.links.length", "60");
     h.send(ToContent::RemoveOverlays { ask: 1, load, anyway: false });
     let (_, m) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::OverlaysDone { .. })).expect("an answer");
-    assert!(matches!(m, FromContent::OverlaysDone { rules, .. } if rules == ["#wall"]));
+    let FromContent::OverlaysDone { done, rules, .. } = m else { unreachable!() };
+    assert_eq!((done, rules), (OverlaysDone { hidden: true, ..Default::default() }, vec!["#wall".to_string()]));
     h.send(ToContent::Eval("wall.replaceWith(wall.cloneNode(true)); 1".into()));
     wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::EvalResult(_))).unwrap();
     shown(&h, &rx, "none");

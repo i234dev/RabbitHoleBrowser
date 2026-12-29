@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rabbithole_css::Stylesheet;
-use rabbithole_dom::{BrowserMark, Document, Mutation, NodeId};
+use rabbithole_dom::{BrowserMark, Document, Mutation, MutationLog, NodeId};
 use rabbithole_style::cascade::UserHidden;
 use rabbithole_style::{ComputedStyle, Overflow, Position};
 
@@ -299,7 +299,7 @@ impl Engine {
 
     /// The rules say what they hid in this flush. What the user needs, or
     /// just opened, is let through. True: the styles are to be flushed again.
-    pub(crate) fn overlays_ruled(&self, page: &mut Page, hidden: Vec<UserHidden>, log: &[Mutation]) -> bool {
+    pub(crate) fn overlays_ruled(&self, page: &mut Page, hidden: Vec<UserHidden>, log: &MutationLog) -> bool {
         let Some(mut s) = page.standing.take() else { return false };
         let just_pressed = s.pressed.is_some_and(|at| at.elapsed() < PRESS);
         let mut look: Vec<NodeId> = Vec::new();
@@ -315,7 +315,9 @@ impl Engine {
         }
         // (A dialog may be filled when it is hidden already.)
         if !s.ruled.is_empty() {
-            for m in log {
+            // (Too much changed to say what: all are looked at.)
+            if log.overflow { look.extend(s.ruled.keys().copied()); }
+            for m in &log.entries {
                 let at = match m {
                     Mutation::Children { parent, .. } => *parent,
                     Mutation::Attr { node, .. } | Mutation::Node { node } => *node,
@@ -330,8 +332,8 @@ impl Engine {
         // An element that was taken away can be used again for something else.
         let gone: Vec<NodeId> = page.overlays.marked.iter().copied().filter(|&n| page.doc.hidden_by_browser(n)).collect();
         if !gone.is_empty() {
-            let mut other: Vec<(NodeId, bool)> = Vec::new();
-            for m in log {
+            let mut other: Vec<(NodeId, bool)> = if log.overflow { gone.iter().map(|&n| (n, false)).collect() } else { Vec::new() };
+            for m in &log.entries {
                 let (at, own) = match m {
                     Mutation::Children { parent, .. } => (*parent, true),
                     Mutation::Attr { node, .. } => (*node, gone.contains(node)),

@@ -266,6 +266,10 @@ fn what_the_user_needs_is_shown_though_a_rule_names_it() {
     assert!(!seen(&page, "late"));
     eval(&e, &mut page, "slot.innerHTML = '<b><input type=password></b>'");
     assert!(seen(&page, "late"));
+    // Among more changes than are written down.
+    let mut page = load(&mut e, &plain("<div id=late class=dim style='display:block'><p>Wait</p><span id=slot></span></div>"));
+    eval(&e, &mut page, "slot.innerHTML = '<b><input type=password></b>'; for (let i = 0; i < 60000; i++) document.body.dataset.a = i");
+    assert!(seen(&page, "late"));
     // What the user opened.
     let mut page = load(&mut e, page!("dialog-press"));
     e.click_at(&mut page, 20.0, 20.0, M);

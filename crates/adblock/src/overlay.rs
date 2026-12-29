@@ -126,8 +126,9 @@ pub struct Chosen {
     pub ignore_touch: bool,
 }
 
+/// (With the length of its text, so that it can be read again whole.)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Rules(Vec<Rule>);
+pub struct Rules(Vec<Rule>, usize);
 
 impl Rules {
     /// Read a text, with the number of lines that say something else.
@@ -135,12 +136,14 @@ impl Rules {
         let mut rules = Rules::default();
         let mut end = text.len().min(MAX_TEXT);
         while !text.is_char_boundary(end) { end -= 1; }
+        // (Part of a rule may be another rule.)
+        if end < text.len() && !text[end..].starts_with('\n') { end = text[..end].rfind('\n').map_or(0, |n| n + 1); }
         let mut refused = text[end..].lines().count();
         for line in text[..end].lines().map(str::trim) {
             if line.is_empty() || line.starts_with('!') || line.starts_with("[Adblock") { continue; }
             match Rule::parse(line, valid) {
                 Some(rule) if rules.0.contains(&rule) => {}
-                Some(rule) if rules.0.len() < MAX_RULES => rules.0.push(rule),
+                Some(rule) if rules.add(rule.clone()) => {}
                 _ => refused += 1,
             }
         }
@@ -156,8 +159,12 @@ impl Rules {
     /// Whether it was not there and there is room for it. An exception to it
     /// that the user wrote stays, and wins.
     pub fn add(&mut self, rule: Rule) -> bool {
-        let new = !self.0.contains(&rule) && self.0.len() < MAX_RULES;
-        if new { self.0.push(rule); }
+        let len = rule.to_string().len() + 1;
+        let new = !self.0.contains(&rule) && self.0.len() < MAX_RULES && self.1 + len <= MAX_TEXT;
+        if new {
+            self.0.push(rule);
+            self.1 += len;
+        }
         new
     }
 
@@ -167,6 +174,7 @@ impl Rules {
             rule.domains.retain(|d| !domain_matches(d, site));
             !rule.domains.is_empty()
         });
+        self.1 = self.serialize().len();
     }
 
     pub fn serialize(&self) -> String {
@@ -175,7 +183,15 @@ impl Rules {
 
     /// The rules for `site`, which name no other: what its process is told.
     pub fn for_site(&self, site: &str) -> Rules {
-        Rules(self.0.iter().filter_map(|r| r.within(site)).take(MAX_PER_SITE).collect())
+        let mut all: Vec<Rule> = self.0.iter().filter_map(|r| r.within(site)).collect();
+        if all.len() > MAX_PER_SITE {
+            // (Without its exceptions a rule would hide more than was said.)
+            all.sort_by_key(|r| !r.exception);
+            all.truncate(MAX_PER_SITE);
+        }
+        let mut out = Rules(all, 0);
+        out.1 = out.serialize().len();
+        out
     }
 
     pub fn on_host(&self, host: &str) -> Chosen {
@@ -203,6 +219,8 @@ mod tests {
 
     fn rules(text: &str) -> Rules { Rules::parse(text, &any).0 }
 
+    use self::rules as rules_of;
+
     #[test]
     fn a_rule_reads_as_it_is_written() {
         for line in ["example.org##.sheet", "example.org,b.test,~shop.example.org###app-wall", "example.org#@#.sheet", "example.org##+js(rh-unlock-scroll)", "example.org#@#+js(rh-ignore-touch)", "example.org##div[data-a=\"x##y\"] > .b:has(p)"] {
@@ -227,6 +245,15 @@ mod tests {
         let (rules, refused) = Rules::parse(&many, &any);
         assert_eq!((rules.len(), refused), (MAX_RULES, 7));
         assert_eq!(rules.for_site("a.test").len(), MAX_PER_SITE);
+        let few: String = (0..300).map(|i| format!("a.test##.b{i}\n")).collect();
+        assert!(!rules_of(&format!("{few}a.test#@#.b1\n")).for_site("a.test").on_host("a.test").hide.contains(&".b1".to_string()));
+        // What is kept can be read again, all of it; what is cut is no rule.
+        let wide: String = (0..3000).map(|i| format!("a.test##.c{i}{}\n", "d".repeat(450))).collect();
+        let (wide, refused) = Rules::parse(&wide, &any);
+        assert!(refused > 0 && wide.serialize().len() <= MAX_TEXT && Rules::parse(&wide.serialize(), &any) == (wide, 0));
+        let cut = format!("!{}\na.test###app > .wall", "x".repeat(MAX_TEXT - 14));
+        assert_eq!(cut[..MAX_TEXT].lines().last(), Some("a.test###app"));
+        assert!(Rules::parse(&cut, &any).0.is_empty());
         // (Cut where a letter takes more than one byte.)
         let long = format!("a.test##.b\n!{}\na.test##.c", "ñ".repeat(MAX_TEXT));
         assert_eq!(Rules::parse(&long, &any).0.len(), 1);

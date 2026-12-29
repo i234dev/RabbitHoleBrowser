@@ -44,11 +44,15 @@ impl Kept {
     }
 
     /// Choose `site`, with what its page offered.
-    pub(super) fn turn_on(&mut self, site: &str, offered: &[String]) {
+    /// (For the `host` that offered it: it does not speak for the others.)
+    pub(super) fn turn_on(&mut self, site: &str, host: &str, offered: &[String]) {
         self.sites.sites.insert(site.to_string());
-        for rule in offered.iter().filter_map(|act| Rule::new(site, act, &valid_rule)) { self.rules.add(rule); }
+        for rule in offered.iter().filter_map(|act| Rule::new(host, act, &valid_rule)) { self.rules.add(rule); }
     }
 }
+
+/// An answer that takes longer than this is of no use to who asked.
+const ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The rules in a file, however it is written, and the lines that are none.
 fn read_rules(path: &std::path::Path) -> std::io::Result<(Rules, usize)> {
@@ -67,12 +71,15 @@ pub struct Overlays {
     /// The document the tab shows: the epoch of its process and its number
     /// there (`FromContent::Committed`); each process counts from the start.
     shown: (u64, u32),
-    /// The question that has no answer yet.
-    asked: Option<u32>,
+    /// The question that has no answer yet, and when it was put to the
+    /// process of that epoch.
+    asked: Option<(u64, u32, Instant)>,
     /// Something is hidden, or the page freed.
     removed: bool,
-    /// Rules the page offered for that.
+    /// Rules the page offered for that, and its host when it did, which is
+    /// all they are for.
     offered: Vec<String>,
+    offered_by: Option<String>,
     notice: Option<Notice>,
 }
 
@@ -135,17 +142,32 @@ impl Overlays {
 
     fn ask(&mut self) -> u32 {
         self.last = self.last.wrapping_add(1);
-        self.asked = Some(self.last);
+        self.asked = Some((self.shown.0, self.last, Instant::now()));
         self.last
     }
 
+    /// Its tab came to the screen: who comes to it has the whole time to read
+    /// the notice, and no press on its way to it counts.
+    pub(super) fn seen(&mut self) {
+        if self.shown().is_some() {
+            if let Some(n) = &mut self.notice { n.made = Instant::now(); }
+        }
+    }
+
     /// The answer to question `ask`; whether it was waited for.
-    fn answer(&mut self, ask: u32, done: OverlaysDone, rules: Vec<String>, always: bool) -> bool {
-        if self.asked != Some(ask) { return false; }
+    /// `from`: the epoch of the process and the question. `host`: of the page,
+    /// when the site can be kept.
+    fn answer(&mut self, from: (u64, u32), done: OverlaysDone, rules: Vec<String>, host: Option<String>, always: bool) -> bool {
+        let Some((.., at)) = self.asked.filter(|&(epoch, ask, _)| (epoch, ask) == from) else { return false };
         self.asked = None;
+        if at.elapsed() >= ANSWER { return false; }
+        if self.offered_by != host {
+            self.offered.clear();
+            self.offered_by = host;
+        }
         let removed = done.hidden || done.freed;
         self.removed |= removed;
-        for rule in rules.into_iter().take(MOST_RULES) {
+        for rule in rules.into_iter().take(MOST_RULES).filter(|_| self.offered_by.is_some()) {
             if rule.len() <= MAX_RULE && self.offered.len() < 2 * MOST_RULES && !self.offered.contains(&rule) { self.offered.push(rule); }
         }
         let buttons = match done.left {
@@ -161,6 +183,12 @@ impl Overlays {
     fn shown(&self) -> Option<&Notice> {
         self.notice.as_ref().filter(|n| n.made.elapsed() < NOTICE_LIFE)
     }
+}
+
+/// The host of a page as its rules name it: the same with and without `www`.
+fn host_of(url: &rabbithole_engine::net::Url) -> String {
+    let host = url.host.trim_end_matches('.').to_ascii_lowercase();
+    match host.strip_prefix("www.") { Some(rest) if rest.contains('.') => rest.to_string(), _ => host }
 }
 
 fn text(done: OverlaysDone) -> &'static str {
@@ -199,6 +227,12 @@ impl App {
         self.active_web_site()
     }
 
+    /// The host of the page on screen, for rules.
+    fn page_host(&self) -> Option<String> {
+        self.overlay_site()?;
+        self.tab()?.current_url.as_ref().map(host_of)
+    }
+
     /// "Always on this site", on or off. The pages that are open follow.
     pub(super) fn toggle_site_overlays(&mut self) {
         let Some(site) = self.overlay_site() else { return };
@@ -207,9 +241,11 @@ impl App {
     }
 
     fn always_remove_overlays(&mut self, site: &str, on: bool) {
-        let offered = self.tabs.get(self.active).map(|t| t.overlays.offered.clone()).unwrap_or_default();
+        let here = self.page_host();
+        let offer = self.tab().filter(|t| here.is_some() && t.overlays.offered_by == here).map(|t| t.overlays.offered.clone()).unwrap_or_default();
+        let host = here.unwrap_or_default();
         self.keep_overlays(|kept| {
-            if on { kept.turn_on(site, &offered); } else { kept.sites.sites.remove(site); }
+            if on { kept.turn_on(site, &host, &offer); } else { kept.sites.sites.remove(site); }
         });
         if !on { self.show_overlays(); }
         self.set_status(if on { format!("Overlays are removed always on {site}") } else { format!("Overlays are no longer removed on {site}") });
@@ -290,12 +326,13 @@ impl App {
         self.request_redraw();
     }
 
-    pub(super) fn overlays_done(&mut self, idx: usize, ask: u32, done: OverlaysDone, rules: Vec<String>) {
+    pub(super) fn overlays_done(&mut self, idx: usize, from: (u64, u32), done: OverlaysDone, rules: Vec<String>) {
         // (Offered where it can be kept, and once.)
         let tab = &self.tabs[idx];
-        let site = tab.current_url.as_ref().filter(|u| u.is_http() && !tab.opaque).map(|u| site_of(&u.host));
-        let always = site.is_some_and(|s| !self.overlay_keep.sites.sites.contains(&s));
-        if self.tabs[idx].overlays.answer(ask, done, rules, always) && idx == self.active { self.request_redraw(); }
+        let url = tab.current_url.as_ref().filter(|u| u.is_http() && !tab.opaque);
+        let always = url.is_some_and(|u| !self.overlay_keep.sites.sites.contains(&site_of(&u.host)));
+        let host = url.map(host_of);
+        if self.tabs[idx].overlays.answer(from, done, rules, host, always) && idx == self.active { self.request_redraw(); }
     }
 
     /// When the notice on screen goes.
@@ -352,7 +389,7 @@ impl App {
     pub(super) fn overlay_notice_for_test(&mut self) {
         let overlays = &mut self.tabs[self.active].overlays;
         let ask = overlays.ask();
-        overlays.answer(ask, OverlaysDone { hidden: true, ..Default::default() }, Vec::new(), true);
+        overlays.answer((overlays.shown.0, ask), OverlaysDone { hidden: true, ..Default::default() }, Vec::new(), None, true);
     }
 
     #[cfg(test)]
@@ -389,24 +426,24 @@ mod tests {
     fn only_the_answer_that_was_asked_for_counts() {
         let mut app = app("overlays-ask");
         let (idx, area) = (app.active, app.chrome().page_area());
-        app.overlays_done(idx, 0, DONE, vec![".wall".into()]);
-        app.overlays_done(idx, 1, DONE, vec![".wall".into()]);
+        app.overlays_done(idx, (0, 0), DONE, vec![".wall".into()]);
+        app.overlays_done(idx, (0, 1), DONE, vec![".wall".into()]);
         assert!(app.overlay_bar(area).is_none() && !app.tabs[idx].overlays.removed, "nothing asked");
         app.remove_overlays(false);
-        let ask = app.tabs[idx].overlays.asked.unwrap();
-        app.overlays_done(idx, ask + 1, DONE, Vec::new());
+        let ask = app.tabs[idx].overlays.asked.unwrap().1;
+        app.overlays_done(idx, (0, ask + 1), DONE, Vec::new());
         assert!(app.overlay_bar(area).is_none());
-        app.overlays_done(idx, ask, DONE, Vec::new());
+        app.overlays_done(idx, (0, ask), DONE, Vec::new());
         assert_eq!(app.overlay_bar(area).unwrap().text, "Overlay removed, scrolling restored");
         app.age_overlay_notice(NOTICE_LIFE);
-        app.overlays_done(idx, ask, DONE, Vec::new());
+        app.overlays_done(idx, (0, ask), DONE, Vec::new());
         assert!(app.overlay_bar(area).is_none(), "answered once");
         // An answer that comes when there is another document is of the last one.
         app.remove_overlays(false);
-        let ask = app.tabs[idx].overlays.asked.unwrap();
+        let ask = app.tabs[idx].overlays.asked.unwrap().1;
         app.tabs[idx].new_document();
         assert_eq!(app.overlay_bar(area).unwrap().text, "Nothing removed: the page changed");
-        app.overlays_done(idx, ask, DONE, Vec::new());
+        app.overlays_done(idx, (0, ask), DONE, Vec::new());
         assert!(!app.tabs[idx].overlays.removed);
         app.tabs[idx].new_document();
         assert!(app.overlay_bar(area).is_none(), "nothing was asked of that one");
@@ -442,14 +479,14 @@ mod tests {
         let (idx, area) = (app.active, app.chrome().page_area());
         for left in [Left::Frame, Left::Large] {
             app.remove_overlays(false);
-            let ask = app.tabs[idx].overlays.asked.unwrap();
-            app.overlays_done(idx, ask, OverlaysDone { left: Some(left), ..Default::default() }, Vec::new());
+            let ask = app.tabs[idx].overlays.asked.unwrap().1;
+            app.overlays_done(idx, (0, ask), OverlaysDone { left: Some(left), ..Default::default() }, Vec::new());
             let OverlayBar { text, buttons, .. } = app.overlay_bar(area).unwrap();
             let (r, button) = buttons[0];
             assert!(text.ends_with("Hide anyway?") && button == Button::Anyway && !app.tabs[idx].overlays.removed);
             app.age_overlay_notice(Duration::from_secs(1));
             assert!(app.press_overlay_bar(r.x + 5.0, r.y + 5.0, true));
-            assert!(app.tabs[idx].overlays.asked == Some(ask + 1) && app.overlay_bar(area).is_none());
+            assert!(app.tabs[idx].overlays.asked.unwrap().1 == ask + 1 && app.overlay_bar(area).is_none());
         }
     }
 
@@ -459,8 +496,8 @@ mod tests {
         let (idx, area) = (app.active, app.chrome().page_area());
         assert_eq!(labels(&app), [("Remove intrusive overlays".to_string(), true), ("Always remove overlays on this site: off".to_string(), true)]);
         app.remove_overlays(false);
-        let ask = app.tabs[idx].overlays.asked.unwrap();
-        app.overlays_done(idx, ask, DONE, Vec::new());
+        let ask = app.tabs[idx].overlays.asked.unwrap().1;
+        app.overlays_done(idx, (0, ask), DONE, Vec::new());
         assert_eq!(labels(&app)[1].0, "Show removed overlays");
         let OverlayBar { bar, line, buttons, .. } = app.overlay_bar(area).unwrap();
         let undo = buttons.iter().find(|b| b.1 == Button::Undo).unwrap().0;
@@ -493,8 +530,8 @@ mod tests {
     fn remove(app: &mut App, done: OverlaysDone, rules: &[&str]) {
         let idx = app.active;
         app.remove_overlays(false);
-        let ask = app.tabs[idx].overlays.asked.unwrap();
-        app.overlays_done(idx, ask, done, rules.iter().map(|r| r.to_string()).collect());
+        let ask = app.tabs[idx].overlays.asked.unwrap().1;
+        app.overlays_done(idx, (0, ask), done, rules.iter().map(|r| r.to_string()).collect());
     }
 
     fn kept(app: &App) -> (Vec<(String, String)>, String) {
@@ -529,7 +566,7 @@ mod tests {
         let mut app = app("overlays-forged");
         let idx = app.active;
         // Unasked: nothing to press, nothing kept.
-        app.overlays_done(idx, 1, DONE, vec![".wall".into()]);
+        app.overlays_done(idx, (0, 1), DONE, vec![".wall".into()]);
         app.toggle_site_overlays();
         assert_eq!(kept(&app).1, "");
         app.toggle_site_overlays();
@@ -609,6 +646,67 @@ mod tests {
             assert_eq!(buttons.len(), 2);
             assert!(buttons.iter().all(|(r, _)| r.x >= bar.x - 0.1 && r.right() <= bar.right() + 0.1 && r.bottom() <= bar.bottom() + 0.1 && r.w >= 70.0));
             assert!(buttons[1].0.right() <= buttons[0].0.x + 0.1 && (w > 400.0 || buttons[0].0.y >= line.bottom() - 0.1));
+        }
+    }
+
+    fn offers(app: &App) -> usize { app.tab().unwrap().overlays.offered.len() }
+
+    /// The browser can show the address of another site before a document of
+    /// it comes, and in place of one.
+    #[test]
+    fn what_one_site_offered_is_not_kept_for_the_next_address() {
+        let mut app = app("overlays-stopped");
+        let (idx, area) = (app.active, app.chrome().page_area());
+        remove(&mut app, DONE, &[".wall"]);
+        assert_eq!(offers(&app), 1);
+        app.stop_site_navigation(idx, crate::gui::site_navigation::Notice::Full, Url::parse("https://b.test/"), true);
+        assert!(app.overlay_bar(area).is_none() && offers(&app) == 0);
+        app.toggle_site_overlays();
+        assert_eq!(kept(&app).1, "");
+        // Nor if the address alone is another one.
+        app.toggle_site_overlays();
+        remove(&mut app, DONE, &[".wall"]);
+        app.tabs[idx].current_url = Url::parse("https://c.test/");
+        press(&mut app, Button::Always);
+        assert_eq!(kept(&app).1, "");
+    }
+
+    #[test]
+    fn only_the_process_that_was_asked_can_answer_and_in_time() {
+        let mut app = app("overlays-epoch");
+        let (idx, area) = (app.active, app.chrome().page_area());
+        app.remove_overlays(false);
+        let ask = app.tabs[idx].overlays.asked.unwrap().1;
+        app.overlays_done(idx, (1, ask), DONE, vec![".wall".into()]);
+        assert!(app.overlay_bar(area).is_none() && offers(&app) == 0);
+        app.tabs[idx].overlays.asked.as_mut().unwrap().2 -= ANSWER;
+        app.overlays_done(idx, (0, ask), DONE, vec![".wall".into()]);
+        assert!(app.overlay_bar(area).is_none() && offers(&app) == 0, "too late");
+    }
+
+    #[test]
+    fn a_notice_of_a_tab_that_comes_to_the_screen_is_new() {
+        let mut app = app("overlays-behind");
+        remove(&mut app, DONE, &[".wall"]);
+        app.age_overlay_notice(Duration::from_secs(3));
+        let idx = app.active;
+        app.tabs[idx].overlays.seen();
+        let r = app.overlay_bar(app.chrome().page_area()).unwrap().buttons[0].0;
+        assert!(app.press_overlay_bar(r.x + 3.0, r.y + 3.0, true));
+        assert_eq!(kept(&app).0, [], "a press on its way");
+    }
+
+    #[test]
+    fn a_host_offers_rules_for_itself() {
+        let mut app = app("overlays-host");
+        let idx = app.active;
+        for (url, rule) in [("https://one.a.test/", "one.a.test##.wall\n"), ("https://www.a.test/", "a.test##.wall\n")] {
+            app.tabs[idx].new_document();
+            app.tabs[idx].current_url = Url::parse(url);
+            remove(&mut app, DONE, &[".wall"]);
+            press(&mut app, Button::Always);
+            assert_eq!(kept(&app), (vec![("a.test".to_string(), rule.to_string())], rule.to_string()));
+            app.overlay_action("remove", Some("a.test"), None).unwrap();
         }
     }
 }

@@ -336,7 +336,7 @@ mod tests {
         normal.settings.homepage = visible.into();
         normal.autoplay_sites.sites.insert("normal.test".into());
         normal.adblock_sites.sites.insert("normal.test".into());
-        normal.overlay_keep.turn_on("normal.test", &[".wall".to_string()]);
+        normal.overlay_keep.turn_on("normal.test", "normal.test", &[".wall".to_string()]);
         normal.autocookies.set_rule("normal.test", Some(SiteRule::Accept));
         let url = Url::parse_absolute(visible).unwrap();
         normal.cookies.lock().unwrap().store_from_script(&url, "k=normal");

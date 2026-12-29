@@ -776,6 +776,8 @@ impl Engine {
         let mut damaged = fresh;
         // What came or changed, for a page the user freed from an overlay.
         let standing = page.standing.is_some();
+        // (What styles asked for one by one, here or in another page, found.)
+        if standing { rabbithole_style::cascade::take_user_hidden(); }
         let mut came: Vec<(NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>)> = Vec::new();
         if fresh {
             let mut se = StyleEngine::new(&page.sheets, &env);
@@ -1083,7 +1085,7 @@ impl Engine {
         let mut again = false;
         if standing {
             let hidden = rabbithole_style::cascade::take_user_hidden();
-            again = self.overlays_ruled(page, hidden, &log.entries);
+            again = self.overlays_ruled(page, hidden, &log);
             if anim_full {
                 came = page.styles.styles.iter().enumerate().filter_map(|(n, new)| {
                     let old = previous_styles.get(n).cloned().flatten();

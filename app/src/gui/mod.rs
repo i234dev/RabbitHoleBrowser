@@ -1302,6 +1302,8 @@ impl App {
         tab.keep_view();
         tab.drop_picture();
         tab.reset_page_state();
+        // (The next process answers for another page, maybe of another site.)
+        tab.overlays.new_document();
         tab.document = 0;
         tab.history_docs.clear();
         tab.consent = None;
@@ -1526,6 +1528,7 @@ impl App {
         self.tabs[idx].unpack_picture();
         self.tabs[idx].last_used = tab::next_use_stamp();
         if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
+        self.tabs[idx].overlays.seen();
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
@@ -3475,7 +3478,7 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 let _ = listening;
             }
-            FromContent::OverlaysDone { ask, done, rules } => self.overlays_done(idx, ask, done, rules),
+            FromContent::OverlaysDone { ask, done, rules } => self.overlays_done(idx, (epoch, ask), done, rules),
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {
                     let network = self.document_network(tab_id, epoch, &Initiator::of(&links.page)).cloned();
