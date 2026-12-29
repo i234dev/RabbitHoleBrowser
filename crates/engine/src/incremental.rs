@@ -145,6 +145,10 @@ pub struct IncrementalState {
     /// Element border boxes looked up since the last layout change
     /// (`offsetWidth` & co. read twice cost nothing).
     rects: std::cell::RefCell<HashMap<NodeId, Option<rabbithole_gfx::Rect>>>,
+    /// Where the caret of the focused field is, until the layout changes.
+    pub(crate) field_marks: std::cell::RefCell<Option<crate::ime::KnownMarks>>,
+    /// Text fragments looked at to place carets, for tests.
+    pub caret_looks: std::cell::Cell<u64>,
     /// Border-box unions of the line fragments of inline elements, by the
     /// element whose box holds the lines (each made on first use).
     inline_index: std::cell::RefCell<HashMap<NodeId, HashMap<NodeId, rabbithole_gfx::Rect>>>,
@@ -344,6 +348,7 @@ impl IncrementalState {
 
     fn clear_rects(&self) {
         self.rects.borrow_mut().clear();
+        self.field_marks.take();
         self.inline_index.borrow_mut().clear();
     }
 

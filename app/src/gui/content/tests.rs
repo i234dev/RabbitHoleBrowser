@@ -41,6 +41,7 @@ mod spa;
 mod staying;
 mod throttle;
 mod touch;
+mod caret_cost;
 mod touch_areas;
 mod tiled_base;
 mod tiled_transport;

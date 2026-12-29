@@ -14,6 +14,18 @@ use super::{App, UiFocus};
 pub(super) const HANG_SHORT: &str = "Not responding";
 
 impl App {
+    /// The bytes an on-screen keyboard is composing in the browser's own field
+    /// `focus`.
+    pub(super) fn composed_in(&self, focus: UiFocus) -> Option<(usize, usize)> {
+        #[cfg(any(test, target_os = "android"))]
+        return self.ime.composed.filter(|_| self.ui_focus == focus);
+        #[cfg(not(any(test, target_os = "android")))]
+        {
+            let _ = focus;
+            None
+        }
+    }
+
     /// Paint everything and present the frame. The page is the last frame
     /// from the tab's content thread, shifted to the current scroll.
     pub(crate) fn redraw(&mut self) {
@@ -735,6 +747,7 @@ impl App {
             focused,
             placeholder: "Search or enter address",
             emphasis: host,
+            composed: self.composed_in(UiFocus::Url),
         };
         draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
         self.draw_security_icon();
@@ -824,7 +837,7 @@ impl App {
         self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
         self.tabs.len().hash(&mut h);
         self.url_field.text.hash(&mut h);
-        (self.url_field.caret, self.url_field.selection()).hash(&mut h);
+        (self.url_field.caret, self.url_field.selection(), self.composed_in(UiFocus::Url)).hash(&mut h);
         self.url_edited.hash(&mut h);
         tab.and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).hash(&mut h);
         let consent = tab.and_then(|t| t.consent.as_ref()).map(|(e, _)| std::mem::discriminant(&e.outcome));
@@ -999,7 +1012,7 @@ impl App {
             .map(|t| (t.find.field.text.clone(), t.find.field.caret, t.find.field.selection(), t.find.count, t.find.current))
             .unwrap_or_default();
         let focused = self.ui_focus == UiFocus::Find;
-        let view = FieldView::new(chrome.find_field(), &text, caret, if focused { sel } else { None }, focused, "Find in page");
+        let view = FieldView { composed: self.composed_in(UiFocus::Find), ..FieldView::new(chrome.find_field(), &text, caret, if focused { sel } else { None }, focused, "Find in page") };
         draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
         if !text.is_empty() && n == 0 {
             // No match: a red border makes it obvious.
@@ -1049,7 +1062,7 @@ impl App {
         if let Some(pr) = &self.save_prompt {
             let focused = self.ui_focus == UiFocus::Prompt;
             let text = pr.field.text.clone();
-            let view = FieldView::new(field, &text, pr.field.caret, if focused { pr.field.selection() } else { None }, focused, "");
+            let view = FieldView { composed: self.composed_in(UiFocus::Prompt), ..FieldView::new(field, &text, pr.field.caret, if focused { pr.field.selection() } else { None }, focused, "") };
             draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
         }
         for (r, label, primary) in [(ok, "Save", true), (cancel, "Cancel", false)] {

@@ -44,6 +44,31 @@ fn collect<'a>(root: &'a LayoutBox, want: &dyn Fn(NodeId) -> bool, out: &mut Has
     });
 }
 
+/// The fragments of the text `node` in line order, each with its source
+/// offsets (see [`align_fragments`]), and how many fragments were looked at:
+/// those in the lines of the box that holds the text, wherever the rest of
+/// the document is.
+pub fn node_fragments<'a>(layout: &'a crate::tree::LayoutTree, doc: &Document, node: NodeId) -> (Vec<(&'a Fragment, Vec<u32>)>, usize) {
+    fn walk<'a>(b: &'a LayoutBox, node: NodeId, around: &[NodeId], out: &mut Vec<&'a Fragment>, looked: &mut usize) {
+        for f in b.lines.iter().flat_map(|l| &l.fragments) {
+            *looked += 1;
+            if matches!(&f.kind, FragmentKind::Text { src, .. } if crate::tree::text_src(*src) == Some(node)) { out.push(f); }
+        }
+        // Anonymous and generated boxes (a first letter), and those of what the text is in.
+        for c in b.children.iter().filter(|c| c.pseudo.is_some() || c.node.is_none_or(|n| around.contains(&n))) {
+            walk(c, node, around, out, looked);
+        }
+    }
+    let around = crate::tree::flat_ancestors(doc, node);
+    let (mut found, mut looked) = (Vec::new(), 0);
+    if let (Some(b), Some(_)) = (around.iter().find_map(|&n| layout.box_of(doc, n)), doc.text(node)) {
+        walk(b, node, &around, &mut found, &mut looked);
+    }
+    let texts: Vec<&str> = found.iter().map(|f| match &f.kind { FragmentKind::Text { text, .. } => &**text, _ => "" }).collect();
+    let offsets = align_fragments(doc.text(node).unwrap_or(""), &texts);
+    (found.into_iter().zip(offsets).collect(), looked)
+}
+
 /// Align the texts shown for one text node with its data: for each
 /// fragment, the UTF-16 offset in `data` of every character boundary of
 /// its text (one more entry than characters). Collapsed white space,

@@ -4,7 +4,7 @@
 //! kind and a little of the text around the caret, comes from here too.
 
 use rabbithole_dom::{BoundaryPoint, ControlDirection, Document, DocumentWeak, NodeId};
-use rabbithole_gfx::Rect;
+use rabbithole_gfx::{Color, Rect};
 use rabbithole_script::{EventDetail, EventInit};
 
 use crate::field_menu::MenuField;
@@ -89,6 +89,25 @@ pub enum ImeEdit {
     Select { start: i32, end: i32 },
     /// On to the next field of the form.
     NextField,
+}
+
+/// What is drawn over the field that has the keyboard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldMarks {
+    /// The field, or the frame it is in.
+    pub node: NodeId,
+    pub caret: Option<Rect>,
+    /// The line under the word being composed, in pieces.
+    pub composed: Vec<Rect>,
+    pub color: Color,
+}
+
+/// They hold until the layout changes (see `IncrementalState`) or what they are about does.
+#[derive(Debug)]
+pub(crate) struct KnownMarks {
+    /// The field, the caret, the composed word, and the state of the document.
+    about: (NodeId, BoundaryPoint, Option<(NodeId, usize, usize)>, u64),
+    marks: Option<FieldMarks>,
 }
 
 /// The word being composed.
@@ -320,22 +339,62 @@ impl Page {
         input
     }
 
-    /// The box of the caret in the focused field of this document (document CSS px).
-    fn own_caret(&self) -> Option<Rect> {
+    /// The marks of the focused field of this document.
+    fn own_marks(&self) -> Option<FieldMarks> {
         let field = self.ime_field()?;
-        let shown = self.rect_of(field)?;
-        if self.is_control(field) {
-            let text = self.control_text(field);
-            let at = byte_at(&text, self.doc.control_selection(field).end);
-            let r = if self.control_kind(field) == ControlKind::TextArea {
-                self.textarea_caret(&self.fonts, field, at)?
-            } else {
-                let pad = 3.0f32.min(shown.h / 4.0);
-                Rect::new(shown.x + self.caret_x(&self.fonts, field, at).unwrap_or(4.0), shown.y + pad, 1.0, shown.h - 2.0 * pad)
-            };
-            return Some(Rect { w: 1.0, ..r }.intersect(&shown)).filter(|r| !r.is_empty());
+        let control = self.is_control(field);
+        let point = if control {
+            BoundaryPoint { node: field, offset: self.doc.control_selection(field).end }
+        } else {
+            self.doc.selection()?.focus()
+        };
+        let composed = self.composition().map(|c| (c.node, c.start, c.end));
+        let about = (field, point, composed, self.doc.epoch());
+        if let Some(known) = self.incr.field_marks.borrow().as_ref().filter(|known| known.about == about) {
+            return known.marks.clone();
         }
-        let point = self.doc.selection()?.focus();
+        let marks = self.find_marks(field, control, point, composed);
+        self.incr.field_marks.replace(Some(KnownMarks { about, marks: marks.clone() }));
+        marks
+    }
+
+    fn find_marks(&self, field: NodeId, control: bool, point: BoundaryPoint, composed: Option<(NodeId, usize, usize)>) -> Option<FieldMarks> {
+        let shown = self.rect_of(field)?;
+        let color = self.styles.get(field)?.color;
+        let caret = if control { self.control_caret(field, point.offset, shown) } else { self.host_caret(field, point) };
+        let words = composed.map_or_else(Vec::new, |(node, start, end)| if control { self.control_boxes(field, start, end, shown) } else { self.text_boxes(node, start, end) });
+        // As Chrome: a thin line at the foot of the text, a little shorter than it.
+        let composed = words.into_iter().map(|r| Rect::new(r.x + 1.0, r.bottom() - 1.0, (r.w - 2.0).max(1.0), 1.0)).collect();
+        Some(FieldMarks { node: field, caret, composed, color })
+    }
+
+    fn control_caret(&self, field: NodeId, at: usize, shown: Rect) -> Option<Rect> {
+        let at = byte_at(&self.control_text(field), at);
+        let r = if self.control_kind(field) == ControlKind::TextArea {
+            self.textarea_caret(&self.fonts, field, at)?
+        } else {
+            let pad = 3.0f32.min(shown.h / 4.0);
+            Rect::new(shown.x + self.caret_x(&self.fonts, field, at).unwrap_or(4.0), shown.y + pad, 1.0, shown.h - 2.0 * pad)
+        };
+        Some(Rect { w: 1.0, ..r }.intersect(&shown)).filter(|r| !r.is_empty())
+    }
+
+    /// The boxes of the text of a control from `start` to `end`, as far as they show.
+    fn control_boxes(&self, field: NodeId, start: usize, end: usize, shown: Rect) -> Vec<Rect> {
+        let text = self.control_text(field);
+        let (a, b) = (byte_at(&text, start), byte_at(&text, end));
+        let boxes = if self.control_kind(field) == ControlKind::TextArea {
+            self.textarea_selection(&self.fonts, field, a, b)
+        } else {
+            let (Some(x0), Some(x1)) = (self.caret_x(&self.fonts, field, a), self.caret_x(&self.fonts, field, b)) else { return Vec::new() };
+            let size = self.styles.get(field).map_or(16.0, |s| s.font_size);
+            let h = (size * 1.3).min(shown.h);
+            vec![Rect::new(shown.x + x0, shown.y + (shown.h - h) / 2.0, x1 - x0, h)]
+        };
+        boxes.into_iter().map(|r| r.intersect(&shown)).filter(|r| !r.is_empty()).collect()
+    }
+
+    fn host_caret(&self, field: NodeId, point: BoundaryPoint) -> Option<Rect> {
         self.doc.editing_host(point.node).filter(|&host| host == field)?;
         self.point_box(point).or_else(|| {
             // An empty line: at the start of its block.
@@ -359,14 +418,19 @@ impl Engine {
         Some((MenuField::of(page, field), page.text_input(field)))
     }
 
-    /// Its caret (document CSS px of `page`), as far as it shows, and the
-    /// field or the frame of `page` it is in.
-    pub fn text_caret(&self, page: &Page) -> Option<(NodeId, Rect)> {
-        let Some(node) = self.keyboard_frame(page) else { return page.ime_field().zip(page.own_caret()) };
+    /// Its caret and the word composed in it (document CSS px of `page`), as
+    /// far as they show.
+    pub fn field_marks(&self, page: &Page) -> Option<FieldMarks> {
+        let Some(node) = self.keyboard_frame(page) else { return page.own_marks() };
         let child = page.document_in(node)?;
-        let (r, frame) = (self.text_caret(child)?.1, page.frame_content_rect(node)?);
-        let r = r.translate(frame.x - child.page_scroll.0, frame.y - child.page_scroll.1).intersect(&frame);
-        (!r.is_empty()).then_some((node, r))
+        let (marks, frame) = (self.field_marks(child)?, page.frame_content_rect(node)?);
+        let place = |r: Rect| Some(r.translate(frame.x - child.page_scroll.0, frame.y - child.page_scroll.1).intersect(&frame)).filter(|r| !r.is_empty());
+        Some(FieldMarks { node, caret: marks.caret.and_then(place), composed: marks.composed.into_iter().filter_map(place).collect(), ..marks })
+    }
+
+    /// Its caret, and the field or the frame of `page` it is in.
+    pub fn text_caret(&self, page: &Page) -> Option<(NodeId, Rect)> {
+        self.field_marks(page).and_then(|marks| Some((marks.node, marks.caret?)))
     }
 
     /// Is a word being composed?

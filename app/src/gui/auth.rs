@@ -408,6 +408,7 @@ impl App {
         let (s, p) = (self.chrome().s, *pal());
         let fonts = self.engine.fonts.clone();
         let focused = self.ui_focus == UiFocus::SignIn && !self.keys_held;
+        let composed = self.composed_in(UiFocus::SignIn);
         let Some(d) = self.tabs.get(self.active).and_then(|t| t.sign_ins.current()) else { return };
         let canvas = &mut self.canvas;
         canvas.push_clip(l.cover);
@@ -429,7 +430,7 @@ impl App {
         for (rect, field, label, secret) in [(l.user, &d.user, "User name", false), (l.password, &d.password, "Password", true)] {
             let shown = if secret { masked(field) } else { field.clone() };
             let here = focused && d.on_password == secret;
-            let view = FieldView::new(rect, &shown.text, shown.caret, if here { shown.selection() } else { None }, here, label);
+            let view = FieldView { composed: composed.filter(|_| here && !secret), ..FieldView::new(rect, &shown.text, shown.caret, if here { shown.selection() } else { None }, here, label) };
             draw_field(canvas, &fonts, self.ui_font, s, &view);
         }
         for (r, label, primary) in [(l.ok, "Sign in", true), (l.cancel, "Cancel", false)] {
