@@ -2094,7 +2094,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// its content rendered for the box's border box.
     fn svg_mask_image(&self, b: &LayoutBox, layer: &rabbithole_style::BackgroundLayer) -> Option<Arc<rabbithole_gfx::Image>> {
         let rabbithole_style::BackgroundImage::Url(url) = layer.image.used() else { return None };
-        let (_, id) = url.rsplit_once('#')?;
+        let (base, id) = url.split_once('#')?;
+        // A failed external image must not select a local mask with
+        // the same name. An absolute URL can still name this document.
+        if !base.is_empty() && self.filter_resources?.local_filter_id(url).is_none() {
+            return None;
+        }
         let doc = self.ctx.doc;
         let node = doc.element_by_id(id)?;
         if !doc.tag(node)?.eq_ignore_ascii_case("mask") {

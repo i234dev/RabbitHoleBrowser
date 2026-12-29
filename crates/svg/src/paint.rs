@@ -392,7 +392,7 @@ impl<'a> Painter<'a> {
         let node = &tree.nodes[idx];
         // A missing `url()` target: the filter is ignored. Deep nesting
         // (feImage cycles) paints unfiltered.
-        let missing = items.iter().any(|i| matches!(i, FilterItem::Url(id) if !tree.filters.contains_key(id)));
+        let missing = items.iter().any(|i| matches!(i, FilterItem::Url(id) if !tree.filters.contains_key(id.key())));
         let depth = FILTER_DEPTH.with(|d| d.get());
         if missing || depth > 6 {
             self.paint_content(idx, props);

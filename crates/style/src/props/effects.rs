@@ -30,19 +30,22 @@ fn number_or_percentage(c: &[Token]) -> Option<f32> {
 /// A `<filter-value-list>`: filter functions and `url()` references
 /// (the fragment of the URL names the `<filter>` element).
 pub fn parse_filter_list(comps: &[&[Token]], current: Color, ctx: &LengthContext) -> Option<Vec<FilterOp>> {
+    parse_filters(comps, current, ctx, None)
+}
+
+fn parse_filters(comps: &[&[Token]], current: Color, ctx: &LengthContext, source: Option<&str>) -> Option<Vec<FilterOp>> {
     let mut out = Vec::new();
     for c in comps {
-        if matches!(c.first(), Some(Token::Url(_))) || super::fn_name(c).as_deref() == Some("url") {
-            let u = crate::cascade::url_of(c)?;
-            // A fragment-only URL names an element of this document. Keep
-            // the resource path of other references for the SVG loader.
-            let u = u.trim();
-            let id = match u.split_once('#') {
+        if let Some((url, modifiers)) = rabbithole_css::urls::parse_url(c) {
+            // Fragment-only references name elements in this document.
+            let url = url.trim();
+            let id = match url.split_once('#') {
                 Some(("", fragment)) => fragment,
-                Some(_) => u,
+                Some(_) => url,
                 None => "",
-            }.to_string();
-            out.push(FilterOp::Url(id));
+            };
+            let options = rabbithole_css::urls::UrlRequest::new(modifiers, source);
+            out.push(FilterOp::Url(ImageUrl::new(id.to_owned(), options)));
             continue;
         }
         let f = super::fn_name(c)?;
@@ -110,13 +113,21 @@ pub(crate) fn resolve_filter_urls(value: &[Token], ctx: &ApplyCtx) -> Option<Vec
         if !resolved.is_empty() {
             resolved.push(Token::Whitespace);
         }
-        match crate::cascade::url_of(part) {
-            Some(url) if !url.trim().starts_with('#') && url.contains('#')
-                && !url.trim().get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) => {
-                resolved.push(Token::Url(ctx.url(url.trim())));
-                changed = true;
+        let start = resolved.len();
+        resolved.extend_from_slice(part);
+        if let Some((url, _)) = rabbithole_css::urls::parse_url(part) {
+            let url = url.trim();
+            if !url.starts_with('#') && url.contains('#') && !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                // Both the CSS box and an inline SVG element read this
+                // declaration. Keep the modifiers in the SVG token stream.
+                for token in &mut resolved[start..] {
+                    if let Token::Url(u) | Token::String(u) = token {
+                        *u = ctx.url(url);
+                        changed = true;
+                        break;
+                    }
+                }
             }
-            _ => resolved.extend_from_slice(part),
         }
     }
     changed.then_some(resolved)
@@ -709,7 +720,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.filters.clear();
                 return true;
             }
-            let Some(ops) = parse_filter_list(comps, current, ctx) else { return true };
+            let source = ctx.base.filter(|base| *base != ctx.document_base);
+            let Some(ops) = parse_filters(comps, current, ctx, source) else { return true };
             // Even opacity(1) establishes a containing block. Keep
             // filters independent of the opacity property's cascade.
             style.filters = ops;
@@ -720,7 +732,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.backdrop_filters.clear();
                 return true;
             }
-            let Some(ops) = parse_filter_list(comps, current, ctx) else { return true };
+            let source = ctx.base.filter(|base| *base != ctx.document_base);
+            let Some(ops) = parse_filters(comps, current, ctx, source) else { return true };
             style.backdrop_filters = ops;
             style.creates_stacking_context = true;
         }

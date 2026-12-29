@@ -113,7 +113,9 @@ pub trait HostEnv {
     /// The sheet at `url` that the sheet of element `node` imports. Asked on
     /// every access: rules read before stay closed once the sheet was fetched
     /// again and a redirect took it to another origin.
-    fn imported_sheet(&mut self, _frame: Option<u64>, _node: NodeId, _url: &str) -> LinkedSheet { LinkedSheet::NotLoaded }
+    fn imported_sheet(&mut self, _frame: Option<u64>, _node: NodeId, _url: &str, _modifiers: &rabbithole_css::UrlModifiers, _source: &str) -> LinkedSheet {
+        LinkedSheet::NotLoaded
+    }
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }

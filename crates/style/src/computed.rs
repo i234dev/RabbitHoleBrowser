@@ -1254,17 +1254,85 @@ pub struct ImageSetOption {
     pub mime: Option<String>,
 }
 
+/// A CSS image has a public URL and, for a modified request, a distinct
+/// key in the layout image map. Plain URLs keep the String representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageUrl {
+    Plain(String),
+    Modified(std::sync::Arc<ModifiedImage>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModifiedImage {
+    url: String,
+    key: String,
+    options: std::sync::Arc<rabbithole_css::urls::UrlRequest>,
+}
+
+impl ImageUrl {
+    pub fn new(url: String, options: Option<std::sync::Arc<rabbithole_css::urls::UrlRequest>>) -> Self {
+        let Some(options) = options else { return Self::Plain(url) };
+        let key = options.key(&url);
+        Self::Modified(std::sync::Arc::new(ModifiedImage { url, key, options }))
+    }
+
+    pub fn key(&self) -> &String {
+        match self {
+            Self::Plain(url) => url,
+            Self::Modified(image) => &image.key,
+        }
+    }
+
+    pub fn options(&self) -> Option<&std::sync::Arc<rabbithole_css::urls::UrlRequest>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Modified(image) => Some(&image.options),
+        }
+    }
+
+    pub fn css(&self, quote: impl Fn(&str) -> String) -> String {
+        match self.options() {
+            Some(options) => options.modifiers.serialize("url", self, quote),
+            None => format!("url({})", quote(self)),
+        }
+    }
+}
+
+impl std::ops::Deref for ImageUrl {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Plain(url) => url,
+            Self::Modified(image) => &image.url,
+        }
+    }
+}
+
+impl From<String> for ImageUrl {
+    fn from(url: String) -> Self { Self::Plain(url) }
+}
+
+impl From<&str> for ImageUrl {
+    fn from(url: &str) -> Self { Self::Plain(url.into()) }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorImage {
+    pub image: BackgroundImage,
+    pub hotspot: Option<(f32, f32)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundImage {
     None,
     Set(Box<ImageSet>),
-    /// Resolved-as-written URL string (the engine resolves it against the
-    /// stylesheet / document base).
-    Url(String),
+    /// A resolved URL or a fragment local to the document.
+    Url(ImageUrl),
     /// An `image-set()` URL chosen with a resolution other than 1x: the
     /// image's natural size is divided by the resolution (dppx). Zero
     /// makes the size infinite: nothing paints.
-    ScaledUrl(String, f32),
+    ScaledUrl(ImageUrl, f32),
     /// `image(<image-src>#?, <color>?)`: the first image that loads (a
     /// color is a solid image).
     Fallback(Vec<BackgroundImage>),
@@ -1317,13 +1385,18 @@ impl BackgroundImage {
         }
     }
 
-    /// Calls `f` with every URL the image may show.
+    /// Visit the layout keys of the images that may be shown.
     pub fn for_each_url(&self, f: &mut dyn FnMut(&String)) {
+        self.for_each_source(&mut |url| f(url.key()));
+    }
+
+    /// Calls `f` with every URL the image may show.
+    pub fn for_each_source(&self, f: &mut dyn FnMut(&ImageUrl)) {
         match self {
             BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => f(u),
-            BackgroundImage::Set(set) => set.used.for_each_url(f),
-            BackgroundImage::Fallback(list) => list.iter().for_each(|i| i.for_each_url(f)),
-            BackgroundImage::CrossFade(list) => list.iter().for_each(|(i, _)| i.for_each_url(f)),
+            BackgroundImage::Set(set) => set.used.for_each_source(f),
+            BackgroundImage::Fallback(list) => list.iter().for_each(|i| i.for_each_source(f)),
+            BackgroundImage::CrossFade(list) => list.iter().for_each(|(i, _)| i.for_each_source(f)),
             _ => {}
         }
     }
@@ -1708,6 +1781,8 @@ pub struct TextStroke {
 /// More rare inherited properties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareMore {
+    /// Custom cursors are inherited along with the fallback keyword.
+    pub cursor_images: Option<std::rc::Rc<[CursorImage]>>,
     /// Relative fill/stroke order inherited by HTML text runs.
     pub stroke_first: bool,
     /// `-webkit-text-stroke`.
@@ -1741,7 +1816,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { fractional_weight: 0.0, stroke_first: false, text_stroke_width: 0.0, text_stroke_color: None, list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
+        RareMore { cursor_images: None, fractional_weight: 0.0, stroke_first: false, text_stroke_width: 0.0, text_stroke_color: None, list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -2080,7 +2155,16 @@ impl ComputedStyle {
         }
     }
 
-    /// Change the rare properties (copied when shared).
+    pub fn cursor_images(&self) -> Option<&std::rc::Rc<[CursorImage]>> {
+        self.rare.as_ref()?.more.as_ref()?.cursor_images.as_ref()
+    }
+
+    pub(crate) fn set_cursor_images(&mut self, images: Option<std::rc::Rc<[CursorImage]>>) {
+        if images.is_some() || self.cursor_images().is_some() {
+            self.rare_mut().set_more(|m| m.cursor_images = images);
+        }
+    }
+
     /// Set `list-style-type` (with the name or string of `Named` / `Str`).
     pub fn set_list_style_type(&mut self, t: ListStyleType, name: Option<std::rc::Rc<str>>) {
         self.list_style_type = t;
@@ -2321,9 +2405,8 @@ pub enum FilterOp {
     /// `current`: the colour depends on `currentcolor` (it taints SVG
     /// filters that follow).
     DropShadow { x: f32, y: f32, blur: f32, color: Color, current: bool },
-    /// `url(#id)`: an SVG `<filter>` (the id; empty when the URL has no
-    /// fragment; a whole `data:` URL for a filter of that document).
-    Url(String),
+    /// A local filter ID, or a full URL including the filter fragment.
+    Url(ImageUrl),
 }
 
 /// Reference box of a `clip-path` shape (`<geometry-box>`). For boxes
@@ -2653,10 +2736,10 @@ pub enum ContentItem {
     /// An image without a single source URL, e.g. a gradient.
     Image(Box<BackgroundImage>),
     /// `url(...)` image
-    Url(String),
+    Url(ImageUrl),
     /// An `image-set()` image chosen at a resolution other than 1x (its
     /// natural size is divided by it).
-    ScaledUrl(String, f32),
+    ScaledUrl(ImageUrl, f32),
 }
 
 /// `content` value.
@@ -2882,8 +2965,8 @@ pub struct ComputedStyle {
     pub background_color: Color,
     pub color_components: Option<std::sync::Arc<crate::ComputedColor>>,
     pub background_color_components: Option<std::sync::Arc<crate::ComputedColor>>,
-    /// Resolved URL string of `background-image: url(...)`, if any.
-    pub background_image: Option<String>,
+    /// Resolved source of `background-image: url(...)`, if any.
+    pub background_image: Option<ImageUrl>,
     pub opacity: f32,
 
     pub font_family: Family,

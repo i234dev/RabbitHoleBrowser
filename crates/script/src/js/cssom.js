@@ -1260,33 +1260,18 @@
 
   // `url("x") layer(a) supports(display: grid) screen` -> its parts, or null.
   function parseImportPrelude(text) {
-    let m = /^(?:url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s"')]*))\s*\)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/i.exec(text);
-    let modifiers = '';
-    if (!m) {
-      // `url("x" cross-origin(anonymous) integrity("...") referrer-policy(origin))`
-      const q = /^url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s+(?=[a-z])/i.exec(text);
-      if (!q) return null;
-      const close = matchParen(text, 3);
-      if (close < 0) return null;
-      const slots = [null, null, null];
-      let mods = text.slice(q[0].length, close).trim();
-      while (mods) {
-        const mm = /^(cross-origin|integrity|referrer-policy)\(\s*("(?:[^"\\]|\\.)*"|[a-z-]+)\s*\)\s*/i.exec(mods);
-        if (!mm) return null;
-        const kind = mm[1].toLowerCase(), arg = mm[2];
-        const slot = kind === 'cross-origin' ? 0 : kind === 'integrity' ? 1 : 2;
-        if (slots[slot] !== null) return null;
-        if (slot === 1 ? arg[0] !== '"' : arg[0] === '"') return null;
-        if (slot === 0 && !/^(anonymous|use-credentials)$/i.test(arg)) return null;
-        if (slot === 2 && !/^(no-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url)$/i.test(arg)) return null;
-        slots[slot] = `${kind}(${slot === 1 ? arg : arg.toLowerCase()})`;
-        mods = mods.slice(mm[0].length);
-      }
-      modifiers = slots.filter((x) => x !== null).map((x) => ' ' + x).join('');
-      m = [text.slice(0, close + 1), q[1], q[2]];
+    let end;
+    if (/^url\(/i.test(text)) {
+      end = matchParen(text, 3) + 1;
+    } else {
+      const match = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/.exec(text);
+      end = match && match[0].length;
     }
-    const href = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]).replace(/\\(.)/g, '$1');
-    let rest = text.slice(m[0].length).trim();
+    if (!end) return null;
+    const parsed = N.cssomImportUrl(text.slice(0, end));
+    if (!parsed) return null;
+    const href = parsed[0], modifiers = parsed[1];
+    let rest = text.slice(end).trim();
     let layer = null, supports = null;
     let lm = /^layer(?![\w(-])/i.exec(rest);
     if (lm) { layer = ''; rest = rest.slice(lm[0].length).trim(); }
@@ -1817,7 +1802,8 @@
       adopters: new Set(), loaded: false, imported: true,
     });
     const outer = linkOwner(imports, st.sheet);
-    setLinkOwner(imports, child, { __proto__: null, href, data: false, owner: outer ? outer.owner : linkOwner(linkOwners, st.sheet) || parent.owner });
+    setLinkOwner(imports, child, { __proto__: null, href, data: false, modifiers: st.import.modifiers, source: parent.href || '',
+      owner: outer ? outer.owner : linkOwner(linkOwners, st.sheet) || parent.owner });
     return (st.childSheet = child);
   }
 
@@ -1832,7 +1818,7 @@
     if (link !== undefined) text = N.linkedSheetText(link, !st.loaded);
     else if (imported !== undefined && !(imported.data && st.loaded)) {
       const href = imported.href;
-      text = N.importedSheetText(imported.owner, href, !st.loaded);
+      text = N.importedSheetText(imported.owner, href, !st.loaded, imported.modifiers, imported.source);
       // What a data: URL holds is open to every document for good: its
       // (maybe very long) address is not taken apart again.
       imported.data = text !== null && href[0] === 'd' && href[1] === 'a' && href[2] === 't' && href[3] === 'a' && href[4] === ':';

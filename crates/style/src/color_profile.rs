@@ -191,17 +191,15 @@ pub(crate) fn lookup(name: &str) -> Option<Arc<IccProfile>> {
 pub fn collect(author: &[rabbithole_css::Stylesheet], env: &rabbithole_css::MediaEnv, opts: &crate::StyleOptions) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for sheet in author {
-        let mut rules = Vec::new();
-        sheet.color_profiles(env, &mut rules);
-        let base = sheet.base_url.as_deref().unwrap_or(opts.document_base);
-        for (name, decls) in rules {
-            let Some(src) = decls.iter().rev().find(|d| d.name == "src") else { continue };
+        sheet.visit_active_rules_with_base(env, &mut |rule, base| {
+            let rabbithole_css::Rule::ColorProfile { name, declarations } = rule else { return };
+            let Some(src) = declarations.iter().rev().find(|d| d.name == "src") else { return };
             let comps = crate::values::components(&src.value);
-            let Some(raw) = comps.first().and_then(|c| crate::cascade::url_of(c)) else { continue };
-            let Some(url) = (opts.resolve_url)(base, &raw) else { continue };
+            let Some(raw) = comps.first().and_then(|c| crate::cascade::url_of(c)) else { return };
+            let Some(url) = (opts.resolve_url)(base.unwrap_or(opts.document_base), &raw) else { return };
             out.retain(|(n, _)| n != name);
             out.push((name.to_string(), url));
-        }
+        });
     }
     out
 }

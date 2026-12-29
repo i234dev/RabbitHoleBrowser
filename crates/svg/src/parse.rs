@@ -950,11 +950,11 @@ impl<'a> Builder<'a> {
 
     /// Build the `<filter>` elements referenced from outside this `<svg>`.
     fn resolve_filters(&mut self) {
-        let mut wanted: Vec<String> = Vec::new();
+        let mut wanted: Vec<rabbithole_style::ImageUrl> = Vec::new();
         for node in &self.nodes {
             for it in node.spec.filter.iter().flatten() {
                 if let crate::filter::FilterItem::Url(id) = it {
-                    if !self.filters.contains_key(id) && !wanted.contains(id) {
+                    if !self.filters.contains_key(id.key()) && !wanted.contains(id) {
                         wanted.push(id.clone());
                     }
                 }
@@ -962,26 +962,26 @@ impl<'a> Builder<'a> {
         }
         for id in wanted {
             if id.starts_with("data:") {
-                if let Some((def, _)) = crate::SvgTree::data_url_filter(&id) {
-                    self.filters.insert(id, def);
+                if let Some((def, _)) = crate::SvgTree::data_filter(&id, self.resources) {
+                    self.filters.insert(id.key().clone(), def);
                 }
                 continue;
             }
             let local = if id.contains('#') {
                 let Some(resources) = self.resources else { continue };
                 if let Some((filter, _)) = resources.filter(&id) {
-                    self.filters.insert(id, filter);
+                    self.filters.insert(id.key().clone(), filter);
                     continue;
                 }
                 let Some(local) = resources.local_filter_id(&id) else { continue };
                 local
             } else {
-                id.clone()
+                id.to_string()
             };
             let Some(el) = self.doc.element_by_id(&local) else { continue };
             if self.doc.tag(el).is_some_and(|t| t.eq_ignore_ascii_case("filter")) {
                 let f = self.build_filter(el);
-                self.filters.insert(id, std::sync::Arc::new(f));
+                self.filters.insert(id.key().clone(), std::sync::Arc::new(f));
             }
         }
     }

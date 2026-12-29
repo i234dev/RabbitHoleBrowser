@@ -54,6 +54,14 @@ impl ApplyCtx<'_> {
         let base = self.base.unwrap_or(self.document_base);
         (self.resolve)(base, raw).unwrap_or_else(|| raw.to_string())
     }
+
+    pub fn image_url(&self, block: &[Token]) -> Option<ImageUrl> {
+        let (raw, modifiers) = rabbithole_css::urls::parse_url(block)?;
+        let url = if raw.is_empty() || raw.starts_with('#') { raw.to_owned() } else { self.url(raw) };
+        let source = self.base.filter(|base| *base != self.document_base);
+        let options = rabbithole_css::urls::UrlRequest::new(modifiers, source);
+        Some(ImageUrl::new(url, options))
+    }
 }
 
 /// Try the extended property handlers. Returns true when `name` was

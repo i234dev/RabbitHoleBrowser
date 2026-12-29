@@ -27,8 +27,8 @@ pub(super) fn image(image: &BackgroundImage) -> String {
             }).collect();
             return format!("image-set({})", options.join(", "));
         }
-        BackgroundImage::Url(url) => return format!("url({})", tokens_to_css(&[Token::String(url.clone())])),
-        BackgroundImage::ScaledUrl(url, res) => return format!("image-set(url({}) {}dppx)", tokens_to_css(&[Token::String(url.clone())]), number(*res)),
+        BackgroundImage::Url(url) => return url.css(super::css_string),
+        BackgroundImage::ScaledUrl(url, res) => return format!("image-set({} {}dppx)", url.css(super::css_string), number(*res)),
         BackgroundImage::Fallback(list) => return format!("image({})", list.iter().map(|i| super::images::image(i)).collect::<Vec<_>>().join(", ")),
         BackgroundImage::CrossFade(list) => {
             let parts: Vec<String> = list.iter().map(|(i, p)| match p {
