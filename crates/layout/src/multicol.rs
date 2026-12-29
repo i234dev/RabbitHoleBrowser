@@ -2003,6 +2003,12 @@ impl Mover<'_> {
         self.i += 1;
     }
 
+    /// Whether the last break before this point is at `y`.
+    fn broken_at(&self, y: f32) -> bool {
+        let last = (0..self.i.min(self.struts.len())).rev().find(|&i| self.struts[i].abs() > EPS);
+        last.is_some_and(|i| matches!(self.evs.get(i), Some(Ev::Start { top, .. } | Ev::Leaf { top, .. }) if (top - y).abs() <= EPS))
+    }
+
     /// Translation of a piece at flow position `t` (strip coordinates)
     /// into its column.
     fn shift(&mut self, top: f32) -> (f32, f32) {
@@ -2143,6 +2149,14 @@ impl Mover<'_> {
                 self.move_abs(c, None);
             }
         }
+        // Those that no line holds take no height: at the exact end of a
+        // column they stay in it, unless a break put them in the next one.
+        b.move_empty_inlines(|y| {
+            let k = self.lock.unwrap_or_else(|| if self.broken_at(y) { self.column(y + self.off) } else { self.g.end_column(y + self.off) });
+            let d = (self.g.dx(k), self.off + self.g.dy(k));
+            self.spread.add(d);
+            d
+        });
     }
 
     fn contents(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
@@ -2615,6 +2629,7 @@ impl Mover<'_> {
 /// translation of the row each piece lies in (`shift_at` of its top).
 fn move_rows(b: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
     let mut moved = vec![false; b.children.len()];
+    b.move_empty_inlines(shift_at);
     for line in &mut b.lines {
         let (dx, dy) = shift_at(line.rect.y);
         line.rect = line.rect.translate(dx, dy);

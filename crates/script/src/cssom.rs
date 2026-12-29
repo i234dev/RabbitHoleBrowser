@@ -4104,7 +4104,8 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
             return Some(px(if margin { m[i] } else { p[i] }));
         }
     }
-    let rect = if needs_box { with_env(|env| env.node_rect(n.node)) } else { None };
+    // (An empty inline element has a place, but no box.)
+    let rect = if needs_box { with_env(|env| env.node_rect(n.node).filter(|r| r.w > 0.0 || r.h > 0.0 || s.display != Display::Inline || env.used_box_edges(n.node).is_some())) } else { None };
     if needs_box && matches!(prop, "width" | "height") && rect.is_none() {
         // No layout box: the resolved value is the computed value.
         let l = if prop == "width" { &s.width } else { &s.height };

@@ -209,3 +209,92 @@ fn the_walk_of_the_host_is_that_of_the_script() {
         }
     }
 }
+
+#[test]
+fn an_empty_inline_element_has_a_place() {
+    // The numbers are those of Chrome 157.
+    let (mut e, mut p) = load(
+        "<style>body { font: 16px/30px Arial } #sec > div { width: 200px; margin-left: 10px } p { margin: 0 }</style><div id=sec>
+         <div>text</div><i id=alone></i><div><span id=a></span></div><div>  <b id=b> </b> </div><div style='text-align:center'><span id=c></span></div>
+         <div style='text-align:right'><span id=d></span></div><div style='direction:rtl'><span id=e></span></div><div><span><span id=f></span></span></div>
+         <div>abc<br><span id=g></span></div><div><span id=h style='position:relative;top:7px;left:3px'></span></div><div style='text-indent:25px'><span id=i></span></div>
+         <div><span id=j></span><p>block</p><span id=k></span></div><div style='padding:5px;line-height:50px'><span id=l style='font-size:40px'></span></div>
+         <div><span id=m>x</span><span id=n></span></div><div><span id=o style='display:none'></span></div></div>",
+    );
+    let place = "[...document.querySelectorAll('#sec [id]')].map(e => { const r = e.getBoundingClientRect(); return e.id + ':' + [r.x, r.y, r.width, r.height, e.offsetLeft, e.offsetTop, e.getClientRects().length] }).filter(s => !/^[mn]:/.test(s)).join(' ')";
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), "alone:0,30,0,0,0,30,1 a:10,30,0,0,10,30,1 b:10,30,0,0,10,30,1 c:110,30,0,0,110,30,1 d:210,30,0,0,210,30,1 \
+         e:210,30,0,0,210,30,1 f:10,30,0,0,10,30,1 g:10,60,0,0,10,60,1 h:13,67,0,0,13,67,1 i:35,60,0,0,35,60,1 j:10,60,0,0,10,60,1 k:10,90,0,0,10,90,1 l:15,95,0,0,15,95,1 o:0,0,0,0,0,0,0");
+    // On a line with content it has the height of its text, as before.
+    assert_eq!(e.eval_in_page(&mut p, "n.getBoundingClientRect().height === m.getBoundingClientRect().height && n.getBoundingClientRect().x === m.getBoundingClientRect().right"), "true");
+    // It makes no line.
+    assert_eq!(e.eval_in_page(&mut p, "[alone, a, b, h].map(x => x.parentNode.id ? 0 : x.parentNode.offsetHeight).join()").trim_matches('\''), "0,0,0,0");
+}
+
+/// It goes with the contents of its box: aligned, scrolled, in columns, in
+/// vertical lines, and again after another layout.
+#[test]
+fn an_empty_inline_element_moves_with_what_holds_it() {
+    // The numbers are those of Chrome 157.
+    let (mut e, mut p) = load(
+        "<style>body { margin: 0; font: 16px/30px Arial } p { margin: 0 }</style><div id=top></div>
+         <table cellspacing=0 cellpadding=0><tr><td style='height:100px;vertical-align:middle;width:50px'><span id=a></span></td><td style='width:50px'>x</td></tr></table>
+         <div id=s style='overflow:auto;height:60px;width:100px;position:relative'><div style='height:200px'></div><span id=b></span></div>
+         <div style='writing-mode:vertical-rl;width:90px;height:80px'><div>tx</div><div><span id=c></span></div></div>
+         <div><span id=d></span><p>block</p>after</div>
+         <div style='columns:2;column-gap:0;width:200px;height:60px;column-fill:auto'>a<br>b<br>c<br><span id=f></span></div>
+         <div style='display:flex;height:90px;align-items:center'><div><span id=g></span></div></div>
+         <div style='columns:2;column-gap:0;width:200px;height:60px;column-fill:auto'><div>a<br>b<br><span id=h></span></div></div>",
+    );
+    let place = "[a, b, c, d, f, g, h].map(e => { const r = e.getBoundingClientRect(); return e.id + ':' + [r.x, r.y, r.width, r.height, e.getClientRects().length] }).join(' ')";
+    e.eval_in_page(&mut p, "s.scrollTop = 100; 0");
+    let at = |d: i32| format!("a:0,{},0,0,1 b:0,{},0,0,1 c:60,{},0,0,1 d:0,{},0,0,1 f:100,{},0,0,1 g:0,{},0,0,1 h:0,{},0,0,1", 50 + d, 200 + d, 160 + d, 240 + d, 330 + d, 405 + d, 510 + d);
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(0));
+    // All of it moves down, and the contents are not laid out again.
+    e.eval_in_page(&mut p, "document.getElementById('top').style.height = '40px'; 0");
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(40));
+    e.eval_in_page(&mut p, "document.getElementById('top').style.height = '70px'; 0");
+    assert_eq!(e.eval_in_page(&mut p, place).trim_matches('\''), at(70));
+}
+
+#[test]
+fn an_empty_inline_element_has_no_used_size() {
+    let (mut e, mut p) = load("<p><i id=a style='width:45px;height:10%'></i></p><p><i id=b></i></p><p><img id=c style='width:0;height:0'></p>");
+    let sizes = e.eval_in_page(&mut p, "[a, b, c].map(e => getComputedStyle(e).width + ' ' + getComputedStyle(e).height).join()");
+    assert_eq!(sizes.trim_matches('\''), "45px 10%,auto auto,0px 0px");
+}
+
+#[test]
+fn an_empty_inline_element_stays_in_a_full_column() {
+    // The numbers are those of Chrome 157.
+    let (mut e, mut p) = load(
+        "<style>body, p { margin: 0; font: 16px/30px Arial } .m { columns: 2; column-gap: 0; width: 200px; height: 60px; column-fill: auto }</style>
+         <div class=m><p style='height:60px'>a</p><span id=a></span></div>
+         <div class=m><div><p style='height:60px'>a</p><span id=b></span></div></div>
+         <div class=m><p style='height:30px'>a</p><div style='break-before:column'><span id=c></span></div></div>
+         <div class=m><p style='height:60px'>a</p><div><span id=d></span></div></div>
+         <div class=m><p style='height:60px'>a</p><span id=e></span><p>b</p></div>
+         <div class=m><p style='height:30px'>a</p><div style='break-before:column'><span id=f></span><p>b</p></div></div>",
+    );
+    let at = e.eval_in_page(&mut p, "[a, b, c, d, e, f].map((e, i) => { const r = e.getBoundingClientRect(); return e.id + ':' + r.x + ',' + (r.y - 60 * i) }).join(' ')");
+    assert_eq!(at.trim_matches('\''), "a:0,60 b:0,60 c:100,0 d:0,60 e:0,60 f:100,0");
+}
+
+#[test]
+fn a_list_grows_when_the_empty_inline_at_its_end_comes_near() {
+    let (mut e, mut p) = load(
+        "<div id=list></div><script>
+         const end = document.body.appendChild(document.createElement('i')); end.id = 'end'; let n = 0;
+         const more = () => { for (let k = 0; k < 10; k++, n++) { const d = document.createElement('div'); d.style.height = '100px'; list.append(d) } };
+         more(); new IntersectionObserver(l => { if (l[0].isIntersecting && n < 200) more() }, { rootMargin: '100px' }).observe(end);</script>",
+    );
+    let count = |e: &mut Engine, p: &mut Page| e.eval_in_page(p, "n");
+    assert_eq!(count(&mut e, &mut p), "10", "far from it nothing is added");
+    for want in ["20", "30", "40"] {
+        e.eval_in_page(&mut p, "scrollTo(0, 1e6)");
+        frames(&mut e, &mut p);
+        assert_eq!(count(&mut e, &mut p), want);
+    }
+    // It is seen again when its place moves, though nothing else about it changes.
+    assert_eq!(after(&mut e, &mut p, "scrollTo(0, 0); io({}, end)"), "end-");
+    assert_eq!(after(&mut e, &mut p, "list.style.display = 'none'"), "end+");
+}
