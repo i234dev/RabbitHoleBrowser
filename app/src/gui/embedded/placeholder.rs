@@ -50,6 +50,15 @@ pub(super) fn load_failure(committed: bool) -> Option<Kind> {
     (!committed).then_some(Kind::Unavailable)
 }
 
+impl Node {
+    /// What the browser draws in place of the document. An advertisement over
+    /// the share of sandboxed frames is no fault to tell the user of: its
+    /// place stays empty, and the record says why.
+    pub(super) fn placeholder(&self) -> Option<&Stopped> {
+        self.stopped.as_ref().filter(|s| self.document.is_none() && !(self.spec.origin_sandboxed && s.kind == Kind::ProcessLimit))
+    }
+}
+
 /// Identifies a node across repaints without an index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Key {
@@ -182,6 +191,16 @@ mod tests {
         let stopped = Stopped::new(Kind::ProcessLimit, Some(&request("GET")));
         assert_eq!(stopped.kind, Kind::ProcessLimit);
         assert_eq!(stopped.retry.unwrap().url.to_string(), "https://b.test/frame");
+    }
+
+    #[test]
+    fn a_sandboxed_frame_over_its_share_is_an_empty_place() {
+        for (sandboxed, kind, shown) in [(true, Kind::ProcessLimit, false), (true, Kind::Unavailable, true), (false, Kind::ProcessLimit, true)] {
+            let mut node = node(Some(Stopped::new(kind, Some(&request("GET")))));
+            node.spec.origin_sandboxed = sandboxed;
+            assert_eq!(node.placeholder().map(|s| s.kind), shown.then_some(kind));
+            assert_eq!(node.stopped.unwrap().kind, kind, "the reason is kept");
+        }
     }
 
     #[test]
