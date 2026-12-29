@@ -535,6 +535,9 @@ pub struct Loader {
     pub(crate) sandbox: frames::DocumentSandbox,
     /// Who that page's requests are for; `None` takes it from `initiator`.
     client: Option<Initiator>,
+    /// Who asked for the `data:` document being loaded, whose address does not
+    /// say it.
+    made_by: Option<Initiator>,
     /// That page's referrer policy (`None`: the default policy).
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// Policies of its elements' `referrerpolicy` attributes, by URL.
@@ -1154,6 +1157,9 @@ pub struct LoadedPage {
     pub url: Url,
     pub base_url: Url,
     srcdoc: Option<Arc<SrcdocDocument>>,
+    /// Who made this `about:` or `data:` document, when its loader knew. Its base
+    /// address does not say so: any `<base>` changes that.
+    made_by: Option<Initiator>,
     /// See [`Page::local_files`].
     local_files: bool,
     pub doc: Document,
@@ -1289,6 +1295,7 @@ impl Default for Loader {
             origin: None,
             sandbox: Default::default(),
             client: None,
+            made_by: None,
             referrer_policy: None,
             element_referrer_policies: Arc::default(),
             prefetch_images: true,
@@ -1361,7 +1368,8 @@ impl Loader {
         }
         // The app's documents are parsed while they come.
         let html = stream.content_type.trim_start().starts_with("text/html");
-        let bound = self.bound_to_response(&stream.headers, &stream.url);
+        let mut bound = self.bound_to_response(&stream.headers, &stream.url);
+        bound.made_by = (stream.url.scheme == "data").then(|| req.client().clone());
         let mut arriving = (self.defer_scripts && html).then(|| early::Arriving::new(&bound, &stream.headers, &stream.url, stream.charset.as_deref(), viewport));
         let refused = !self.embedded_in.is_empty() && frames::refuses_embedding(&stream.url, &stream.headers, &self.embedded_in);
         let mut resp = stream.into_response_seen(self.fetcher.max_body, |bytes| {
@@ -1403,7 +1411,7 @@ impl Loader {
         let sandbox = self.sandbox.restrict(frames::response_sandbox(headers, url));
         let load_scripts = self.load_scripts && !sandbox.scripts_disabled;
         let early = self.defer_scripts.then(Arc::default);
-        let mut bound = Loader { initiator: Some(url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() };
+        let mut bound = Loader { initiator: Some(url.clone()), origin: None, client: None, made_by: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() };
         bound.bind_network_policy(url, headers);
         bound
     }
@@ -1501,6 +1509,7 @@ impl Loader {
         });
         let mut loaded = self.load_document_with_base(doc, url, Some(fallback_base), viewport);
         loaded.srcdoc = srcdoc;
+        loaded.made_by = self.client.clone();
         loaded
     }
 
@@ -1536,6 +1545,7 @@ impl Loader {
             // there is a page to ask.
             let creator = match url.scheme.as_str() {
                 "about" => self.client.as_ref().and_then(Initiator::creator).cloned(),
+                "data" => self.made_by.as_ref().and_then(Initiator::creator).cloned(),
                 _ => initiator.clone().filter(Url::is_http),
             };
             Some(Initiator::Opaque(creator))
@@ -1543,6 +1553,7 @@ impl Loader {
             match url.scheme.as_str() {
                 // An about: document's requests are its creator's.
                 "about" => self.client.clone(),
+                "data" => self.made_by.as_ref().map(|maker| Initiator::Opaque(maker.creator().filter(|url| url.is_http()).cloned())),
                 "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
                 _ => None,
             }
@@ -1676,6 +1687,7 @@ impl Loader {
             url,
             base_url,
             srcdoc: None,
+            made_by: self.made_by.clone(),
             local_files: self.fetcher.local_files != LocalFiles::Refused,
             doc,
             title,
@@ -2255,6 +2267,7 @@ impl Loader {
 
     fn font_client(&self) -> Initiator {
         if self.sandbox.opaque_origin {
+            if let Some(client @ Initiator::Opaque(_)) = &self.client { return client.clone(); }
             return Initiator::Opaque(self.initiator.clone().filter(Url::is_http));
         }
         self.client.clone().or_else(|| self.initiator.as_ref().map(Initiator::of)).unwrap_or_default()
@@ -3208,6 +3221,9 @@ pub struct Page {
     /// Base for relative URLs (`<base href>` or the document URL).
     pub base_url: Url,
     srcdoc: Option<Arc<SrcdocDocument>>,
+    /// Who made this `about:` or `data:` document, when its loader knew. Its base
+    /// address does not say so: any `<base>` changes that.
+    made_by: Option<Initiator>,
     pub doc: Document,
     pub title: String,
     pub status: u16,
@@ -3843,6 +3859,7 @@ impl Engine {
             url: loaded.url,
             base_url: loaded.base_url,
             srcdoc: loaded.srcdoc,
+            made_by: loaded.made_by,
             doc: loaded.doc,
             title: loaded.title,
             status: loaded.status,

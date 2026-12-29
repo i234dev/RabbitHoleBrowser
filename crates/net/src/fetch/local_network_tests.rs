@@ -99,6 +99,47 @@ fn a_redirect_handoff_does_not_restore_the_privileges_of_a_typed_url() {
 }
 
 #[test]
+fn the_document_of_a_tab_loads_whoever_asked_and_nothing_else_does() {
+    let (fetcher, _) = fixture();
+    let (first, local) = ("https://page.test/go", "https://private.test/");
+    store(&fetcher, first, Some("192.0.2.3"), Some(local));
+    store(&fetcher, local, Some("10.0.0.7"), None);
+    let clients = [Initiator::Browser, Initiator::of(&url("https://page.test/")), Initiator::of(&url("https://other.test/")), Initiator::default()];
+    for client in clients {
+        for address in [first, local] {
+            let mut request = ask(address).from_client(client.clone());
+            request.main_navigation = true;
+            assert!(fetcher.run_hops(&request, false).is_ok(), "{client:?} {address}");
+            // Neither a part of a page nor another kind of request is one.
+            let mut part = fetcher.clone();
+            part.framed = true;
+            denied(&part, &request);
+            denied(&fetcher, &request.clone().with_dest(Destination::IFrame));
+            denied(&fetcher, &request.with_dest(Destination::Image));
+        }
+    }
+}
+
+#[test]
+fn a_frame_of_the_document_is_as_local_as_its_last_answer() {
+    let (fetcher, _) = fixture();
+    let network = fetcher.local_network.clone().unwrap();
+    network.delivered(&url("https://page.test/"), Some("10.0.0.1".parse().unwrap()), true, true);
+    let (start, frame, data) = ("https://start.test/", "https://frame.test/", "https://data.test/");
+    store(&fetcher, start, Some("10.0.0.2"), Some(frame));
+    store(&fetcher, frame, Some("10.0.0.3"), None);
+    store(&fetcher, data, Some("10.0.0.4"), None);
+    let by = |client: &str| ask(data).with_dest(Destination::Image).from_client(Initiator::of(&url(client)));
+    denied(&fetcher, &by(frame));
+    // Its text alone makes no document.
+    fetcher.run_hops(&ask(frame).with_dest(Destination::Empty), false).unwrap();
+    denied(&fetcher, &by(frame));
+    fetcher.run_hops(&ask(start).with_dest(Destination::IFrame), false).unwrap();
+    assert!(fetcher.run_hops(&by(frame), false).is_ok());
+    denied(&fetcher, &by(start));
+}
+
+#[test]
 fn a_redirect_followed_for_a_worker_counts_as_one_of_the_chain() {
     let (fetcher, _) = fixture();
     let local = "https://private.test/";

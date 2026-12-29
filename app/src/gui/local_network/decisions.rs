@@ -47,6 +47,14 @@ fn read(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+struct Held<'a>(&'a File);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Default)]
 struct State {
     snapshot: String,
@@ -132,6 +140,9 @@ impl Decisions {
         // A separate file keeps the lock in place across atomic replacement.
         let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path.with_extension("lock"))?;
         guard.try_lock().map_err(|_| io::Error::other("network permissions busy in another window"))?;
+        // Let go by hand: closing the file is not enough while a process that
+        // starts just now still has a copy of it.
+        let _held = Held(&guard);
         let mut rules = parse(&read(path)?);
         change(&mut rules);
         let mut text = String::new();

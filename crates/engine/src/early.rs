@@ -521,7 +521,7 @@ mod tests {
         });
         let url = |u: String| Url::parse_absolute(&u).unwrap();
         let blob = url(format!("blob:{origin}/1"));
-        let held = Response { url: blob.clone(), opaque: false, status: 200, content_type: "image/png".into(), charset: None, body: b"held".to_vec(), headers: Vec::new(), status_text: None };
+        let held = Response { from: None, url: blob.clone(), opaque: false, status: 200, content_type: "image/png".into(), charset: None, body: b"held".to_vec(), headers: Vec::new(), status_text: None };
         let mut loader = loader();
         loader.blobs = Arc::new([(blob.to_string(), held)].into_iter().collect());
         let requests = [url(format!("{origin}/a.png")), blob, url(format!("{origin}/b.png"))].map(Request::get);

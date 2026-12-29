@@ -4648,6 +4648,9 @@ impl Page {
         if top && Initiator::is_browser_page(&self.url) {
             return Initiator::Browser;
         }
+        if self.url.scheme == "data" {
+            return self.opaque_client();
+        }
         let origin = crate::frames::page_origin(self);
         // A blank document with no origin to inherit, or a sandbox's.
         if self.url.scheme == "about" && (top || origin.starts_with("null#")) {
@@ -4659,6 +4662,9 @@ impl Page {
     /// An opaque document's client. It keeps the web address it descends
     /// from, for mixed content and the tracker blocker: never an origin.
     fn opaque_client(&self) -> Initiator {
+        if let Some(maker) = self.made_by.as_ref().filter(|_| self.url.is_inherited_document() || self.url.scheme == "data") {
+            return Initiator::Opaque(maker.creator().filter(|url| url.is_http()).cloned());
+        }
         let source = self.navigation_source_url();
         let inherited = || self.url.is_blank_document().then(|| self.doc.fallback_base.as_deref().and_then(Url::parse_absolute)).flatten();
         let creator = if source.is_http() { Some(source) } else { inherited() };
@@ -4985,6 +4991,30 @@ mod request_client_tests {
             assert_eq!(f.network_permission(&client, AddressSpace::Loopback), Some(true));
         }
         assert_eq!(engine.loader.for_files_of(&parent).fetcher.network_permission(&client, AddressSpace::Local), Some(true));
+    }
+
+    /// A `<base>` moves the address of an inline document, not its maker.
+    #[test]
+    fn a_sandboxed_inline_document_descends_from_the_page_that_made_it() {
+        let engine = Engine::new_bundled_fonts_only();
+        let view = Viewport { width: 10.0, height: 10.0 };
+        let url = Url::parse("https://example.test/a").unwrap();
+        let parent = engine.build_page_unscripted(engine.loader.load_html("<base href='https://base.test/'>", url.clone(), view), view);
+        assert_eq!(parent.base_url.origin(), "https://base.test");
+        for about in ["about:srcdoc", "about:blank"] {
+            let loader = engine.loader.for_files_of(&parent);
+            let loaded = loader.load_srcdoc("", Url::parse(about).unwrap(), parent.base_url.clone(), view);
+            let mut child = engine.build_page_unscripted(loaded, view);
+            child.frame_origin_sandboxed = true;
+            child.frame_origin = Some("null".into());
+            let Initiator::Opaque(Some(maker)) = child.client() else { panic!("{about}: {:?}", child.client()) };
+            assert_eq!(maker.origin(), url.origin(), "{about}");
+        }
+        // A data: document's is who asked for it, never as an origin.
+        let request = Request::get(Url::parse("data:text/html,x").unwrap()).from_client(parent.client()).with_dest(rabbithole_net::Destination::IFrame);
+        let crate::Loaded::Page(loaded) = engine.loader.load_request(&request, view).unwrap() else { panic!("no document") };
+        let Initiator::Opaque(Some(maker)) = engine.build_page_unscripted(loaded, view).client() else { panic!("no maker") };
+        assert_eq!(maker.origin(), url.origin());
     }
 
     /// A request that names no client goes out as the document's own.

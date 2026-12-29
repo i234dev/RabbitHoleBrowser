@@ -84,6 +84,7 @@ impl Grant {
             (read_bounded(file, max)?, mime_for_extension(ext), None)
         };
         Ok(Response {
+            from: None,
             url: url.clone(),
             opaque: false,
             status: 200,

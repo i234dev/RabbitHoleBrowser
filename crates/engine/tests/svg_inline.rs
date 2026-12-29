@@ -270,6 +270,7 @@ fn drawing(e: &mut Engine, attrs: &str, body: &str) -> Page {
     let vp = Viewport { width: 400.0, height: 300.0 };
     let svg = format!("<svg xmlns='{}' {attrs}>{body}</svg>", rabbithole_dom::Namespace::SVG);
     let response = rabbithole_engine::net::Response {
+        from: None,
         url: Url::parse("https://example.test/drawing.svg").unwrap(),
         opaque: false,
         status: 200,

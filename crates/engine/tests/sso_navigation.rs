@@ -18,6 +18,7 @@ fn idp() -> Url {
 
 fn response(html: &str, headers: &[(&str, &str)]) -> Response {
     Response {
+        from: None,
         url: idp(),
         opaque: false,
         status: 200,

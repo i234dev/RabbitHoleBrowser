@@ -861,6 +861,9 @@ pub(crate) struct BodyData {
     intercepted: bool,
     /// Where an opaque response came from. Scripts see no URL.
     opaque_url: Option<Url>,
+    /// The address space a server's answer came from, as the network code
+    /// saw it. Scripts neither see nor set it.
+    from: Option<rabbithole_net::local_network::AddressSpace>,
 }
 
 struct NetworkBody {
@@ -1037,7 +1040,7 @@ fn response_ok(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>, ty: &str) -> Value {
     let p = proto("Response");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None, from: None }));
     realm.set_class_name(o, "Response");
     realm.native_root(Value::Object(o));
     headers.retain(|(name, _)| !is_response_cookie(name));
@@ -1066,6 +1069,12 @@ pub(crate) struct ResponseRecord {
 /// Where the opaque response `o` was loaded from (none for a stored one).
 pub(crate) fn opaque_response_url(realm: &Realm, o: ObjectId) -> Option<Url> {
     realm.host_data::<BodyData>(o)?.opaque_url.clone()
+}
+
+/// Where the network code saw the answer `o` come from. None for one that a
+/// script made or a cache kept.
+pub(crate) fn response_from(realm: &Realm, o: ObjectId) -> Option<rabbithole_net::local_network::AddressSpace> {
+    realm.host_data::<BodyData>(o)?.from
 }
 
 /// The record of `value`, when it is a Response.
@@ -1165,7 +1174,9 @@ pub(crate) fn make_recorded_response(realm: &mut Realm, record: ResponseRecord, 
 /// navigation preload response).
 pub(crate) fn make_network_response(realm: &mut Realm, r: &rabbithole_net::Response) -> Value {
     let text = r.status_text.clone().unwrap_or_else(|| status_text(r.status).to_string());
-    make_response(realm, &r.url.to_string(), r.status, &text, r.headers.clone(), Some(r.body.clone()), "basic")
+    let value = make_response(realm, &r.url.to_string(), r.status, &text, r.headers.clone(), Some(r.body.clone()), "basic");
+    if let Some(data) = value.as_object().and_then(|o| realm.host_data_mut::<BodyData>(o)) { data.from = r.from; }
+    value
 }
 
 fn status_text(status: u16) -> &'static str {
@@ -1691,7 +1702,7 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
         return realm.type_error("Response body is already used");
     }
     let bytes = body.present.then(|| body.bytes.clone());
-    let opaque_url = body.opaque_url.clone();
+    let (opaque_url, from) = (body.opaque_url.clone(), body.from);
     let split = body.present && body.network.is_some();
     let source = this.as_object().unwrap();
     let Some(ResponseRecord { url, status, status_text, ty, redirected, headers }) = response_record(realm, &this) else {
@@ -1701,7 +1712,8 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
         .and_then(|h| realm.host_data::<HeadersData>(h)).map_or(HeaderGuard::Response, |d| d.guard);
     let clone = make_response(realm, &url, status, &status_text, headers, bytes, &ty);
     let id = clone.as_object().unwrap();
-    realm.host_data_mut::<BodyData>(id).unwrap().opaque_url = opaque_url;
+    let data = realm.host_data_mut::<BodyData>(id).unwrap();
+    (data.opaque_url, data.from) = (opaque_url, from);
     set_slot(realm, id, "redirected", Value::Bool(redirected));
     set_owner_header_guard(realm, &clone, guard)?;
     if split {
@@ -1814,7 +1826,7 @@ fn response_redirect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
 pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Value {
     let p = proto("Request");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None, from: None }));
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
     realm.host_data_mut::<HeadersData>(h).unwrap().guard = HeaderGuard::Request;
@@ -2307,6 +2319,7 @@ impl Drop for AbortOnDrop {
 }
 fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<KeepaliveReservation>) -> Value {
     let r = reply.response;
+    let from = r.from;
     // An opaque redirect retains the URL of the redirect response.
     let opaque_url = (reply.response_type == "opaque").then(|| r.url.clone());
     let url = if opaque_url.is_some() { String::new() } else { r.url.to_string() };
@@ -2329,6 +2342,7 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
         let opaque_completion = completion.map(|result| queue_fetch_read(realm, o, result));
         realm.host_data_mut::<BodyData>(o).unwrap().intercepted = reply.intercepted;
         realm.host_data_mut::<BodyData>(o).unwrap().opaque_url = opaque_url;
+        realm.host_data_mut::<BodyData>(o).unwrap().from = from;
         realm.host_data_mut::<BodyData>(o).unwrap().network = reader.map(|reader| NetworkBody {
             reader: Some(reader),
             keepalive: keepalive.map(std::rc::Rc::new),
@@ -3412,6 +3426,7 @@ pub(crate) fn blob_entry(url: &str, requester: &str) -> Option<rabbithole_net::R
     let u = Url::parse_absolute(url).or_else(|| Url::parse_absolute("about:blank"))?;
     let (content_type, charset) = rabbithole_net::parse_content_type(&ty);
     Some(rabbithole_net::Response {
+        from: None,
         url: u,
         opaque: false,
         status: 200,

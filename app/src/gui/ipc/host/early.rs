@@ -117,6 +117,7 @@ pub(crate) fn start(request: Request, push_history: bool, by_page: bool, to: For
 fn ask(mut request: Request, to: &ForTab, stop: &CancelToken, handoffs: &mut u8) -> End {
     let source = crate::profile::EntrySource::of(&request);
     request.dest = rabbithole_engine::net::Destination::Document;
+    request.main_navigation = true;
     // (A redirect that a service worker gave has not been judged.)
     if let Some(form) = request.form_action.as_ref().filter(|_| request.navigation_redirect.is_some()).and_then(|form| form.refuses(&request.url)) {
         return End::Refused(form);
