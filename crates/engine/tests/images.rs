@@ -121,6 +121,61 @@ fn images_of_a_stuck_bar_load_where_it_sticks() {
     }
 }
 
+/// A strip of pictures the user scrolls sideways: those far along it load
+/// when they come near, whoever moves it and however it is placed.
+#[test]
+fn images_along_a_strip_load_when_it_scrolls_to_them() {
+    let strip = |kind: &str, style: &str, inner: &str| {
+        let imgs: String = (0..12).map(|i| format!("<img id=i{i} {kind} src='red_20x10.png?{i}' style='flex:none;width:400px;height:300px'>")).collect();
+        format!("<body style='margin:0'><div id=wrap style='{style}'><div id=strip style='display:flex;overflow:auto;{inner}'>{imgs}</div></div><div style='height:9000px'></div></body>")
+    };
+    for (kind, style, inner, sign) in [
+        ("loading=lazy", "", "width:400px", 1.0),
+        ("", "", "width:400px", 1.0),
+        ("loading=lazy", "", "width:400px;scroll-snap-type:x mandatory", 1.0),
+        ("loading=lazy", "overflow:clip;width:400px", "width:400px", 1.0),
+        ("loading=lazy", "transform:translateX(30px) scale(.5)", "width:400px", 1.0),
+        ("loading=lazy", "", "width:400px;direction:rtl", -1.0),
+        ("loading=lazy", "", "width:400px;height:300px;flex-direction:column", 0.0),
+    ] {
+        let mut engine = engine_without_prefetch();
+        let mut page = engine.load_html(&strip(kind, style, inner), base(), VP);
+        settle(&engine, &mut page);
+        let what = format!("{kind} {style} {inner}");
+        let (first, last, s) = (by_id(&page, "i0"), by_id(&page, "i11"), by_id(&page, "strip"));
+        assert!(page.images.contains_key(&first) && !page.images.contains_key(&last), "{what}: before");
+        // Slide by slide, as a finger or an animation does.
+        for step in 1..=11 * 4 {
+            let at = step as f32 * if sign == 0.0 { 75.0 } else { 100.0 };
+            if sign == 0.0 { engine.set_element_scroll(&mut page, s, 0.0, at); } else { engine.set_element_scroll(&mut page, s, sign * at, 0.0); }
+        }
+        settle(&engine, &mut page);
+        for i in 0..12 {
+            assert!(page.images.contains_key(&by_id(&page, &format!("i{i}"))), "{what}: picture {i}");
+        }
+    }
+}
+
+/// The scroller is in a shadow tree and the pictures are slotted into it; the
+/// strip has no size until later.
+#[test]
+fn slotted_images_along_a_strip_load_when_it_scrolls_to_them() {
+    let imgs: String = (0..12).map(|i| format!("<img id=i{i} loading=lazy src='red_20x10.png?{i}' style='flex:none;width:400px;height:300px'>")).collect();
+    let mut engine = engine_without_prefetch();
+    let mut page = engine.load_html(&format!("<body style='margin:0'><div id=host style='display:none'>{imgs}</div><script>
+        host.attachShadow({{mode:'open'}}).innerHTML = '<div style=\"display:flex;overflow:auto;width:400px\"><slot></slot></div>';
+        const strip = host.shadowRoot.firstChild;</script></body>"), base(), VP);
+    settle(&engine, &mut page);
+    let last = by_id(&page, "i11");
+    assert!(!page.images.contains_key(&by_id(&page, "i0")));
+    engine.eval_in_page(&mut page, "host.style.display = 'block'; 0");
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&by_id(&page, "i0")) && !page.images.contains_key(&last));
+    engine.eval_in_page(&mut page, "strip.scrollLeft = 4400; 0");
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&last));
+}
+
 #[test]
 fn srcset_density_follows_device_pixel_ratio() {
     let mut engine = Engine::new_bundled_fonts_only();
