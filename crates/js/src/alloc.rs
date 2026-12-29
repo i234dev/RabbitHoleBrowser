@@ -830,6 +830,19 @@ pub fn quarantine_cache() {
 const RETURN_MIN_FALL: isize = 8 << 20;
 const RETURN_MIN_INTERVAL_MS: u64 = 2_000;
 const RETURN_BACKOFF_MS: u64 = 30_000;
+/// A round starts no sooner than this many times what the last one took.
+const RETURN_SHARE: u64 = 20;
+/// Milliseconds the last round took.
+static LAST_RETURN_TOOK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long after a round began another may. A round holds every free block
+/// while it runs, so what a page allocates meanwhile takes new chunks, which
+/// makes the next round longer: with rounds of a second every two, a page on
+/// a phone that kept freeing and allocating as much grew without bound.
+fn return_wait(took_ms: u64, nothing_new: bool) -> u64 {
+    let least = if nothing_new { RETURN_BACKOFF_MS } else { RETURN_MIN_INTERVAL_MS };
+    least.max(took_ms.saturating_mul(RETURN_SHARE))
+}
 static HIGH_LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LAST_RETURN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The last round found nothing to return: wait longer unless live bytes fell.
@@ -854,7 +867,7 @@ fn mono_ms() -> u64 {
 /// thread; the caller only hands over its lists) when live bytes fell by 8 MB
 /// below their high mark, or free blocks reached the pool from another
 /// thread's cache, at most every 2 s (30 s after a round that returned
-/// nothing, unless live bytes fell). Also answers a pending flush request and
+/// nothing, unless live bytes fell) and a twentieth of the time. Also answers a pending flush request and
 /// asks the other threads to flush for the next round. Returns whether a
 /// round started; `done` then runs on the reclaim thread.
 pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + Send + 'static) -> bool {
@@ -867,13 +880,14 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
         return false;
     }
     let now = mono_ms();
-    let wait = if !fell && LAST_RETURN_EMPTY.load(Ordering::Relaxed) { RETURN_BACKOFF_MS } else { RETURN_MIN_INTERVAL_MS };
+    let wait = return_wait(LAST_RETURN_TOOK_MS.load(Ordering::Relaxed), !fell && LAST_RETURN_EMPTY.load(Ordering::Relaxed));
     let last = LAST_RETURN_MS.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < wait {
         return false;
     }
     let wrapped = move |st: ReclaimStats, took: std::time::Duration| {
         LAST_RETURN_EMPTY.store(st.released_chunks == 0 && st.decommitted_pages == 0, Ordering::Relaxed);
+        LAST_RETURN_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
         done(st, took)
     };
     if !reclaim_in_background(wrapped) {
@@ -2044,6 +2058,14 @@ mod tests {
             let slot = find_slot(base).expect("a free block of a chunk that is gone");
             assert_eq!(bytes, USED[slot].load(Ordering::Relaxed), "blocks lost in a chunk");
         }
+    }
+
+    #[test]
+    fn long_rounds_are_further_apart() {
+        assert_eq!(return_wait(14, false), RETURN_MIN_INTERVAL_MS);
+        assert_eq!(return_wait(1_000, false), 20_000);
+        assert_eq!(return_wait(14, true), RETURN_BACKOFF_MS);
+        assert_eq!(return_wait(2_000, true), 40_000);
     }
 
     #[test]
