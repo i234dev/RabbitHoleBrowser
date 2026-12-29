@@ -50,14 +50,14 @@ fn a_long_document_is_not_looked_through_for_the_caret() {
     assert!(spent.caret_looks <= spent.full + spent.partial, "{} pieces of text for {} paints", spent.caret_looks, spent.full + spent.partial);
 }
 
-const INK: u32 = 0x20_21_24;
-
 /// Where the caret is in the pixels of an 800 px wide view: left, top, height.
+/// (The text is red on white: only the caret has less red. Between two pixels it shows in both.)
 fn caret_at(px: &[u32]) -> Option<(usize, usize, usize)> {
-    let at: Vec<(usize, usize)> = px.iter().enumerate().filter(|(_, p)| **p & 0xff_ffff == INK).map(|(n, _)| (n % 800, n / 800)).collect();
-    let &(x, y) = at.first()?;
-    assert!(at.iter().all(|p| p.0 == x), "more than a caret: {at:?}");
-    Some((x, y, at.len()))
+    let at: Vec<(usize, usize)> = px.iter().enumerate().filter(|(_, p)| (**p >> 16) & 0xff < 0xf0).map(|(n, _)| (n % 800, n / 800)).collect();
+    let x = at.iter().map(|p| p.0).min()?;
+    let (top, bottom) = (at[0].1, at[at.len() - 1].1);
+    assert!(at.iter().all(|p| p.0 <= x + 1), "more than a caret: {at:?}");
+    Some((x, top, bottom + 1 - top))
 }
 
 /// A list beside a text field, in a frame of the page.
