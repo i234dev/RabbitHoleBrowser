@@ -2212,50 +2212,61 @@ impl Loader {
             return;
         }
         let imports: Vec<_> = sheet.rules.iter().enumerate().filter_map(|(i, rule)| {
-            let Rule::Import { href, modifiers, query, layer, supported: true } = rule else { return None };
+            let Rule::Import { href, modifiers, query, supported: true, .. } = rule else { return None };
             let url = css_import_url(sheet_url, href).filter(|u| self.may_use(u))?;
             let blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
             let request = CssRequest::import(url, source, modifiers.as_deref(), blocking);
-            Some((i, request, query.clone(), layer.clone()))
+            Some((i, request))
         }).collect();
-        if imports.is_empty() {
+        if !sheet.rules.iter().any(|r| matches!(r, Rule::Import { supported: true, .. })) {
             return;
         }
         let to_fetch: Vec<_> = {
             let origin = self.css_origin();
             let caches = self.caches.lock().unwrap();
-            imports.iter().filter(|(_, r, ..)| !caches.css.contains_key(&r.key(&origin)))
-                .map(|(_, r, ..)| r.clone()).collect()
+            imports.iter().filter(|(_, r)| !caches.css.contains_key(&r.key(&origin)))
+                .map(|(_, r)| r.clone()).collect()
         };
         self.fetch_css_into_cache(&to_fetch);
 
         let mut new_rules = Vec::with_capacity(sheet.rules.len());
         let mut import_iter = imports.into_iter().peekable();
         for (i, rule) in Arc::unwrap_or_clone(std::mem::take(&mut sheet.rules)).into_iter().enumerate() {
-            if let Some((_, request, query, layer)) = import_iter.next_if(|(idx, ..)| *idx == i) {
-                let entry = self.caches.lock().unwrap().css.get(&self.css_request_key(&request)).cloned();
-                let text = entry.filter(|s| !s.failed).and_then(|s| s.applicable(quirks, &self.css_origin()));
-                if let Some(text) = text {
-                    let url = request.url;
-                    let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
-                    imported.base_url = Some(url.to_string());
-                    self.resolve_imports(&mut imported, &url, &url, depth + 1, env, request.render_blocking, quirks);
-                    // Preserve the declaring sheet, not just resolved URL
-                    // strings: the source of a referrer is this sheet.
-                    let import_base = imported.base_url.map(String::into_boxed_str);
-                    let mut imported_rules = Arc::unwrap_or_clone(imported.rules);
-                    if let Some(name) = &layer {
-                        let (declaration, rules) = rabbithole_css::import_into_layer(imported_rules, name);
-                        new_rules.push(declaration);
-                        imported_rules = rules;
-                    }
-                    new_rules.push(Rule::Media { query, import_base, rules: imported_rules });
-                }
+            let request = import_iter.next_if(|(idx, _)| *idx == i).map(|(_, request)| request);
+            let Rule::Import { query, layer, supported, .. } = rule else {
+                new_rules.push(rule);
+                continue;
+            };
+            if !supported {
                 continue;
             }
-            if !matches!(rule, Rule::Import { .. }) {
-                new_rules.push(rule);
+            let loaded = request.and_then(|request| {
+                let entry = self.caches.lock().unwrap().css.get(&self.css_request_key(&request)).cloned();
+                let text = entry.filter(|s| !s.failed)?.applicable(quirks, &self.css_origin())?;
+                Some((request, text))
+            });
+            let Some((request, text)) = loaded else {
+                // The layer has its place in the order though the sheet did not load
+                // (CSS Cascade 5, "Importing Style Sheets": `@import`).
+                if let Some(name) = &layer {
+                    new_rules.push(rabbithole_css::import_into_layer(Vec::new(), name).0);
+                }
+                continue;
+            };
+            let url = request.url;
+            let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
+            imported.base_url = Some(url.to_string());
+            self.resolve_imports(&mut imported, &url, &url, depth + 1, env, request.render_blocking, quirks);
+            // Preserve the declaring sheet, not just resolved URL
+            // strings: the source of a referrer is this sheet.
+            let import_base = imported.base_url.map(String::into_boxed_str);
+            let mut imported_rules = Arc::unwrap_or_clone(imported.rules);
+            if let Some(name) = &layer {
+                let (declaration, rules) = rabbithole_css::import_into_layer(imported_rules, name);
+                new_rules.push(declaration);
+                imported_rules = rules;
             }
+            new_rules.push(Rule::Media { query, import_base, rules: imported_rules });
         }
         sheet.rules = Arc::new(new_rules);
     }
@@ -5269,7 +5280,8 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
     }
     let keep = |name: &str| match discovery_group(name) {
         Some(g) => groups.is_none_or(|k| k[g as usize]),
-        None => false,
+        // (It says which image of a `light-dark()` is asked for.)
+        None => name == "color-scheme",
     };
     fn uses_custom_properties(rules: &[Rule], keep: &dyn Fn(&str) -> bool) -> bool {
         rules.iter().any(|r| match r {

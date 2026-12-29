@@ -194,25 +194,37 @@ fn list(comps: &[&[Token]], item: impl Fn(&[&[Token]]) -> bool) -> bool {
     split_commas(comps).iter().all(|i| !i.is_empty() && item(i))
 }
 
-/// `[ <url> | <image-set()> ] [ <number> <number> ]?`, then a keyword.
-fn cursor(comps: &[&[Token]]) -> bool {
-    let items = split_commas(comps);
-    let Some((last, images)) = items.split_last() else { return false };
-    let image = |c: &[Token]| match c {
-        [Token::Function(f), ..] if f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set") => {
+/// An image of `cursor`: a file, never a generated image.
+fn cursor_image(c: &[Token]) -> bool {
+    // (Asked once, before going down into the functions.)
+    super::background::fits_image_depth(c, 0) && cursor_image_value(c)
+}
+
+fn cursor_image_value(c: &[Token]) -> bool {
+    match super::fn_name(c).as_deref() {
+        Some("image-set" | "-webkit-image-set") => {
             !c.iter().any(|t| matches!(t, Token::Function(g) if g.to_ascii_lowercase().ends_with("gradient")))
                 && super::background::is_image(c)
         }
+        // (Both sides, whichever the color scheme takes.)
+        Some("light-dark") => matches!(super::fn_args(c).as_slice(), [light, dark]
+            if [light, dark].iter().all(|side| matches!(side.as_slice(), [image] if cursor_image_value(image)))),
         _ => rabbithole_css::urls::parse_url(c).is_some(),
-    };
+    }
+}
+
+/// `[ <url> | <image-set()> | <light-dark()> ] [ <number> <number> ]?`, then a keyword.
+fn cursor(comps: &[&[Token]]) -> bool {
+    let items = split_commas(comps);
+    let Some((last, images)) = items.split_last() else { return false };
     let number = |c: &[Token]| match c {
         [Token::Number(..)] => true,
         [Token::Function(f), ..] => crate::color_calc::is_math_function(f),
         _ => false,
     };
     images.iter().all(|i| match i.as_slice() {
-        [a] => image(a),
-        [a, x, y] => image(a) && number(x) && number(y),
+        [a] => cursor_image(a),
+        [a, x, y] => cursor_image(a) && number(x) && number(y),
         _ => false,
     }) && matches!(last.as_slice(), [c] if ident(c).is_some_and(|k| {
         // (The prefixed spellings browsers still take.)
@@ -454,6 +466,36 @@ mod tests {
         all("outline-color", false, &["none", "invert"]);
         all("color-scheme", true, &["normal", "light dark", "only light"]);
         all("margin-trim", false, &["inline", "inline-start"]);
+    }
+
+    #[test]
+    fn cursor_images() {
+        all("cursor", true, &[
+            "url(a.png), pointer", "url('a.png' cross-origin(anonymous)) 1 calc(2 + 0), grab", "image-set('a.png' 1x, url(b.png) 2x) 5 6, grab",
+            "light-dark(url(a.png), url(b.png)), pointer", "url(a.png), LIGHT-DARK(url(a.png), url('b.png' referrer-policy(origin))) 3 4, move",
+            "light-dark(image-set('a.png' 1x), url(b.png)) 5 6, grab", "light-dark(light-dark(url(a.png), url(b.png)), url(c.png)), pointer",
+        ]);
+        // (No generated image, on either side; nor two images, or what is no image.)
+        all("cursor", false, &[
+            "linear-gradient(red, blue), pointer", "light-dark(linear-gradient(red, blue), none), pointer", "light-dark(url(a.png), linear-gradient(red, blue)), pointer",
+            "light-dark(radial-gradient(red, blue), url(a.png)), pointer", "light-dark(image-set(linear-gradient(red, blue) 1x), url(a.png)), pointer",
+            "light-dark(url(a.png)), pointer", "light-dark(url(a.png), url(b.png), url(c.png)), pointer", "light-dark(url(a.png) 1 2, url(b.png)), pointer",
+            "light-dark(url(a.png), none), pointer", "light-dark(red, blue), pointer", "light-dark(url(a.png), url(b.png))  1, pointer",
+            "cross-fade(url(a.png), url(b.png)), pointer", "image(url(a.png)), pointer", "paint(a), pointer", "bogus(url(a.png)), pointer",
+            "url('a.png' other(x)), pointer",
+        ]);
+    }
+
+    #[test]
+    fn nested_cursor_images_have_a_depth_limit() {
+        // Each wrapper contributes one level. The unquoted URLs are single tokens.
+        let nested = |levels: usize| format!("{}url(a.png){}, pointer", "light-dark(".repeat(levels), ", url(b.png))".repeat(levels));
+        all("cursor", true, &[&nested(1), &nested(63), &nested(64)]);
+        all("cursor", false, &[&nested(65), &nested(1000)]);
+        // Refused before any of it is gone into: a small stack is enough.
+        let tokens = rabbithole_css::Tokenizer::tokenize(&nested(100_000));
+        let valid = std::thread::Builder::new().stack_size(256 << 10).spawn(move || valid("cursor", &tokens)).unwrap().join().unwrap();
+        assert_eq!(valid, Some(false));
     }
 
     #[test]

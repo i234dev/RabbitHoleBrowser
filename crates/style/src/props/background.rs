@@ -337,7 +337,7 @@ fn gradient_position(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length,
 
 /// Bound nested functions *before* recursing, including functions that
 /// may first be parsed as colors in a cross-fade. Short values skip the scan.
-fn fits_image_depth(c: &[Token], mut depth: usize) -> bool {
+pub(super) fn fits_image_depth(c: &[Token], mut depth: usize) -> bool {
     const MAX_DEPTH: usize = 64;
     if c.len() + depth <= MAX_DEPTH {
         return true;

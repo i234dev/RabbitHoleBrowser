@@ -78,6 +78,7 @@ fn serve() -> (String, Server) {
                 Some("css") if path == "/parent.css" => ("text/css", "@import url('nested.css' referrer-policy(unsafe-url));".to_string()),
                 Some("css") if path == "/top.css" => ("text/css", "@import 'sub/inner.css' layer(p);".into()),
                 Some("css") if path == "/sub/inner.css" => ("text/css", "@media screen { #t { background-image: url('a.svg' referrer-policy(unsafe-url)) } }".into()),
+                Some("css") if path == "/broken.css" => ("text/css", "@import '/none.txt' layer(in); #t { margin-left: 1px }".into()),
                 Some("woff") => ("font/woff", "fixture".to_string()),
                 Some("css") => ("text/css", "#a{margin-left:5px}".to_string()),
                 Some("svg") => ("image/svg+xml", SVG.to_string()),
@@ -323,6 +324,61 @@ fn import_modifiers_gate_both_style_and_access_to_the_rules() {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].path, "/a.css");
         if mode == MODIFIERS[3] { assert!(hits[0].referer.is_none()); }
+    }
+}
+
+#[test]
+fn an_import_that_does_not_load_still_makes_its_layer() {
+    let (own, _own_server) = serve();
+    let (other, _other_server) = serve();
+    // A port nobody listens on.
+    let closed = format!("http://{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let color = |style: &str| {
+        let html = format!("<!doctype html><style>{style}</style><div id=t>text</div><div id=a></div>");
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.scripting = true;
+        engine.loader.load_scripts = true;
+        let mut page = engine.load_html(&html, Url::parse_absolute(&format!("{own}/page.html")).unwrap(), VIEW);
+        engine.settle_for_snapshot(&mut page, Duration::from_millis(200));
+        engine.eval_in_page(&mut page, "getComputedStyle(document.getElementById('t')).color + '/' + getComputedStyle(document.getElementById('a')).marginLeft")
+    };
+    const GREEN: &str = "rgb(0, 128, 0)/0px";
+    for import in [
+        format!("url('{closed}/a.css')"),
+        format!("url('a.css'{})", MODIFIERS[2]),
+        format!("url('{other}/deny/a.css'{})", MODIFIERS[0]),
+        "'none.txt'".to_string(),
+        "''".to_string(),
+    ] {
+        // Layer x comes first, so y wins.
+        let got = color(&format!("@import {import} layer(x); @layer y {{ #t {{ color: green }} }} @layer x {{ #t {{ color: red }} }}"));
+        assert!(got.contains(GREEN), "{import}: {got}");
+        // Its other conditions decide as for a sheet that loads: here x is not made, and comes last.
+        let got = color(&format!("@import {import} layer(x) supports(foo: bar); @layer y {{ #t {{ color: red }} }} @layer x {{ #t {{ color: green }} }}"));
+        assert!(got.contains(GREEN), "{import} without support: {got}");
+        // One without a name is nobody else's, and one without a layer makes none.
+        let got = color(&format!("@import {import} layer; @import {import}; @layer y {{ #t {{ color: red }} }} @layer x {{ #t {{ color: green }} }}"));
+        assert!(got.contains(GREEN), "{import} without a name: {got}");
+    }
+    // One in a sheet that loads, in a layer: `out.in` comes before `out.last`.
+    let got = color("@import 'broken.css' layer(out); @layer out { @layer last { #t { color: green } } @layer in { #t { color: red } } }");
+    assert!(got.contains(GREEN), "nested: {got}");
+}
+
+#[test]
+fn a_cursor_loads_the_image_of_the_color_scheme() {
+    for (scheme, path) in [("light", "/a.svg"), ("dark", "/b.svg")] {
+        for value in [
+            "light-dark(url('a.svg'), url('b.svg')) 2 3, pointer",
+            "light-dark(image-set(url('a.svg') 1x), url('b.svg' referrer-policy(no-referrer))) 2 3, pointer",
+        ] {
+            let (origin, hits) = serve();
+            let (engine, mut page) = open(&origin, &format!("#t {{ color-scheme: {scheme}; cursor: {value} }}"));
+            let got = engine.eval_in_page(&mut page, "getComputedStyle(document.getElementById('t')).cursor");
+            assert!(got.contains(path) && got.contains(" 2 3, pointer"), "{scheme}: {value}: {got}");
+            let hits = hits.rows.lock().unwrap();
+            assert!(hits.len() == 1 && hits[0].path == path, "{scheme}: {value}: {hits:?}");
+        }
     }
 }
 
