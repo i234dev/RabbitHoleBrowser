@@ -210,6 +210,14 @@ pub(crate) fn debug_release_requested() -> bool {
 #[cfg(target_os = "android")]
 const GC_MAX_OBJECTS: usize = 150_000;
 
+/// Android: most growth allowed on top of the usual between collections that
+/// crowd (see `rabbithole_js::realm::set_gc_headroom_max`): a 256th of the
+/// phone's memory, 32 MB at most; none when it cannot be read.
+#[cfg(any(target_os = "android", test))]
+fn gc_headroom_max(ram_kb: Option<u64>) -> isize {
+    (ram_kb.unwrap_or(0) as isize * 1024 / 256).min(32 << 20)
+}
+
 /// Android: script threads use the size-class allocator unless
 /// `debug.rabbithole.jspool` is 0 (system allocator, for comparison).
 #[cfg(target_os = "android")]
@@ -221,8 +229,9 @@ pub fn choose_allocator() {
     }
     // Collect script garbage sooner than on desktop.
     rabbithole_js::realm::set_gc_growth_divisor(4);
-    // Nor let a busy page keep more garbage between two collections.
-    rabbithole_js::realm::set_gc_headroom_max(0);
+    // What a busy page may allocate on top while collections crowd, by the
+    // memory of the phone.
+    rabbithole_js::realm::set_gc_headroom_max(gc_headroom_max(total_ram_kb()));
     // Bound the garbage a busy page can pile up between cycles: the object
     // table (96 bytes a slot) keeps its size after a collection.
     rabbithole_js::realm::set_gc_max_objects(GC_MAX_OBJECTS);
@@ -245,6 +254,13 @@ pub fn choose_allocator() {
 #[cfg(test)]
 mod tests {
     use super::sane_mallinfo;
+
+    #[test]
+    fn collections_get_room_by_the_memory_of_the_phone() {
+        let mb = |kb: u64| super::gc_headroom_max(Some(kb)) >> 20;
+        assert_eq!((mb(3_768_036), mb(5_800_000), mb(16_000_000)), (14, 22, 32));
+        assert_eq!(super::gc_headroom_max(None), 0);
+    }
 
     #[test]
     fn wrapped_allocator_counters_read_as_zero() {
