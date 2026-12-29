@@ -1135,6 +1135,8 @@ impl Worker {
             self.send_session_changes();
             let t3 = Instant::now();
             self.flush();
+            // Pages of frames that went are parked as well.
+            self.teardown_more |= rabbithole_js::heap::teardown_pending();
             if self.teardown_more {
                 // A teardown older than this takes bigger slices.
                 let old = self.post_navigation_due.is_some_and(|t| t.elapsed() > TEARDOWN_ESCALATE_AFTER);
@@ -1276,7 +1278,9 @@ impl Worker {
     fn teardown_slice(&mut self, step: Duration) {
         // Only what the teardown frees is quarantined: the new page's own
         // garbage stays reusable, so it does not spread over fresh chunks.
-        rabbithole_js::alloc::quarantine_frees(true);
+        // (Without a navigation no reclaim follows to take it: a removed
+        // frame's memory is for the page to use again.)
+        rabbithole_js::alloc::quarantine_frees(self.post_navigation_due.is_some());
         self.teardown_more = rabbithole_js::heap::teardown_step(Instant::now() + step);
         rabbithole_js::alloc::quarantine_frees(false);
         if !self.teardown_more {
