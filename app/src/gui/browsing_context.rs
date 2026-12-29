@@ -362,7 +362,9 @@ impl RendererWindowHost {
     }
 }
 impl WindowHost for RendererWindowHost {
-    fn open(&self,request:WindowOpenRequest)->Option<u64>{
+    fn open(&self,mut request:WindowOpenRequest)->Option<u64>{
+        // The window opens, or is found, but does not go there.
+        if request.url.as_ref().is_some_and(super::shows_data){request.url=None;}
         let mut s=self.registry.state.lock().unwrap();
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         if !self.valid(&s,request.source){return None;}
@@ -450,6 +452,8 @@ impl WindowHost for RendererWindowHost {
             (self.registry.sink)(self.tab,self.epoch,FromContent::OpenTab(asked));
             return true;
         }
+        // (Nothing happens, and the page is not told why.)
+        if super::shows_data(&url){return BrowsingContexts::related(&s,source,target);}
         BrowsingContexts::navigate_locked(&mut s,source,target,url,replace,false,None)}
     fn focus(&self,source:u64,target:u64)->bool{
         let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target){return false;}let asker=s.records.get(&source).and_then(|r|r.owner).map(|(tab,_)|tab);let r=s.records.get_mut(&target).unwrap();r.focus_when_attached=true;r.focus_asked_by=asker;if r.focus_notified{return true;}let owner=r.owner.filter(|_|r.ready);r.focus_notified=owner.is_some();owner};
@@ -748,6 +752,17 @@ mod tests {
         assert!(registry.acknowledge(child,9,1,ticket)&&registry.prepare_blank(child,9,1,ticket));
         let info=registry.info(child).unwrap();
         assert_eq!((info.origin.as_str(),info.policy.csp.len()),(own,2));
+    }
+    #[test]
+    fn a_window_opened_with_a_data_address_stays_blank(){
+        let registry=registry();let page=parent(&registry);let host=page.context().host;let own="https://one.example.test";
+        for (address,goes) in [("data:text/html,x",false),("data:,x",false),("data:image/svg+xml;base64,PHN2Zy8+",false),("data:application/octet-stream,x",true),("data:text/CSV;charset=utf-8,a%2Cb",true)]{
+            let child=pressed(&registry,&host).open(WindowOpenRequest{url:Some(url(address)),..request(page.id,own,"")}).unwrap();
+            let waiting=||registry.state.lock().unwrap().records[&child].queued.len();
+            assert_eq!(waiting(),goes as usize,"{address}");
+            assert!(host.navigate(page.id,child,url(address),false));
+            assert_eq!(waiting(),2*goes as usize,"{address}");
+        }
     }
     #[test]
     fn a_sandbox_goes_to_the_window_it_opens_unless_it_lets_it_out(){
