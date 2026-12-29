@@ -341,6 +341,11 @@ pub enum EventDetail {
     Wheel { x: f32, y: f32, dx: f32, dy: f32, ctrl: bool, shift: bool, alt: bool, meta: bool },
     Key { key: String, code: String, ctrl: bool, shift: bool, alt: bool, meta: bool, repeat: bool },
     Input { data: Option<String>, input_type: String, is_composing: bool, target_range: Option<(rabbithole_dom::BoundaryPoint, rabbithole_dom::BoundaryPoint)> },
+    /// A key of an on-screen keyboard that writes text itself: the page is
+    /// not told which one (`Unidentified`, 229).
+    ImeKey { composing: bool },
+    /// `composition*`.
+    Composition { data: String },
     Focus { related: Option<NodeId> },
     /// `scrollsnapchange` / `scrollsnapchanging` (SnapEvent).
     Snap { block: Option<NodeId>, inline: Option<NodeId> },

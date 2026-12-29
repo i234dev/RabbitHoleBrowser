@@ -624,6 +624,8 @@ pub trait HostEnv {
     }
     fn focus_node(&mut self, node: Option<NodeId>);
     fn focused_context(&self, _frame: Option<u64>) -> Option<u64> { None }
+    /// The focus leaves `node`: the word composed there, if any.
+    fn take_composition(&mut self, _node: NodeId) -> Option<String> { None }
     fn local_focused_node(&mut self) -> Option<NodeId> {
         self.focused_node(None).flatten()
     }

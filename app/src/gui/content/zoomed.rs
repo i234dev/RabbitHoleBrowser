@@ -225,6 +225,9 @@ impl Worker {
         if let Some(e) = &self.edit {
             (e.buf.caret, e.buf.selection()).hash(&mut h);
         }
+        if let Some((_, r)) = self.engine.text_caret(page).filter(|_| self.edit.is_none()) {
+            rects.push(r);
+        }
         if !self.find.query.is_empty() {
             self.find.current.hash(&mut h);
             rects.extend(&self.find.matches);

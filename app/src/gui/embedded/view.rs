@@ -35,6 +35,9 @@ pub(super) struct Display {
     /// Boxes that show the page for want of a picture, and who owns each: the
     /// token its pixels have, and the owner's.
     empty: Vec<(u8, u8)>,
+    /// Frames scrolled out of the window, or without a picture for now. They
+    /// keep the keyboard.
+    away: Vec<Route>,
     /// An exposed marker of the player just leaving fullscreen, awaiting
     /// its own smaller picture. Ordinary hit tests still pass through it.
     gap: Option<Placement>,
@@ -202,6 +205,15 @@ impl Display {
         self.valid.then(|| self.layer(route).is_some_and(|p| p.interactive))
     }
 
+    #[cfg(test)]
+    pub(super) fn put_away(&mut self, route: Route) {
+        self.away.push(route);
+    }
+
+    pub(super) fn is_away(&self, route: Route) -> bool {
+        self.valid && self.away.contains(&route)
+    }
+
     pub(super) fn layer(&self, route: Route) -> Option<Placement> {
         if !self.valid { return None; }
         self.layers.iter().find(|p| p.route == route).copied()
@@ -363,6 +375,13 @@ impl Owner<'_> {
     }
 }
 
+impl Node {
+    /// Could it be written in, were it in the window?
+    fn takes_keys(&self) -> bool {
+        self.shown() && self.spec.interactive && !self.spec.warped && self.document.as_ref().is_some_and(|d| d.url.is_some())
+    }
+}
+
 impl Tree {
     pub(in crate::gui) fn present(&mut self, root: &Frame, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) {
         let exiting = self.exiting_frame();
@@ -377,6 +396,7 @@ impl Tree {
         display.layers.clear();
         display.holes.clear();
         display.empty.clear();
+        display.away.clear();
         display.gap = None;
         display.area = area;
         display.scale = scale;
@@ -387,7 +407,15 @@ impl Tree {
         // buffer also prevents overlapping siblings from claiming pixels
         // that have already been replaced by another document.
         for (index, node) in self.nodes.iter().enumerate() {
-            if node.spec.clip.is_empty() { continue; }
+            if node.spec.clip.is_empty() {
+                // Its owner clips it, or leaves out what is below a window
+                // that the on-screen keyboard made short.
+                let window = (area.w / scale, area.h / scale);
+                let document = node.document.as_ref().is_some_and(|d| d.url.is_some());
+                let out = |scroll| Tree::distance(node, scroll, window) > 0.0;
+                if document && !node.spec.warped && (out(display.scroll) || out(root.scroll)) { display.away.extend(node.route()); }
+                continue;
+            }
             // The document and its picture for the box it has now.
             let ready = node.document.as_ref().and_then(|doc| Some((doc, doc.frame.as_ref()?)))
                 .filter(|(doc, frame)| (frame.scale - doc.view.scale).abs() < 0.001 && (doc.owner_scale - scale).abs() < 0.001);
@@ -395,7 +423,10 @@ impl Tree {
                 // A frame is placed by moving it from its owner's corner. Inside a
                 // rotated, scaled or skewed owner that would draw it, and give it
                 // the pointer, where it is not: it shows and takes nothing.
-                let Some(layer) = display.layer(node.owner).filter(|p| p.warp.is_none()) else { continue };
+                let Some(layer) = display.layer(node.owner).filter(|p| p.warp.is_none()) else {
+                    if display.away.contains(&node.owner) && node.takes_keys() { display.away.extend(node.route()); }
+                    continue;
+                };
                 layer
             } else {
                 Placement {
@@ -415,7 +446,10 @@ impl Tree {
             let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor,
                 parent.origin, parent.scroll, parent.clip, scale, baked_at);
             let clip = clip.intersect(&area);
-            if clip.is_empty() { continue; }
+            if clip.is_empty() {
+                if parent.interactive && node.takes_keys() { display.away.extend(node.route()); }
+                continue;
+            }
 
             // The matte, if any, says how the owner combined the frame with its own layers.
             let matte = owner_frame.mattes.iter().find(|m| m.id == node.spec.id);
@@ -424,6 +458,8 @@ impl Tree {
             let corner = (x.round() as i32, y.round() as i32);
             let patch = owner_frame.unders.iter().find(|u| u.id == node.spec.id).filter(|_| warp.is_none() && !node.spec.warped);
             let Some((doc, frame)) = ready else {
+                // (A new picture is due: the keyboard waits for it.)
+                if parent.interactive && node.takes_keys() { display.away.extend(node.route()); }
                 // The owner shows through a box that has no picture. If the
                 // player is resizing, retain the identity of its marker too.
                 let gap = node.document.as_ref().filter(|d| {
@@ -514,6 +550,10 @@ impl Tree {
                 (Some(matte), Some(_)) => display.surface.put_warped(dst, scratch, target, (x, y), clip, marker, parent.token, token, matte),
                 _ => display.surface.put_composed(dst, scratch, target, (x, y), clip, marker, parent.token, token, matte, record),
             };
+            if !owned && (root.scroll.0 - scroll.0).abs().max((root.scroll.1 - scroll.1).abs()) > 0.01 && parent.interactive && node.takes_keys() {
+                // Not covered: the page's picture is of before a scroll.
+                display.away.push(route);
+            }
             if composed {
                 display.layers.push(Placement {
                     route, origin: (x, y), clip,

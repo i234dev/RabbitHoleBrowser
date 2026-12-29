@@ -2945,6 +2945,8 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.frames.borrow().focused_context(frame.unwrap_or(self.page.frame_id))
     }
 
+    fn take_composition(&mut self, node: NodeId) -> Option<String> { self.page.take_composition(node) }
+
     fn local_focused_node(&mut self) -> Option<NodeId> {
         self.engine.frames.borrow().local_focused_node(self.page.frame_id)
             .filter(|&node| self.page.doc.is_connected(node))

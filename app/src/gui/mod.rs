@@ -21,6 +21,8 @@ mod embedded;
 mod frame_surface;
 mod form_state;
 mod field_menu;
+#[cfg(any(test, target_os = "android"))]
+mod ime;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
@@ -421,6 +423,9 @@ pub struct App {
     pub(crate) last_click: Option<(Instant, PhysicalPosition<f64>)>,
     /// Where the next page context menu opens (physical px).
     pub(crate) context_pos: (f32, f32),
+    /// The on-screen keyboard and the field it writes in.
+    #[cfg(any(test, target_os = "android"))]
+    ime: ime::Ime,
     #[cfg(not(target_os = "android"))]
     pub(crate) clipboard: Option<arboard::Clipboard>,
     /// No system clipboard on Android yet: copy and paste stay in the app.
@@ -711,6 +716,8 @@ impl App {
             mouse_down: None,
             last_click: None,
             context_pos: (0.0, 0.0),
+            #[cfg(any(test, target_os = "android"))]
+            ime: Default::default(),
             clipboard: None,
             #[cfg(target_os = "android")]
             touch: android::TouchState::default(),
@@ -3424,6 +3431,7 @@ impl App {
                     self.request_redraw();
                 }
             }
+            FromContent::TextField(field) => self.tabs[idx].text_field = field,
             FromContent::State(mut s) => {
                 if !self.viewport_meta {
                     s.leave_zoom();

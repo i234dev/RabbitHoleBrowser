@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::field_menu::{FieldEdit, FieldMenu};
+use rabbithole_engine::ime::{Capitals, EnterKey, ImeEdit, TextInput, TextKind};
 use rabbithole_engine::gfx::{Color, Image, Rect};
 use rabbithole_engine::layout::paint::{filter_in_range, LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
@@ -47,7 +48,7 @@ use rabbithole_engine::{SavedControl, SavedState};
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::autocookies::{ConsentMode, ConsentPolicy, ConsentEvent, SiteRule};
 use crate::gui::browsing_context::BlankOrigin;
-use crate::gui::content::{Backdrop, ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
+use crate::gui::content::{Backdrop, ContentSettings, DomRow, FieldText, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
 #[cfg(any(test, target_os = "android"))]
@@ -166,6 +167,78 @@ impl Encode for FieldMenu {
 impl Decode for FieldMenu {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(FieldMenu { cut: bool::decode(r)?, copy: bool::decode(r)?, paste: bool::decode(r)?, select_all: bool::decode(r)? })
+    }
+}
+
+/// Enums without data: a tag each, in the order given.
+macro_rules! tags {
+    ($name:ident: $($variant:ident),+) => {
+        impl Encode for $name {
+            fn encode(&self, w: &mut Writer) {
+                const ALL: &[$name] = &[$($name::$variant),+];
+                w.tag(ALL.iter().position(|v| v == self).unwrap_or(0) as u32);
+            }
+        }
+        impl Decode for $name {
+            fn decode(r: &mut Reader) -> Result<Self, WireError> {
+                const ALL: &[$name] = &[$($name::$variant),+];
+                let tag = r.tag()?;
+                ALL.get(tag as usize).copied().ok_or(WireError::Tag(stringify!($name), tag))
+            }
+        }
+    };
+}
+tags!(TextKind: Text, Password, Email, Url, Phone, Number, Decimal, Search, NoKeyboard);
+tags!(EnterKey: NewLine, Done, Go, Next, Previous, Search, Send);
+tags!(Capitals: Off, Sentences, Words, Characters);
+
+impl Encode for ImeEdit {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            ImeEdit::Compose { text, caret } => { w.tag(0); text.encode(w); caret.encode(w); }
+            ImeEdit::Commit { text, caret } => { w.tag(1); text.encode(w); caret.encode(w); }
+            ImeEdit::Finish => w.tag(2),
+            ImeEdit::Recompose { start, end } => { w.tag(3); start.encode(w); end.encode(w); }
+            ImeEdit::Delete { before, after } => { w.tag(4); before.encode(w); after.encode(w); }
+            ImeEdit::Select { start, end } => { w.tag(5); start.encode(w); end.encode(w); }
+            ImeEdit::NextField => w.tag(6),
+        }
+    }
+}
+impl Decode for ImeEdit {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.tag()? {
+            0 => ImeEdit::Compose { text: String::decode(r)?, caret: i32::decode(r)? },
+            1 => ImeEdit::Commit { text: String::decode(r)?, caret: i32::decode(r)? },
+            2 => ImeEdit::Finish,
+            3 => ImeEdit::Recompose { start: i32::decode(r)?, end: i32::decode(r)? },
+            4 => ImeEdit::Delete { before: u32::decode(r)?, after: u32::decode(r)? },
+            5 => ImeEdit::Select { start: i32::decode(r)?, end: i32::decode(r)? },
+            6 => ImeEdit::NextField,
+            t => return Err(WireError::Tag("ImeEdit", t)),
+        })
+    }
+}
+
+impl Encode for FieldText {
+    fn encode(&self, w: &mut Writer) {
+        let i = &self.input;
+        self.field.encode(w); self.session.encode(w); self.n.encode(w);
+        i.kind.encode(w); i.multiline.encode(w); i.enter.encode(w); i.capitals.encode(w); i.correct.encode(w); i.suggest.encode(w); i.readonly.encode(w);
+        i.before.encode(w); i.selected.encode(w); i.after.encode(w); i.whole.0.encode(w); i.whole.1.encode(w); i.composing.encode(w);
+    }
+}
+impl Decode for FieldText {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(FieldText {
+            field: u64::decode(r)?, session: u64::decode(r)?, n: u32::decode(r)?,
+            input: TextInput {
+                kind: TextKind::decode(r)?, multiline: bool::decode(r)?, enter: EnterKey::decode(r)?, capitals: Capitals::decode(r)?,
+                correct: bool::decode(r)?, suggest: bool::decode(r)?, readonly: bool::decode(r)?,
+                before: String::decode(r)?, selected: String::decode(r)?, after: String::decode(r)?,
+                whole: (bool::decode(r)?, bool::decode(r)?), composing: bool::decode(r)?,
+            },
+        })
     }
 }
 
@@ -1737,6 +1810,7 @@ impl Encode for ToContent {
             ToContent::FindClose => w.tag(22),
             ToContent::SelectOption { node, index } => { w.tag(23); node.encode(w); index.encode(w); }
             ToContent::CopySelection => w.tag(24),
+            ToContent::Ime { field, session, n, edit } => { w.tag(60); field.encode(w); session.encode(w); n.encode(w); edit.encode(w); }
             ToContent::EditField(edit) => {
                 w.tag(59);
                 match edit {
@@ -1871,6 +1945,7 @@ impl Decode for ToContent {
             22 => ToContent::FindClose,
             23 => ToContent::SelectOption { node: usize::decode(r)?, index: usize::decode(r)? },
             24 => ToContent::CopySelection,
+            60 => ToContent::Ime { field: u64::decode(r)?, session: u64::decode(r)?, n: u32::decode(r)?, edit: ImeEdit::decode(r)? },
             59 => ToContent::EditField(match r.tag()? {
                 0 => FieldEdit::Cut,
                 1 => FieldEdit::Copy,
@@ -1982,6 +2057,7 @@ impl Encode for FromContent {
             FromContent::History(n) => { w.tag(21); n.encode(w); }
             FromContent::ContextMenu { link, image, has_selection, field } => { w.tag(22); link.encode(w); image.encode(w); has_selection.encode(w); field.encode(w); }
             FromContent::SelectDropdown { node, options, rect } => { w.tag(23); node.encode(w); options.encode(w); rect.encode(w); }
+            FromContent::TextField(field) => { w.tag(49); field.as_deref().cloned().encode(w); }
             FromContent::Clipboard(text) => { w.tag(24); text.encode(w); }
             FromContent::Status(text) => { w.tag(25); text.encode(w); }
             FromContent::FindResult { count, current } => { w.tag(26); count.encode(w); current.encode(w); }
@@ -2079,6 +2155,7 @@ impl FromContent {
             21 => FromContent::History(isize::decode(r)?),
             22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)?, field: Decode::decode(r)? },
             23 => FromContent::SelectDropdown { node: usize::decode(r)?, options: Vec::decode(r)?, rect: Rect::decode(r)? },
+            49 => FromContent::TextField(Option::<FieldText>::decode(r)?.map(Box::new)),
             24 => FromContent::Clipboard(String::decode(r)?),
             25 => FromContent::Status(String::decode(r)?),
             26 => FromContent::FindResult { count: usize::decode(r)?, current: usize::decode(r)? },
@@ -2172,7 +2249,7 @@ mod tests {
             T::Resize(_) => 9, T::SetActive(_) => 10, T::Scroll { .. } => 11, T::PointerMove { .. } => 12,
             T::PointerLeave { .. } => 13, T::PointerDown { .. } => 14, T::PointerUp { .. } => 15, T::Wheel { .. } => 16,
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
-            T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Eval(_) => 25,
+            T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Ime { .. } => 60, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::RestoreForm { .. } => 58, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
@@ -2212,7 +2289,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
-            F::FormState(_) => 48,
+            F::FormState(_) => 48, F::TextField(_) => 49,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) | F::NetworkAccess(_) => unreachable!("not a protocol variant"),
         }
@@ -2298,6 +2375,7 @@ mod tests {
             T::Theme(true),
             T::RestoreForm { url: url("https://a.test/form"), controls: saved_controls() },
             T::EditField(FieldEdit::Paste("ñ".into())),
+            T::Ime { field: 3, session: 4, n: 5, edit: ImeEdit::Recompose { start: -4, end: 0 } },
         ]
     }
 
@@ -2451,6 +2529,7 @@ mod tests {
             F::VisualTo { x: 12.5, y: 300.0 },
             F::LoadSeen(3),
             F::FormState(saved_controls()),
+            F::TextField(Some(Box::new(FieldText { field: 1, session: 2, n: 3, input: TextInput { kind: TextKind::Search, enter: EnterKey::Send, capitals: Capitals::Words, before: "ñ".into(), whole: (true, false), composing: true, ..Default::default() } }))),
         ]
     }
 
@@ -2676,9 +2755,9 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59, 60]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49]).collect::<Vec<_>>());
     }
 
     #[test]

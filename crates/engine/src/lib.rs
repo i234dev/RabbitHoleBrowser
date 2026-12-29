@@ -18,6 +18,7 @@ pub mod diff;
 mod editing;
 mod control_input;
 pub mod field_menu;
+pub mod ime;
 mod permissions_policy;
 pub mod forms;
 mod form_state;

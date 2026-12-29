@@ -33,6 +33,10 @@ pub struct MenuField {
 }
 
 impl MenuField {
+    pub(crate) fn of(page: &Page, node: NodeId) -> MenuField {
+        MenuField { document: page.doc.weak_identity(), node }
+    }
+
     pub fn is(&self, other: &MenuField) -> bool {
         self.node == other.node && self.document.ptr_eq(&other.document)
     }
@@ -45,7 +49,7 @@ impl Page {
         self.takes_text(node).then_some(node)
     }
 
-    fn takes_text(&self, node: NodeId) -> bool {
+    pub(crate) fn takes_text(&self, node: NodeId) -> bool {
         matches!(self.doc.tag(node), Some("input" | "textarea")) && is_text_entry(&self.doc, node)
             && !self.doc.form_control_disabled(node) && !self.doc.is_inert(node)
     }

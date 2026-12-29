@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::field_menu::{FieldEdit, FieldMenu, MenuField};
+use rabbithole_engine::ime::ImeEdit;
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
@@ -28,7 +29,7 @@ use super::tiled_layers;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 use rabbithole_engine::{UnderCanvas, UnderItems, UnderRun};
-use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
+use super::{now_ms, ContentConfig, ContentSettings, DomRow, FieldText, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
 use crate::gui::loader::{self, DownloadPrefs, LoadJob, LoadOutcome, LoadResult};
@@ -203,6 +204,7 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::Key(_)
             | ToContent::Text(_)
             | ToContent::EditField(_)
+            | ToContent::Ime { .. }
     )
 }
 /// Pointer travel (device px) that turns a press into a drag.
@@ -711,6 +713,11 @@ struct Worker {
     blocked_buttons: Vec<(NodeId, Rect)>,
     /// The field whose menu the UI shows.
     menu_field: Option<MenuField>,
+    /// The field the on-screen keyboard was told of, and what of it.
+    text_field: Option<(MenuField, Box<FieldText>)>,
+    text_fields: u64,
+    /// The last edit it sent: its session and number.
+    ime_seen: (u64, u32),
     painted: Option<Painted>,
     last_sent: Option<LastSent>,
     /// Set with `last_sent` when that frame showed the page alone (no highlight, caret or
@@ -931,6 +938,9 @@ impl Worker {
             frame_seq: 0,
             blocked_buttons: Vec::new(),
             menu_field: None,
+            text_field: None,
+            text_fields: 0,
+            ime_seen: (0, 0),
             painted: None,
             last_sent: None,
             shown_from: None,
@@ -1091,7 +1101,7 @@ impl Worker {
                     #[cfg(test)]
                     Inbox::Ui(ToContent::TestIdle { reply, timers }) => self.idle_waiters.push((reply, timers)),
                     Inbox::Ui(msg) => {
-                        if matches!(msg, ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Touch { .. }) {
+                        if matches!(msg, ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Ime { .. } | ToContent::Touch { .. }) {
                             self.forms.input = true;
                         }
                         if is_user_input(&msg) {
@@ -1643,6 +1653,7 @@ impl Worker {
             self.sent_state = state;
             self.send(FromContent::State(state));
         }
+        self.report_text_field();
         let fav = favicon.as_ref().map(|f| Arc::as_ptr(f) as usize).unwrap_or(0);
         if fav != self.sent_favicon {
             self.sent_favicon = fav;
@@ -1722,7 +1733,7 @@ impl Worker {
         if matches!(msg, ToContent::Scroll { .. } | ToContent::PointerMove { .. } | ToContent::PointerLeave { .. } | ToContent::PointerDown { .. }
             | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Touch { .. }
             | ToContent::TouchPointerCancel { .. } | ToContent::Key(_) | ToContent::Text(_)
-            | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Resize(_) | ToContent::SetActive(_)
+            | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::EditField(_) | ToContent::Ime { .. } | ToContent::Resize(_) | ToContent::SetActive(_)
             | ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::TraverseSameDocument(_) | ToContent::Eval(_)) {
             self.quiet_paints = 0;
             if let Some(page) = self.page.as_mut() { page.anim.throttle_ms = 0.0; }
@@ -1943,6 +1954,11 @@ impl Worker {
                 self.dispatch_to(node, "change", plain_init(false));
             }
             ToContent::EditField(edit) => self.field_edit(edit),
+            ToContent::Ime { field, session, n, edit } => {
+                self.ime_seen = (session, n);
+                // (Meant for a field that lost the focus since: for nobody.)
+                if self.text_field.as_ref().is_some_and(|(_, known)| known.field == field) { self.ime_edit(&edit); }
+            }
             ToContent::CopySelection => {
                 let serial = self.engine.clipboard_serial();
                 let mods = Modifiers { ctrl: true, ..Default::default() };
@@ -2945,6 +2961,10 @@ impl Worker {
         #[cfg(target_os = "android")]
         if let Some(node) = field.filter(|&n| self.edit.as_ref().is_some_and(|e| e.node == n)) {
             self.reveal_edit_after_resize(node);
+        } else if self.edit.is_none() && self.active && keyboard_shrink(before, view) {
+            // An editable element or a field in a frame: its caret, if it was in view.
+            let caret = self.page.as_ref().and_then(|p| self.engine.text_caret(p));
+            if caret.is_some_and(|(_, c)| c.y >= self.scroll.1 && c.y < self.scroll.1 + before.viewport.height) { self.reveal_caret(); }
         }
         if !self.find.query.is_empty() {
             self.refresh_find(false);
@@ -3271,7 +3291,7 @@ impl Worker {
         let Some(page) = self.page.as_mut() else { return Self::follow_refused(self.tab_id, 99) };
         let same_view = self.scroll == fol.scroll && (self.view.scale - fol.scale).abs() < 1e-4 && (self.view.width, self.view.height) == (fol.size.0, fol.size.1)
             && self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty();
-        if !same_view || Self::ring_node(self.focus, None, page).is_some() {
+        if !same_view || Self::ring_node(self.focus, None, page).is_some() || self.engine.text_caret(page).is_some() {
             return Self::follow_refused(self.tab_id, 2);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -3344,6 +3364,7 @@ impl Worker {
             return false;
         }
         let Some(page) = self.page.as_mut() else { return false };
+        if self.engine.text_caret(page).is_some() { return false; }
         let Some(was) = self.shown_from.as_mut() else { return false };
         let vp = self.view.viewport;
         if was.size != (self.view.width, self.view.height) || was.viewport != (vp.width, vp.height) || was.scale != self.view.scale
@@ -3805,7 +3826,7 @@ impl Worker {
         // highlights, rings and carets are layers with a plan; without one,
         // only an idle overlay set leaves the pixels alone).
         let overlays_idle = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
-            && Self::ring_node(self.focus, None, page).is_none();
+            && Self::ring_node(self.focus, None, page).is_none() && self.engine.text_caret(page).is_none();
         // The base goes out as tiles, not composited into a canvas: nothing
         // below draws over them, and a backdrop layer takes only its own rows from them.
         // Android merges the rows of content above sticky boxes into the base's pixels, which
@@ -4784,6 +4805,9 @@ impl Worker {
         };
         add(self.inspect, self.inspect.and_then(|n| page.rect_of(n)));
         add(self.edit.as_ref().map(|e| e.node), self.edit.as_ref().and_then(|e| page.rect_of(e.node)));
+        if self.edit.is_none() {
+            if let Some((node, caret)) = self.engine.text_caret(page) { add(Some(node), Some(caret)); }
+        }
         let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page);
         add(ring, ring.and_then(|n| page.rect_of(n)));
         if !self.find.query.is_empty() {
@@ -4855,6 +4879,12 @@ impl Worker {
         if let Some(n) = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page) {
             if let Some(r) = page.rect_of(n).and_then(|r| place(Some(n), r)) {
                 canvas.stroke_rect(Rect::new(r.x - 2.0 * line, r.y - 2.0 * line, r.w + 4.0 * line, r.h + 4.0 * line), [2.0 * line; 4], [ACCENT; 4], [0; 4], 3.0 * line);
+            }
+        }
+        // The caret of an editable element, or of a field in a frame.
+        if self.edit.is_none() {
+            if let Some(c) = self.engine.text_caret(page).and_then(|(node, c)| place(Some(node), c)) {
+                canvas.fill_rect(Rect { w: s.max(1.0), ..c }, TEXT);
             }
         }
         if let Some(edit) = &self.edit {
@@ -5082,6 +5112,11 @@ impl Worker {
         // Leaving a text control being edited: commit it (change + blur)
         // before the press moves focus elsewhere.
         let pre_control = page.node_at_viewport(x, y).and_then(|n| page.control_of(n));
+        // The word being composed ends where it is.
+        let composing = self.engine.is_composing(page);
+        if composing {
+            self.ime_edit(&ImeEdit::Finish);
+        }
         let editing = self.edit.as_ref().map(|e| e.node);
         if editing.is_some() && editing != pre_control {
             self.end_edit();
@@ -5166,6 +5201,39 @@ impl Worker {
             self.dirty = true;
         }
         self.press = Some(Press { button, start: (x, y), control: None, dragged: false, click_count });
+    }
+
+    /// Tell the browser of the text field that has the keyboard, when it or
+    /// its text changed. Only where a finger writes: with an on-screen keyboard.
+    fn report_text_field(&mut self) {
+        let Some(page) = self.page.as_ref().filter(|p| p.pointer.touch_compat) else { return };
+        let now = self.engine.text_field(page);
+        let field = match (&now, &self.text_field) {
+            (Some((field, _)), Some((old, known))) if field.is(old) => known.field,
+            (None, None) => return,
+            _ => { self.text_fields += 1; self.text_fields }
+        };
+        let (session, n) = self.ime_seen;
+        let now = now.map(|(at, input)| (at, Box::new(FieldText { field, session, n, input })));
+        if now.as_ref().map(|t| &t.1) != self.text_field.as_ref().map(|t| &t.1) {
+            self.send(FromContent::TextField(now.as_ref().map(|t| t.1.clone())));
+            self.dirty = true;
+        }
+        self.text_field = now;
+    }
+
+    fn ime_edit(&mut self, edit: &ImeEdit) {
+        let _ = self.page_op(|engine, page| ((), engine.ime_edit(page, edit)));
+        self.sync_edit_from_page();
+        self.dirty = true;
+        if *edit == ImeEdit::Finish { return; }
+        self.reveal_caret();
+    }
+
+    fn reveal_caret(&mut self) {
+        let Some(page) = self.page.as_ref() else { return };
+        let Some((node, caret)) = self.engine.text_caret(page) else { return };
+        if !in_fixed(page, node) { self.scroll_into_view(caret); }
     }
 
     /// Focus the text field under a long press, and say what its menu offers.
