@@ -1,0 +1,406 @@
+//! "Remove intrusive overlays": what lies over the page and keeps the user
+//! from it is hidden, and a page that was kept from scrolling scrolls, at
+//! the user's request and until the user takes it back.
+//!
+//! * What lies over the page is found with hit tests at a grid of points, so
+//!   it is what the user sees on top, in whatever shadow tree. The document
+//!   is not searched for it, and nothing here runs unless it is asked for
+//!   (but for [`Engine::over_page`], a few hit tests at a click).
+//! * Nothing is removed or clicked: elements get a [`BrowserMark`], which no
+//!   script sees as a change of the tree. A cookie dialog that is hidden has
+//!   been neither accepted nor refused.
+//! * What has a password, a payment or text of the user in it stays, and so
+//!   do menus, players, editors, what the user opened and can close, and
+//!   what is the page itself.
+
+use std::collections::HashMap;
+
+use rabbithole_dom::{BrowserMark, Document, NodeId};
+use rabbithole_style::{Overflow, Position};
+
+use crate::consent::{accessible_name, contains, is_button_like, raised, rendered, viewport_rect, visible_text};
+use crate::{Engine, Page};
+
+/// The points where the page is asked what is on top.
+const COLUMNS: usize = 5;
+const ROWS: usize = 7;
+const POINTS: usize = COLUMNS * ROWS;
+/// A sheet, its backdrop and what they covered are found one after another.
+const ROUNDS: usize = 4;
+/// Score from which something is hidden (see [`Look::score`]).
+const ENOUGH: u32 = 5;
+/// Text read of the page or of one element at most.
+const TEXT: usize = 60_000;
+/// Elements looked at below one at most.
+const NODES: usize = 20_000;
+
+/// Why something that covers the page was left there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// It asks for a password or a payment.
+    SignIn,
+    /// The user wrote in it.
+    Typed,
+    /// The user opened it and can close it.
+    Opened,
+}
+
+/// What [`Engine::remove_overlays`] did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Removed {
+    /// Elements hidden.
+    pub hidden: usize,
+    /// The page could not be scrolled and now can.
+    pub freed: bool,
+    /// One of the elements hidden is a cookie dialog, not answered.
+    pub consent: bool,
+    /// Nothing was done because of this.
+    pub left: Option<Left>,
+    /// Where the page was before it was fixed in place: to scroll to.
+    pub scroll_to: Option<f32>,
+}
+
+/// What was done to a page, to undo it.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    marked: Vec<NodeId>,
+    /// The page's own lock on the scroll does not count.
+    pub(crate) freed: bool,
+    /// Where the page was when it was freed.
+    was: Option<(f32, f32)>,
+    /// What came over the page in a click of the user.
+    opened: Vec<NodeId>,
+}
+
+impl State {
+    pub(crate) fn any(&self) -> bool {
+        self.freed || !self.marked.is_empty()
+    }
+}
+
+fn html_or_body(doc: &Document, n: NodeId) -> bool {
+    Some(n) == doc.html_element() || Some(n) == doc.body()
+}
+
+/// `n` and what it is in, in the tree that is rendered.
+fn ancestors(doc: &Document, n: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(Some(n), |&n| doc.flat_parent(n))
+}
+
+/// Does `test` hold for `root` or for something rendered below it?
+fn any_below(doc: &Document, root: NodeId, mut test: impl FnMut(NodeId) -> bool) -> bool {
+    let mut stack = vec![root];
+    let mut seen = 0;
+    while let Some(n) = stack.pop() {
+        seen += 1;
+        if seen > NODES { return false; }
+        if doc.element(n).is_some() && test(n) { return true; }
+        stack.extend(doc.flat_children(n));
+    }
+    false
+}
+
+/// Does `n` take half of the area of `root` or more?
+fn fills(page: &Page, n: NodeId, root: NodeId) -> bool {
+    let area = |n| page.layout_rect_of(n).map_or(0.0, |r| r.w * r.h);
+    area(root) > 0.0 && area(n) * 2.0 >= area(root)
+}
+
+/// A field for a password or a payment, or a frame that may take one.
+fn is_sign_in(page: &Page, n: NodeId) -> bool {
+    let doc = &page.doc;
+    let has = |name: &str, words: &[&str]| doc.attr(n, name).is_some_and(|v| {
+        v.split(|c: char| c.is_ascii_whitespace() || c == ';').any(|w| words.iter().any(|x| w.eq_ignore_ascii_case(x)))
+    });
+    match doc.tag(n) {
+        Some("input") => has("type", &["password"]) || has("autocomplete", &["username", "current-password", "new-password", "one-time-code"])
+            || doc.attr(n, "autocomplete").is_some_and(|v| v.split_ascii_whitespace().any(|w| w.to_ascii_lowercase().starts_with("cc-"))),
+        Some("iframe" | "frame") => has("allow", &["payment"])
+            || page.frames.get(n).and_then(|c| c.page.as_deref()).is_some_and(|p| p.doc.body().is_some_and(|b| any_below(&p.doc, b, |n| is_sign_in(p, n)))),
+        _ => false,
+    }
+}
+
+fn holds_typed(page: &Page, root: NodeId) -> bool {
+    page.doc.user_entry_nodes().any(|n| contains(&page.doc, root, n))
+        || page.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.holds_user_entry()) && contains(&page.doc, root, c.node))
+}
+
+/// A control whose name says that it closes what it is in.
+fn closes(page: &Page, n: NodeId) -> bool {
+    const NAMES: &[&str] = &["×", "✕", "✖", "x", "not now", "no thanks", "maybe later", "ahora no", "no, gracias", "plus tard", "non merci", "nicht jetzt", "nein danke", "non ora", "agora não"];
+    const STARTS: &[&str] = &["close", "dismiss", "cancel", "cerrar", "cancelar", "fermer", "annuler", "schließen", "abbrechen", "chiudi", "annulla", "fechar", "sluiten"];
+    if !is_button_like(&page.doc, n) || !rendered(page, n) { return false; }
+    let name = accessible_name(&page.doc, n).to_lowercase();
+    NAMES.contains(&name.as_str()) || STARTS.iter().any(|s| name.starts_with(s))
+}
+
+/// What the element is for, when it is not to be hidden and nobody has to be told.
+fn is_needed(page: &Page, root: NodeId) -> bool {
+    let doc = &page.doc;
+    // (A tap elsewhere closes these.)
+    if matches!(doc.popover_open_mode(root), Some("auto" | "hint")) { return true; }
+    any_below(doc, root, |n| {
+        let role = doc.attr(n, "role").unwrap_or("");
+        let menu = doc.tag(n) == Some("nav") || matches!(role, "menu" | "menubar" | "listbox" | "navigation" | "combobox" | "tooltip");
+        let work = matches!(doc.tag(n), Some("video" | "canvas" | "textarea")) || role == "application"
+            || doc.attr(n, "contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
+        (menu || work) && fills(page, n, root)
+    })
+}
+
+/// The modal dialog that holds the rest of the document inert.
+fn top_modal(doc: &Document) -> Option<NodeId> {
+    doc.top_layer.iter().rev().copied().find(|&n| doc.is_modal(n) && doc.browser_mark(n) != Some(BrowserMark::Hide))
+}
+
+struct Layer {
+    root: NodeId,
+    /// Points where it is on top.
+    points: usize,
+    backdrop: bool,
+}
+
+/// One search, with what it read of the page.
+struct Look {
+    /// Length of the page's text.
+    text: usize,
+    is_page: HashMap<NodeId, bool>,
+    /// Something that takes room over the page is there with reason.
+    kept: bool,
+}
+
+impl Look {
+    fn new(page: &Page) -> Look {
+        Look { text: page.doc.body().map_or(0, |b| visible_text(page, b, TEXT).len()), is_page: HashMap::new(), kept: false }
+    }
+
+    /// Is it the page itself, or most of it?
+    fn is_page(&mut self, page: &Page, n: NodeId) -> bool {
+        if let Some(&known) = self.is_page.get(&n) { return known; }
+        let own = visible_text(page, n, TEXT).len();
+        let is = own > 0 && (own * 10 > self.text * 4 || self.text.saturating_sub(own) < 200)
+            || any_below(&page.doc, n, |n| page.doc.tag(n) == Some("main") || page.doc.attr(n, "role") == Some("main"));
+        self.is_page.insert(n, is);
+        is
+    }
+
+    /// The outermost box over the page that `hit` is in.
+    fn layer_of(&mut self, page: &Page, hit: NodeId) -> Option<NodeId> {
+        let doc = &page.doc;
+        let raised: Vec<NodeId> = ancestors(doc, hit).filter(|&n| doc.element(n).is_some() && !html_or_body(doc, n) && raised(page, n)).collect();
+        raised.into_iter().rev().find(|&n| !self.is_page(page, n))
+    }
+
+    /// What is on top of the page now.
+    fn layers(&mut self, page: &Page) -> Vec<Layer> {
+        let modal = top_modal(&page.doc);
+        let mut layers: Vec<Layer> = Vec::new();
+        for i in 0..POINTS {
+            let at = |i: usize, of: usize, size: f32| size * (0.02 + 0.96 * (i as f32 + 0.5) / of as f32);
+            let (x, y) = (at(i % COLUMNS, COLUMNS, page.viewport.width), at(i / COLUMNS, ROWS, page.viewport.height));
+            // (Beside a modal dialog nothing is hit: its backdrop is there.)
+            let Some(root) = page.node_at_viewport(x, y).and_then(|hit| self.layer_of(page, hit)).or(modal) else { continue };
+            match layers.iter_mut().find(|l| l.root == root) {
+                Some(l) => l.points += 1,
+                None => layers.push(Layer { root, points: 1, backdrop: is_backdrop(page, root) }),
+            }
+        }
+        layers
+    }
+
+    /// How much this looks like something put in the user's way: 0 when it
+    /// is in nobody's.
+    fn score(&self, page: &Page, layer: &Layer, dimmed: usize, locked: bool) -> u32 {
+        let covered = layer.points + dimmed;
+        let modal = top_modal(&page.doc) == Some(layer.root);
+        if !(locked || modal || covered * 10 >= POINTS * 6) { return 0; }
+        let share: u32 = match covered * 100 / POINTS { 80.. => 3, 50.. => 2, 25.. => 1, _ => 0 };
+        let fixed = page.styles.get(layer.root).is_some_and(|s| s.position == Position::Fixed) || page.doc.top_layer.contains(&layer.root);
+        let shut = any_below(&page.doc, layer.root, |n| closes(page, n));
+        share + 1 + u32::from(fixed) + 2 * u32::from(locked) + 2 * u32::from(modal) + u32::from(dimmed > 0) + u32::from(!shut)
+    }
+
+    /// What is to be hidden of what is on top now.
+    fn choose(&mut self, page: &Page, locked: bool, before: bool) -> Result<Vec<NodeId>, Left> {
+        let layers = self.layers(page);
+        let dimmed: usize = layers.iter().filter(|l| l.backdrop).map(|l| l.points).sum();
+        let modal = top_modal(&page.doc);
+        let bars: Vec<Option<bool>> = layers.iter().map(|l| bar(page, l.root)).collect();
+        let only_bars = layers.iter().zip(&bars).all(|(l, bar)| l.backdrop || bar.is_some());
+        let mut chosen = Vec::new();
+        for (layer, bar) in layers.iter().zip(&bars).filter(|(l, _)| !l.backdrop) {
+            // Headers, players and chats at an edge; but a low sheet over a
+            // dimmed or locked page is one.
+            if bar.is_some_and(|bottom| !(bottom && only_bars && (locked || dimmed > 0))) { continue; }
+            if layer.points * 4 < POINTS && dimmed == 0 && bar.is_none() && modal != Some(layer.root) { continue; }
+            if any_below(&page.doc, layer.root, |n| is_sign_in(page, n)) { return Err(Left::SignIn); }
+            if holds_typed(page, layer.root) { return Err(Left::Typed); }
+            let opened = page.overlays.opened.iter().any(|&o| contains(&page.doc, layer.root, o) || contains(&page.doc, o, layer.root));
+            if opened && any_below(&page.doc, layer.root, |n| closes(page, n)) { return Err(Left::Opened); }
+            if is_needed(page, layer.root) || self.score(page, layer, dimmed, locked) < ENOUGH {
+                self.kept = true;
+            } else {
+                chosen.push(layer.root);
+            }
+        }
+        // A backdrop goes with what it was for.
+        if !chosen.is_empty() || before || locked && !self.kept {
+            chosen.extend(layers.iter().filter(|l| l.backdrop).map(|l| l.root));
+        }
+        Ok(chosen)
+    }
+}
+
+/// A box over all of the page with nothing in it.
+fn is_backdrop(page: &Page, n: NodeId) -> bool {
+    let (w, h) = (page.viewport.width, page.viewport.height);
+    let Some(r) = viewport_rect(page, n) else { return false };
+    r.x <= w * 0.03 && r.y <= h * 0.03 && r.x + r.w >= w * 0.97 && r.y + r.h >= h * 0.97
+        && visible_text(page, n, 200).trim().len() < 40
+        && !any_below(&page.doc, n, |n| matches!(page.doc.tag(n), Some("a" | "nav" | "iframe" | "frame" | "object" | "embed" | "img" | "svg" | "video" | "canvas" | "input" | "select" | "textarea" | "button")))
+}
+
+/// A low box along the top (`false`) or the bottom (`true`) of the viewport.
+fn bar(page: &Page, n: NodeId) -> Option<bool> {
+    let r = viewport_rect(page, n)?;
+    let (w, h) = (page.viewport.width, page.viewport.height);
+    if r.h >= h * 0.25 { return None; }
+    if r.y + r.h >= h * 0.98 { Some(true) } else if r.y <= h * 0.02 { Some(false) } else { None }
+}
+
+/// Does a list of the page's own scroll in the middle of the viewport, under
+/// whatever is over it? Then the page is not meant to.
+fn has_own_scroller(page: &Page) -> bool {
+    let (w, h) = (page.viewport.width, page.viewport.height);
+    page.nodes_at_viewport(w / 2.0, h / 2.0).into_iter().any(|hit| ancestors(&page.doc, hit).any(|n| {
+        !html_or_body(&page.doc, n) && page.styles.get(n).is_some_and(|s| matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll))
+            && page.layout_rect_of(n).is_some_and(|r| r.w * r.h >= w * h * 0.6)
+    }))
+}
+
+impl Engine {
+    /// The innermost box over the page at three points of it. Asked before
+    /// and after a click of the user, for [`Engine::note_opened`].
+    pub(crate) fn over_page(&self, page: &Page) -> [Option<NodeId>; 3] {
+        let (w, h) = (page.viewport.width, page.viewport.height);
+        [0.2, 0.5, 0.85].map(|y| {
+            let hit = page.node_at_viewport(w / 2.0, h * y).or_else(|| top_modal(&page.doc))?;
+            ancestors(&page.doc, hit).find(|&n| page.doc.element(n).is_some() && !html_or_body(&page.doc, n) && raised(page, n))
+        })
+    }
+
+    /// What is over the page after a click and was not before is what the
+    /// user opened.
+    pub(crate) fn note_opened(&self, page: &mut Page, before: [Option<NodeId>; 3]) {
+        for new in self.over_page(page).into_iter().flatten().filter(|n| !before.contains(&Some(*n))) {
+            let opened = &mut page.overlays.opened;
+            opened.retain(|&n| n != new);
+            if opened.len() == 8 { opened.remove(0); }
+            opened.push(new);
+        }
+    }
+
+    /// Hide what keeps the user from the page and let it scroll.
+    pub fn remove_overlays(&self, page: &mut Page) -> Removed {
+        let mut done = Removed::default();
+        if page.doc.fullscreen_element().is_some() { return done; }
+        self.restyle(page);
+        let was = page.page_scroll;
+        let (mut marks, locked, needs_overlay) = self.free_page(page, &mut done);
+        let consent = crate::consent::detect(page).map(|d| d.frames.first().copied().unwrap_or(d.root));
+        let mut look = Look::new(page);
+        let mut hidden = Vec::new();
+        for _ in 0..ROUNDS {
+            match look.choose(page, locked, !hidden.is_empty()) {
+                Ok(found) if found.is_empty() => break,
+                Ok(found) => {
+                    for n in found {
+                        page.doc.set_browser_mark(n, Some(BrowserMark::Hide));
+                        hidden.push(n);
+                    }
+                    self.restyle(page);
+                }
+                Err(left) => {
+                    done.left = Some(left);
+                    break;
+                }
+            }
+        }
+        // What stays has the page locked with reason.
+        if done.left.is_some() || hidden.is_empty() && (look.kept || !locked || needs_overlay) {
+            for n in marks.into_iter().chain(hidden) { page.doc.set_browser_mark(n, None); }
+            self.restyle(page);
+            return Removed { left: done.left, ..Removed::default() };
+        }
+        done.hidden = hidden.len();
+        done.consent = consent.is_some_and(|c| hidden.iter().any(|&n| contains(&page.doc, n, c) || contains(&page.doc, c, n)));
+        if !hidden.is_empty() { marks.extend(self.reach_page(page, &look)); }
+        marks.extend(hidden);
+        if locked {
+            done.freed = true;
+            page.overlays.freed = true;
+            page.overlays.was.get_or_insert(was);
+        }
+        page.overlays.marked.extend(marks);
+        self.overlays_changed(page);
+        done
+    }
+
+    /// Is the page kept from scrolling? With the marks that let it, when it
+    /// takes more than not listening to its `overflow`; and whether that says
+    /// something only together with an overlay.
+    fn free_page(&self, page: &mut Page, done: &mut Removed) -> (Vec<NodeId>, bool, bool) {
+        let scrolls = |page: &Page| page.viewport_scroll_end().1 >= 1.0;
+        let clipped = self.viewport_scroll_lock(page).1;
+        let roots: Vec<NodeId> = [page.doc.html_element(), page.doc.body()].into_iter().flatten().filter(|&n| page.doc.browser_mark(n).is_none()).collect();
+        let fixed = roots.iter().copied().find(|&n| page.styles.get(n).is_some_and(|s| s.position == Position::Fixed));
+        if fixed.is_none() && (!clipped || scrolls(page)) { return (Vec::new(), clipped, false); }
+        if has_own_scroller(page) { return (Vec::new(), false, false); }
+        // (The usual way to keep the place: `top` is minus the scroll.)
+        let top = fixed.and_then(|n| page.styles.get(n)).and_then(|s| match s.inset.top {
+            rabbithole_style::Length::Px(top) if top < 0.0 => Some(-top),
+            _ => None,
+        });
+        for &n in &roots { page.doc.set_browser_mark(n, Some(BrowserMark::Free)); }
+        self.restyle(page);
+        if scrolls(page) {
+            done.scroll_to = top;
+            return (roots, true, fixed.is_none());
+        }
+        for n in roots { page.doc.set_browser_mark(n, None); }
+        self.restyle(page);
+        (Vec::new(), false, false)
+    }
+
+    /// The part of the page an overlay had made `inert` can be used again.
+    fn reach_page(&self, page: &mut Page, look: &Look) -> Vec<NodeId> {
+        let inert: Vec<NodeId> = page.doc.descendants(Document::ROOT)
+            .filter(|&n| page.doc.attr(n, "inert").is_some() && page.doc.browser_mark(n).is_none())
+            .filter(|&n| visible_text(page, n, TEXT).len() * 10 > look.text * 4)
+            .collect();
+        for &n in &inert { page.doc.set_browser_mark(n, Some(BrowserMark::Reach)); }
+        inert
+    }
+
+    /// Is something hidden or freed in this page?
+    pub fn overlays_removed(&self, page: &Page) -> bool {
+        page.overlays.any()
+    }
+
+    /// Undo what [`Engine::remove_overlays`] did, every time it was asked.
+    /// Returns where the page was, when it could not be scrolled.
+    pub fn show_overlays(&self, page: &mut Page) -> Option<(f32, f32)> {
+        for n in std::mem::take(&mut page.overlays.marked) { page.doc.set_browser_mark(n, None); }
+        page.overlays.freed = false;
+        self.overlays_changed(page);
+        page.overlays.was.take()
+    }
+
+    fn overlays_changed(&self, page: &mut Page) {
+        // (Kept by the generation of the styles, which may be the same.)
+        page.pointer.touch_action_cache.set(None);
+        *page.pointer.touch_areas_cache.borrow_mut() = None;
+        self.restyle(page);
+    }
+}

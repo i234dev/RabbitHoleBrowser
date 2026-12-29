@@ -38,6 +38,7 @@ pub mod timelines;
 mod deadpage;
 mod early;
 pub mod keyscroll;
+pub mod overlays;
 mod snap;
 pub mod pointer;
 pub mod touch;
@@ -3356,6 +3357,8 @@ pub struct Page {
     /// built and again at the `load` event (never on other sheet
     /// collections, which append this cached copy).
     pub cosmetic_sheet: Option<Stylesheet>,
+    /// What the user had taken away from over the page.
+    pub(crate) overlays: overlays::State,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
     /// `history.scrollRestoration` is `manual`.
@@ -4007,6 +4010,7 @@ impl Engine {
             color_scheme_meta: None,
             cosmetic_rescan: false,
             cosmetic_sheet: None,
+            overlays: Default::default(),
             image_state: images::ImageState::default(),
             resources: Default::default(),
             svg_filters: Default::default(),
