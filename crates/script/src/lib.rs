@@ -892,6 +892,7 @@ impl ScriptHost {
         let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), pending_workers: Vec::new(), service_workers: service_registry };
         // A worker's heap gets one more cycle after a big burst (see `Realm::gc_followup_pending`).
         host.agent.realm_mut().gc_followup_enabled = is_worker;
+        host.agent.realm_mut().gc_headroom_enabled = !is_worker;
         {
             let _h = HostGuard::enter(env, &host);
             let realm = host.agent.realm_mut();

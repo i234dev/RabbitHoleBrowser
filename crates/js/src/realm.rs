@@ -476,6 +476,9 @@ pub struct Realm {
     /// a new cycle, while cycles would come too close to each other. Idle
     /// collections do not wait for it, so a page at rest keeps no more.
     gc_headroom: isize,
+    /// Whether this realm may have any; not in a worker, which comes to rest
+    /// without anybody to tell it so, and would keep a table of that size.
+    pub gc_headroom_enabled: bool,
     /// Memory outside this thread's accounted allocations that the next
     /// collection may release (see [`Realm::note_external_bytes`]).
     gc_external_bytes: isize,
@@ -1011,6 +1014,7 @@ impl Realm {
             gc_trim_pending: false,
             gc_started: GcStarted::default(),
             gc_headroom: 0,
+            gc_headroom_enabled: true,
             gc_external_bytes: 0,
             gc_external_due: false,
             gc_idle_requested: false,
@@ -1772,7 +1776,7 @@ impl Realm {
     fn set_headroom(&mut self) {
         let now = std::time::Instant::now();
         let since = now - std::mem::replace(&mut self.gcx.last_done, now);
-        let max = GC_HEADROOM_MAX.load(std::sync::atomic::Ordering::Relaxed);
+        let max = if self.gc_headroom_enabled { GC_HEADROOM_MAX.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
         self.gc_headroom = next_headroom(self.gc_headroom, self.gcx.busy_work, since, max);
     }
 
@@ -2856,6 +2860,18 @@ mod headroom_tests {
             assert_eq!(h, want << 20);
         }
         assert_eq!(next_headroom(0, ms(6), ms(10), 0), 0, "none where it is not allowed");
+    }
+
+    #[test]
+    fn a_realm_without_headroom_never_gets_any() {
+        let mut realm = Realm::new();
+        for (enabled, any) in [(true, true), (false, false)] {
+            realm.gc_headroom = 0;
+            realm.gc_headroom_enabled = enabled;
+            realm.gcx.busy_work = Duration::from_secs(3600);
+            realm.set_headroom();
+            assert_eq!(realm.gc_headroom > 0, any);
+        }
     }
 
     #[test]
