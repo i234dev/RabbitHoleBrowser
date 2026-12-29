@@ -238,7 +238,8 @@ fn no_result_is_left_waiting() {
 }
 
 /// Messages that come faster than the page can take them are delivered in
-/// batches, in order, and wake it once per batch.
+/// batches, in order, and wake it once per batch. (However long that takes: a
+/// lost wakeup stops the count.)
 #[test]
 fn a_burst_of_messages_does_not_wake_the_page_for_each() {
     const MESSAGES: u64 = 20_000;
@@ -246,8 +247,20 @@ fn a_burst_of_messages_does_not_wake_the_page_for_each() {
     let (sink, rx) = sink();
     let start = Instant::now();
     let _h = open(tab, &sink, &page(&format!(
-        "let n=0,bad=0;const s=new WebSocket('ws://'+location.host+'/burst/{MESSAGES}');s.onmessage=e=>{{if(e.data==='end')console.log('over '+n+' '+bad);else if(e.data!=n++)bad++}}")));
-    assert_eq!(line(&rx, tab, "over", LIMIT).as_deref(), Some(format!("over {MESSAGES} 0").as_str()));
+        "let n=0,bad=0;const s=new WebSocket('ws://'+location.host+'/burst/{MESSAGES}');s.onmessage=e=>{{if(e.data==='end')console.log('over '+n+' '+bad);else{{if(e.data!=n++)bad++;if(n%500==0)console.log('on '+n)}}}}")));
+    let (mut pause, mut count, mut over) = (Instant::now() + LIMIT, String::from("nothing"), None);
+    while over.is_none() {
+        let Ok((_, from, m)) = rx.recv_timeout(pause.saturating_duration_since(Instant::now())) else { panic!("the count of {MESSAGES} stopped: {count}") };
+        let FromContent::Console(lines) = m else { continue };
+        for (_, text) in lines.into_iter().filter(|_| from == tab) {
+            if text.starts_with("on ") {
+                (pause, count) = (Instant::now() + LIMIT, text);
+            } else if text.starts_with("over") {
+                over = Some(text);
+            }
+        }
+    }
+    assert_eq!(over, Some(format!("over {MESSAGES} 0")));
     // Two turns for each delivery (the first message, and the delivery), and
     // one delivery each 16 ms. The rest is the loading of the page.
     let most = start.elapsed().as_millis() as u64 / 16 * 3 + 100;
