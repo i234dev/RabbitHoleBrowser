@@ -257,6 +257,13 @@ fn an_empty_inline_element_moves_with_what_holds_it() {
 }
 
 #[test]
+fn an_empty_inline_element_has_no_used_size() {
+    let (mut e, mut p) = load("<p><i id=a style='width:45px;height:10%'></i></p><p><i id=b></i></p><p><img id=c style='width:0;height:0'></p>");
+    let sizes = e.eval_in_page(&mut p, "[a, b, c].map(e => getComputedStyle(e).width + ' ' + getComputedStyle(e).height).join()");
+    assert_eq!(sizes.trim_matches('\''), "45px 10%,auto auto,0px 0px");
+}
+
+#[test]
 fn an_empty_inline_element_stays_in_a_full_column() {
     // The numbers are those of Chrome 157.
     let (mut e, mut p) = load(
