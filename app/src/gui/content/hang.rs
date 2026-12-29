@@ -11,7 +11,7 @@ use crate::gui::HANG_AFTER;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock, Weak};
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Does `since`, the start of a busy spell (0: idle), lie [`HANG_AFTER`] or
 /// more back?
@@ -47,11 +47,17 @@ impl Sleeper {
         self.awake.store(false, Ordering::SeqCst);
     }
 
-    /// Nothing to watch: sleep until woken, or for `limit` at most.
+    /// Nothing to watch: sleep until woken, or for `limit` at most. (The
+    /// thread's token may be of a wake that came before the last look, or
+    /// during a pause: it ends no sleep.)
     pub(in crate::gui) fn sleep(&self, limit: Option<Duration>) {
-        match limit {
-            Some(limit) => std::thread::park_timeout(limit),
-            None => std::thread::park(),
+        let start = Instant::now();
+        while !self.awake.load(Ordering::SeqCst) {
+            match limit.map(|limit| limit.saturating_sub(start.elapsed())) {
+                Some(Duration::ZERO) => return,
+                Some(left) => std::thread::park_timeout(left),
+                None => std::thread::park(),
+            }
         }
     }
 
@@ -207,7 +213,7 @@ mod tests {
             for i in 0..round % 128 { std::hint::black_box(i); }
             WORK.store(round, Ordering::SeqCst);
             SLEEPER.wake();
-            let (mut turns, start) = (0u32, std::time::Instant::now());
+            let (mut turns, start) = (0u32, Instant::now());
             while SEEN.load(Ordering::Acquire) != round {
                 turns += 1;
                 if turns % 1024 == 0 {
@@ -217,6 +223,31 @@ mod tests {
                 std::hint::spin_loop();
             }
         }
+    }
+
+    #[test]
+    fn a_wake_that_the_last_look_saw_does_not_end_the_next_sleep() {
+        static SLEEPER: Sleeper = Sleeper::new();
+        SLEEPER.register();
+        // Work that comes in during the look, which sees it and pauses.
+        SLEEPER.before_look();
+        SLEEPER.wake();
+        SLEEPER.pause(Duration::ZERO);
+        // Nothing more: the sleep lasts.
+        SLEEPER.before_look();
+        let (start, limit) = (Instant::now(), Duration::from_millis(50));
+        SLEEPER.sleep(Some(limit));
+        assert!(start.elapsed() >= limit, "woken without work after {:?}", start.elapsed());
+        // Work that comes in after the look ends the sleep at once.
+        SLEEPER.before_look();
+        SLEEPER.wake();
+        SLEEPER.sleep(None);
+        SLEEPER.before_look();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            SLEEPER.wake();
+        });
+        SLEEPER.sleep(None);
     }
 
     #[test]
@@ -237,7 +268,7 @@ mod tests {
         std::thread::sleep(HANG_AFTER + Duration::from_millis(500));
         assert_eq!(watcher.looks.load(Ordering::SeqCst), looks, "woken without a task");
         // Short tasks: looked at now and then, never reported.
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         for i in 0..600 {
             busy.store(now_ms(), Ordering::SeqCst);
             watcher.sleeper.wake();
@@ -250,7 +281,7 @@ mod tests {
         assert!(watcher.looks.load(Ordering::SeqCst) - looks <= most, "looked at every task");
         assert!(rx.try_recv().is_err());
         for _ in 0..2 {
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             busy.store(now_ms(), Ordering::SeqCst);
             watcher.sleeper.wake();
             assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok((7, 3)));
