@@ -813,6 +813,7 @@ impl ScriptHost {
             select_events: std::collections::VecDeque::new(),
             frames_pending_setup: Vec::new(),
             file_input_values: HashMap::default(),
+            element_nonces: HashMap::default(),
             implicitly_focusable: HashSet::default(),
             mutation_records: HashMap::default(),
             recorded_docs: HashSet::default(),
