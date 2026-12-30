@@ -207,7 +207,7 @@ impl IncrementalState {
         self.web_fonts.insert(key)
     }
 
-    /// Faces (by descriptors and sources) registered after the page loaded.
+    /// Faces (by descriptors and sources) the page's fonts have.
     pub(crate) fn registered_faces(&self) -> HashSet<String> {
         self.registered_faces.clone()
     }

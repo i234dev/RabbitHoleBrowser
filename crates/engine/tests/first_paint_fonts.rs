@@ -284,3 +284,31 @@ fn other_loaders_still_wait_for_fonts() {
     assert_eq!(eval(&engine, &mut page, "[...document.fonts][0].status"), "loaded");
     assert_eq!(server.requests("/late.ttf"), 1);
 }
+
+/// The shared caches let go of what no page shares with them; a sheet added
+/// after that asks for its own faces, not again for those in use.
+#[test]
+fn faces_in_use_are_not_fetched_again() {
+    for progressive in [false, true] {
+        let (server, origin) = Server::start(
+            "<!doctype html><style>@font-face { font-family: Fam; src: url(here.ttf) } @font-face { font-family: Fam; font-weight: 700; src: url(bold.ttf) }</style>\
+             <body><p style='font-family: Fam'>Hello</p><p style='font: 700 20px Fam'>Heavy</p><p style='font-family: Other'>Else</p></body>"
+                .into(),
+        );
+        for f in ["/here.ttf", "/bold.ttf"] {
+            server.release(f);
+        }
+        let mut engine = engine(progressive);
+        let mut page = paint(&mut engine, &origin);
+        engine.finish_page_load(&mut page);
+        run_until(&engine, &mut page, |_, p| !p.resources_in_flight() && p.document_load_complete());
+        engine.loader.trim_caches(true);
+        eval(&engine, &mut page, "const s = document.createElement('style'); s.textContent = '@font-face { font-family: Other; src: url(other.ttf) }'; document.head.append(s); ''");
+        engine.relayout_only(&mut page);
+        server.wait_for_request("/other.ttf");
+        assert!(painted(&page, "Hello") && painted(&page, "Heavy") && !painted(&page, "Else"));
+        server.release("/other.ttf");
+        run_until(&engine, &mut page, |_, p| !p.resources_in_flight());
+        assert_eq!(["/here.ttf", "/bold.ttf", "/other.ttf"].map(|f| server.requests(f)), [1, 1, 1], "progressive: {progressive}");
+    }
+}
