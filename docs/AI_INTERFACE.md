@@ -277,7 +277,8 @@ Hidden content not shown: 412 chars of text, 3 controls (…). Use hidden=true t
 snapshot   := fence-open NL header NL { line NL } fence-close { NL note }
 fence-open := "⟦page " NONCE "⟧"           ; NONCE: 8 random hex digits per response
 fence-close:= "⟦/page " NONCE "⟧"
-header     := "[page] " QUOTED "  " URL "  status=" INT [ "  scroll=" INT "/" INT ] [ "  frames=" INT ]
+header     := ( "[page] " QUOTED "  " URL "  status=" INT | "[same page] " URL )
+              [ "  scroll=" INT "/" INT ] [ "  frames=" INT ]
 line       := INDENT ( section | items | more )
 INDENT     := { "  " }                      ; nesting: sections, then heading outline
 section    := "[" label [ " " QUOTED ] "]" [ " " REF ] { " " state } [ " " INT " articles" ] [ " src=" URL ] [ "  ⚠ " overlay-note ]
@@ -308,6 +309,9 @@ role       := "link" | "button" | "textbox" | "searchbox" | "checkbox" | "radio"
 control characters, bidi overrides, or the fence brackets `⟦` `⟧` (replaced
 by `|`). Page strings therefore cannot terminate a quote, start a new line,
 or close the fence.
+
+`[same page]` stands for a page whose last header, in the reply before or
+earlier, had this URL and title and status 200.
 
 ### What is included
 

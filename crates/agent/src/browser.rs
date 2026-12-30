@@ -190,6 +190,8 @@ pub struct Tab {
     /// Rendered viewport just before the current action (visual-change
     /// detection when the content did not change).
     pub before_frame: Option<rabbithole_engine::diff::Frame>,
+    /// URL and title of the last page header given to the agent.
+    header_given: Option<(String, String)>,
 }
 
 impl Tab {
@@ -215,6 +217,7 @@ impl Tab {
             load_net_id: 0,
             status: 0,
             before_frame: None,
+            header_given: None,
         }
     }
 
@@ -555,6 +558,7 @@ impl Agent {
             entry.document = tab.frames[0].doc.weak_identity();
             entry.request = req.clone();
         }
+        self.tabs[ti].header_given = None;
         self.load_frames(ti);
         self.contexts[self.tabs[ti].ctx].save_cookies();
         Ok(report)
@@ -728,6 +732,20 @@ impl Agent {
         snapshot::flat_items(&root)
     }
 
+    /// Header line of a snapshot: the title and the status are left out when
+    /// the last header of this tab said the same.
+    fn snapshot_line(&mut self, ti: usize) -> String {
+        let line = self.page_line(ti);
+        let Some(page) = self.tabs[ti].page() else { return line };
+        let known = (page.status == 200 && !self.one_line).then(|| (page.url.to_string(), page.title.trim().to_string()));
+        let same = known.is_some() && known == self.tabs[ti].header_given;
+        let rest = same.then(|| format!("  {}  status=200", esc(&page.url.to_string()))).and_then(|given| line.split_once(&given).map(|(_, rest)| rest.to_string()));
+        match rest {
+            Some(rest) => format!("[same page] {}{rest}", esc(&known.unwrap().0)),
+            None => { self.tabs[ti].header_given = known; line }
+        }
+    }
+
     /// Header line of a page.
     pub fn page_line(&self, ti: usize) -> String {
         let tab = &self.tabs[ti];
@@ -749,11 +767,11 @@ impl Agent {
         let page = &self.tabs[ti].frames[0];
         let viewport = rabbithole_engine::gfx::Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
         let notes: HashMap<NodeId, String> = overlays.iter().map(|o| (o.node, o.note())).collect();
-        let header = self.page_line(ti);
         let focus_node = match focus {
             Some(r) => Some(resolve_in(&self.tabs[ti].refs, r, &self.tabs[ti].frames)?),
             None => None,
         };
+        let header = self.snapshot_line(ti);
         // The "expand" ref of a cut list: only the items not shown yet.
         let shown = focus.and_then(|r| crate::tools::truncated_list(self, ti, r));
         let tab = &mut self.tabs[ti];
@@ -823,7 +841,8 @@ impl Agent {
     }
 
     fn page_overview_text(&mut self, ti: usize, root: &Ax, overlays: &[Overlay], summary: bool, results: Option<&str>) -> String {
-        let header = self.page_line(ti);
+        self.tabs[ti].header_given = None;
+        let header = self.snapshot_line(ti);
         let tab = &mut self.tabs[ti];
         let mut lines = crate::summary::render(&tab.frames[0], root, &mut tab.refs, overlays);
         if !summary {

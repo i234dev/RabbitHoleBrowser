@@ -1269,3 +1269,27 @@ fn api_hints_come_once_until_the_network_tool_is_used() {
         assert!(out.contains(&format!("GET /api?p={page}")), "{out}");
     }
 }
+
+#[test]
+fn a_snapshot_of_the_same_page_does_not_repeat_its_title_and_status() {
+    let srv = serve(Box::new(|p| match p {
+        "/" => html("<title>One  status=200</title><main><h1>H</h1><button onclick=\"document.title='Two'\">Rename</button><p style='height:3000px'>x</p></main>"),
+        _ => Some((404, "text/html", b"<title>None</title><main><p>Nothing here.</p></main>".to_vec(), vec![])),
+    }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let again = ok(&mut a, "snapshot", json!({}));
+    let header = |text: &str| text.lines().nth(1).unwrap().to_string();
+    assert!(header(&again).starts_with(&format!("[same page] {}  scroll=0/", srv.url("/"))), "{again}");
+    ok(&mut a, "click", json!({"selector": "button"}));
+    let renamed = ok(&mut a, "snapshot", json!({}));
+    assert!(header(&renamed).starts_with("[page] \"Two\"") && header(&renamed).contains("  status=200"), "{renamed}");
+    ok(&mut a, "open", json!({"url": srv.url("/none")}));
+    for _ in 0..2 {
+        let missing = ok(&mut a, "snapshot", json!({}));
+        assert!(header(&missing).contains("status=404"), "{missing}");
+    }
+    ok(&mut a, "open", json!({"url": srv.url("/"), "snapshot": true}));
+    let opened = ok(&mut a, "open", json!({"url": srv.url("/"), "snapshot": true}));
+    assert!(header(&opened).starts_with("[page] \"One"), "a page that was loaded again has its own header: {opened}");
+}
