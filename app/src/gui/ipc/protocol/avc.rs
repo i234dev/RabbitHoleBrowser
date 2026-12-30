@@ -43,7 +43,8 @@ pub enum AvcRequest {
 /// Browser to renderer.
 #[derive(Debug, PartialEq)]
 pub enum AvcReply {
-    Opened { decoder: u32, ok: bool },
+    /// `busy`: refused because the decoders are all in use, so a later try can do.
+    Opened { decoder: u32, ok: bool, busy: bool },
     /// The pictures that came out (display order). `failed`: the decoder is
     /// gone or stopped working; the renderer stops using it.
     Pictures { decoder: u32, seq: u64, pictures: Vec<AvcPicture>, failed: bool },
@@ -164,7 +165,7 @@ impl Decode for AvcPicture {
 impl Encode for AvcReply {
     fn encode(&self, w: &mut Writer) {
         match self {
-            AvcReply::Opened { decoder, ok } => { w.tag(0); decoder.encode(w); ok.encode(w); }
+            AvcReply::Opened { decoder, ok, busy } => { w.tag(0); decoder.encode(w); ok.encode(w); busy.encode(w); }
             AvcReply::Pictures { decoder, seq, pictures, failed } => { w.tag(1); decoder.encode(w); seq.encode(w); pictures.encode(w); failed.encode(w); }
         }
     }
@@ -173,7 +174,7 @@ impl Encode for AvcReply {
 impl Decode for AvcReply {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(match r.tag()? {
-            0 => AvcReply::Opened { decoder: u32::decode(r)?, ok: bool::decode(r)? },
+            0 => AvcReply::Opened { decoder: u32::decode(r)?, ok: bool::decode(r)?, busy: bool::decode(r)? },
             1 => {
                 let decoder = u32::decode(r)?;
                 let seq = u64::decode(r)?;
@@ -231,8 +232,8 @@ mod tests {
             same(&ToBrowser::Avc(m));
         }
         for m in [
-            AvcReply::Opened { decoder: 3, ok: true },
-            AvcReply::Opened { decoder: 3, ok: false },
+            AvcReply::Opened { decoder: 3, ok: true, busy: false },
+            AvcReply::Opened { decoder: 3, ok: false, busy: true },
             AvcReply::Pictures { decoder: 3, seq: 4, pictures: vec![picture(64, 48), AvcPicture { planar: true, ..picture(33, 21) }], failed: false },
             AvcReply::Pictures { decoder: 3, seq: 4, pictures: Vec::new(), failed: true },
         ] {

@@ -51,7 +51,8 @@ pub use live::SharedRange;
 pub use host::{AuxiliaryDocument, FrameDocument};
 pub use frames::FrameProxyDocument;
 mod media;
-pub use media::{set_autoplay_allowed, set_page_hidden};
+pub use media::{set_autoplay_allowed, set_page_hidden, set_video_stream_limit};
+pub use rabbithole_media::video::set_all_in_use;
 /// Test hook: a slow video decoder.
 #[doc(hidden)]
 pub use rabbithole_media::player::delay_pictures as delay_video_pictures;
