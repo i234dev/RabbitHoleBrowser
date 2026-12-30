@@ -105,6 +105,9 @@ pub struct ScriptState {
     /// The window's `load` event is due and starts the next tick: this one
     /// had already run for [`LOAD_TURN`] when nothing delayed it any more.
     pub(crate) load_held: bool,
+    /// All the load-time scripts ran, for so long that DOMContentLoaded starts
+    /// the next turn ([`PARSED_TURN`]).
+    pub(crate) parsed_held: bool,
     /// Page scripts not run yet (load-time scripts run in slices, see
     /// [`Engine::run_page_scripts_for`]).
     pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
@@ -3069,6 +3072,10 @@ pub struct ScriptOutcome {
 /// A tick that ran this long leaves the `load` event to the next one.
 const LOAD_TURN: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Load-time scripts that ran this long while parsing leave DOMContentLoaded to the next
+/// turn. (After less, a frame in between would only show a page half made.)
+const PARSED_TURN: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Calls of the engine's task pump (a measure of how often a page is woken).
 pub static TICK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3232,14 +3239,14 @@ impl Engine {
     /// `None`: all of them). The event loop can paint and handle input
     /// between slices, as a parser yielding between scripts would. Returns
     /// the outcome once the last classic or deferred script ran and
-    /// DOMContentLoaded fired; None while those scripts remain.
+    /// DOMContentLoaded fired; None while those scripts or the event remain.
     pub fn run_page_scripts_for(&self, page: &mut Page, slice: Option<std::time::Duration>) -> Option<ScriptOutcome> {
         let mut queue = page.script.pending_scripts.take()?;
         let Some(mut host) = page.script.host.take() else {
             return Some(ScriptOutcome::default());
         };
         let start = std::time::Instant::now();
-        {
+        let parsed = {
             let mut env = EngineEnv { engine: self, page };
             // Watchdog: each script, listener and microtask checkpoint is a
             // task with its own budget (rabbithole_script::task_budget, plus
@@ -3247,6 +3254,7 @@ impl Engine {
             // do not count), so a runaway script is stopped without failing
             // the scripts after it.
             env.page.script.graph_waits = false;
+            let mut while_parsing = false;
             loop {
                 // The next in order is not here: what came after it waits.
                 if slice.is_some() && queue.front().is_some_and(ScriptSource::is_coming) {
@@ -3258,6 +3266,7 @@ impl Engine {
                 }
                 let Some(s) = queue.pop_front() else { break };
                 let blocking = s.runs_during_parse();
+                while_parsing = blocking;
                 Self::run_load_time_script(&mut host, &mut env, s);
                 if blocking {
                     let next = queue.front().filter(|script| script.runs_during_parse()).map(|script| script.node);
@@ -3274,13 +3283,19 @@ impl Engine {
                     break;
                 }
             }
-            if queue.is_empty() {
+            // DOMContentLoaded is a task of its own (HTML "the end", step 6): after a long
+            // script the event loop gets a turn first. (Not after a deferred script: there other
+            // browsers fire it at once, and pages know no frame in between.)
+            let parsed = queue.is_empty() && !(while_parsing && slice.is_some() && start.elapsed() >= PARSED_TURN);
+            if parsed {
                 host.document_parsed(&mut env);
             }
             host.realm().set_deadline(None);
-        }
+            parsed
+        };
+        page.script.parsed_held = !parsed && queue.is_empty();
         page.script.host = Some(host);
-        if queue.is_empty() {
+        if parsed {
             Some(self.finish_parsed_document(page))
         } else {
             // The embedder paints what the scripts built so far (painting
@@ -3659,6 +3674,11 @@ impl Engine {
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
         let tick_start = std::time::Instant::now();
+        // Only DOMContentLoaded is left of the load-time scripts ([`PARSED_TURN`]):
+        // it comes before the timers and answers that became due meanwhile.
+        if page.script.parsed_held && console_deadline.is_none() {
+            return (Ok(()), ScriptOutcome::default());
+        }
         // The `load` event held back last time: a task of its own, before
         // whatever became due since. (Something requested in between can
         // delay it again.)

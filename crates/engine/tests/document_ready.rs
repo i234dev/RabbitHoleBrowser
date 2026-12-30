@@ -158,3 +158,27 @@ fn held_link_events_do_not_keep_the_page_due() {
     engine.tick(&mut page);
     assert_eq!(engine.eval_in_page(&mut page, "seen"), "'script,link'");
 }
+
+/// DOMContentLoaded is a task of its own: after a long last script the event
+/// loop has a turn before it, after a short one or a deferred one it follows
+/// at once.
+#[test]
+fn a_long_last_script_leaves_dom_content_loaded_to_the_next_turn() {
+    for (kind, busy, turns) in [("", 0, 1), ("", 600, 2), (" type=module", 600, 1)] {
+        let mut engine = Engine::new_bundled_fonts_only();
+        let html = format!("<!doctype html><title>Long</title><script{kind}>window.seen=[];document.addEventListener('DOMContentLoaded',()=>seen.push('dom'));addEventListener('load',()=>seen.push('load'));setTimeout(()=>seen.push('timer'),0);const t=performance.now();while(performance.now()-t<{busy});seen.push('script')</script>");
+        let loaded = engine.loader.load_html(&html, Url::parse("https://example.test/").unwrap(), VIEW);
+        let mut page = engine.build_page_unscripted(loaded, VIEW);
+        engine.start_page_load_scripts(&mut page);
+        let mut taken = 1;
+        while !engine.continue_page_load(&mut page, Some(std::time::Duration::from_millis(50))) {
+            assert!(engine.page_scripts_pending(&page));
+            // (No timer runs in between: scripts of the page are still coming.)
+            engine.tick(&mut page);
+            assert_eq!(engine.eval_in_page(&mut page, "seen.join(',')"), "'script'");
+            taken += 1;
+        }
+        assert_eq!(taken, turns, "{kind} after {busy} ms");
+        assert!(engine.eval_in_page(&mut page, "seen.join(',')").starts_with("'script,dom"), "{kind} after {busy} ms");
+    }
+}
