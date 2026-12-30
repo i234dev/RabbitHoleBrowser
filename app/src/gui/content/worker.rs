@@ -2101,7 +2101,7 @@ impl Worker {
             ToContent::ShowReader { source, push_history, client } => self.show_reader(source, push_history, client),
             ToContent::Settings(s) => self.apply_settings(s),
             ToContent::Theme(dark) => self.apply_theme(dark),
-            ToContent::PrintPdf(path) => self.print_pdf(path),
+            ToContent::PrintPdf => self.print_pdf(),
             ToContent::InspectTree => self.send_dom_tree(),
             ToContent::CopyElements => {
                 // The inspector rows are a shortened view, not the document.
@@ -2291,9 +2291,11 @@ impl Worker {
         self.send(FromContent::NodeDetails(NodeDetails { node: Some(n), styles, attrs }));
     }
 
-    /// "Print": rasterize the page into A4 pages and write a PDF.
-    fn print_pdf(&mut self, path: std::path::PathBuf) {
-        let Some(page) = self.page.as_mut() else { return };
+    /// "Print": rasterize the page into A4 pages and send them as a PDF.
+    fn print_pdf(&mut self) {
+        /// (A message has a limit.)
+        const PART: usize = 4 << 20;
+        let Some(page) = self.page.as_mut() else { return self.send(FromContent::Pdf { bytes: Vec::new(), pages: Some(0) }) };
         // Everything is printed: no painted-area shortcut, and nothing
         // left out for being far from view.
         self.engine.render_whole_page(page, true);
@@ -2309,11 +2311,10 @@ impl Worker {
         let pdf = crate::gui::pdf::write_pdf(&pages, crate::gui::pdf::A4, &title);
         self.engine.render_whole_page(page, false);
         debug_time("print to PDF", t);
-        let msg = match std::fs::write(&path, pdf) {
-            Ok(()) => format!("Saved PDF ({} page{}): {}", pages.len(), if pages.len() == 1 { "" } else { "s" }, path.display()),
-            Err(e) => format!("Could not save the PDF: {e}"),
-        };
-        self.send(FromContent::Status(msg));
+        let last = pdf.len().div_ceil(PART) - 1;
+        for (i, part) in pdf.chunks(PART).enumerate() {
+            self.send(FromContent::Pdf { bytes: part.to_vec(), pages: (i == last).then_some(pages.len() as u32) });
+        }
     }
 
     // ---------------------------------------------------------- navigation

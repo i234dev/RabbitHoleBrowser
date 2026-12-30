@@ -441,6 +441,11 @@ pub struct App {
     /// Headless tests observe the central clipboard path without using the OS.
     #[cfg(test)]
     pub(crate) clipboard_test: Option<Result<Vec<String>, ()>>,
+    /// The PDF a page is asked for: the page, the file and what came of it.
+    pdf: Option<(u64, u64, PathBuf, Vec<u8>)>,
+    /// The Downloads folder of a phone.
+    #[cfg(test)]
+    pub(crate) public_folder_test: Option<PathBuf>,
     pub(crate) start_urls: Vec<String>,
     pub(crate) ui_font: FontId,
     pub(crate) ui_font_bold: FontId,
@@ -730,6 +735,9 @@ impl App {
             touch: android::TouchState::default(),
             #[cfg(test)]
             clipboard_test: None,
+            #[cfg(test)]
+            public_folder_test: None,
+            pdf: None,
             start_urls,
             ui_font,
             ui_font_bold,
@@ -1077,6 +1085,48 @@ impl App {
             let _ = std::fs::create_dir_all(&p);
             p
         }
+    }
+
+    /// On Android the folder of the app is out of the user's reach.
+    fn hands_files_over(&self) -> bool {
+        #[cfg(test)]
+        if self.public_folder_test.is_some() { return true; }
+        cfg!(target_os = "android")
+    }
+
+    /// Move a file the browser wrote to the Downloads folder of the phone, and
+    /// say where it is.
+    fn hand_over_file(&mut self, file: PathBuf) {
+        let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let said = move |file: &std::path::Path, saved: Result<String, String>| {
+            let _ = std::fs::remove_file(file);
+            match saved {
+                Ok(place) => format!("Saved {name} to {place}"),
+                Err(e) => format!("Export failed: {e}"),
+            }
+        };
+        #[cfg(test)]
+        if let Some(dir) = &self.public_folder_test {
+            let to = dir.join(file.file_name().unwrap());
+            let saved = std::fs::copy(&file, &to).map(|_| dir.display().to_string()).map_err(|e| e.to_string());
+            let said = said(&file, saved);
+            self.set_status(said);
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let Some(proxy) = self.proxy.clone() else { return };
+            let (id, private) = (self.next_download_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst), self.options.private);
+            // (Android 8 and 9 ask the user first; the copy waits for the answer.)
+            android::prepare_downloads(private);
+            std::thread::spawn(move || {
+                let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let said = said(&file, android::publish_download(id, &file, &name, private).map(|p| p.location));
+                let _ = proxy.send_event(UserEvent::Task(Box::new(move |app: &mut App| app.set_status(said))));
+            });
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = said;
     }
 
     pub(crate) fn download_prefs(&self) -> DownloadPrefs {
@@ -2425,6 +2475,10 @@ impl App {
                         if self.private_mobile() { let _ = std::fs::create_dir(&dir); }
                         let target = downloads::unique_path(&dir, "bookmarks.html");
                         notice = Some(match std::fs::write(&target, self.bookmarks.to_netscape_html()) {
+                            Ok(()) if self.hands_files_over() => {
+                                self.hand_over_file(target);
+                                format!("Exporting {} bookmarks to the Downloads folder", self.bookmarks.items.len())
+                            }
                             Ok(()) => format!("Exported {} bookmarks to {}", self.bookmarks.items.len(), target.display()),
                             Err(e) => format!("Export failed: {e}"),
                         });
@@ -2432,10 +2486,12 @@ impl App {
                     "import" => {
                         let p = qv("path").unwrap_or_default();
                         let p = p.trim().trim_matches('"');
-                        notice = Some(match std::fs::read_to_string(p) {
+                        let pasted = qv("text").filter(|t| !t.trim().is_empty());
+                        let from = if pasted.is_some() { "the text" } else { p };
+                        notice = Some(match pasted.map_or_else(|| std::fs::read_to_string(p), Ok) {
                             Ok(html) => {
-                                let n = self.bookmarks.merge(Bookmarks::from_netscape_html(&html));
-                                format!("Imported {n} new bookmarks from {p}")
+                                let n = self.bookmarks.merge(Bookmarks::from_text(&html));
+                                format!("Imported {n} new bookmarks from {from}")
                             }
                             Err(e) => format!("Could not read “{p}”: {e}"),
                         });
@@ -3615,6 +3671,7 @@ impl App {
                 }
                 self.clipboard_set(&text)
             }
+            FromContent::Pdf { bytes, pages } => self.on_pdf(tab_id, epoch, bytes, pages),
             FromContent::Status(s) => {
                 if active {
                     self.set_status(s);
@@ -4236,8 +4293,34 @@ impl App {
         let dir = self.download_dir();
         if self.private_mobile() { let _ = std::fs::create_dir(&dir); }
         let path = downloads::unique_path(&dir, &format!("{base}.pdf"));
-        self.set_status(format!("Saving PDF to {}…", path.display()));
-        self.send_active(ToContent::PrintPdf(path));
+        let Some((id, epoch)) = self.tab().and_then(|t| Some((t.id, t.content.as_ref()?.epoch))) else { return };
+        // (One at a time, unless its page is gone.)
+        let going = self.pdf.as_ref().is_some_and(|(id, epoch, ..)| self.tab_index(*id).is_some_and(|i| self.tabs[i].content.as_ref().is_some_and(|c| c.epoch == *epoch)));
+        if going { return self.set_status("Still saving the PDF before"); }
+        let place = if self.hands_files_over() { "the Downloads folder".to_string() } else { path.display().to_string() };
+        self.set_status(format!("Saving PDF to {place}…"));
+        self.pdf = Some((id, epoch, path, Vec::new()));
+        self.send_active(ToContent::PrintPdf);
+    }
+
+    /// More of a PDF. A page that was not asked for one has no say.
+    fn on_pdf(&mut self, id: u64, epoch: u64, bytes: Vec<u8>, pages: Option<u32>) {
+        const MOST: usize = 512 << 20;
+        let Some((.., pdf)) = self.pdf.as_mut().filter(|p| (p.0, p.1) == (id, epoch)) else { return };
+        let fits = pdf.len() + bytes.len() <= MOST;
+        if fits { pdf.extend(bytes); }
+        let Some(pages) = pages.or((!fits).then_some(0)) else { return };
+        let Some((.., path, pdf)) = self.pdf.take() else { return };
+        let saved = match (fits, pages) {
+            (false, _) => Err("it is too large".to_string()),
+            (_, 0) => Err("the page has nothing yet".to_string()),
+            _ => std::fs::write(&path, pdf).map_err(|e| e.to_string()),
+        };
+        match saved {
+            Ok(()) if self.hands_files_over() => self.hand_over_file(path),
+            Ok(()) => self.set_status(format!("Saved PDF ({pages} page{}): {}", if pages == 1 { "" } else { "s" }, path.display())),
+            Err(e) => self.set_status(format!("Could not save the PDF: {e}")),
+        }
     }
 
     // ------------------------------------------------------------ clipboard
@@ -5111,6 +5194,83 @@ pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, f
 /// press arriving twice (key repeat, key plus gesture): it must not also
 /// go back in history.
 const FULLSCREEN_BACK_GRACE: std::time::Duration = std::time::Duration::from_millis(700);
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn bookmarks_are_exported_where_the_user_can_open_them() {
+        for phone in [false, true] {
+            let mut app = snapshots::headless_app(if phone { "bookmarks-phone" } else { "bookmarks-desktop" });
+            let id = app.next_tab_id;
+            app.tabs.push(tab::Tab::new(id));
+            let idx = app.tabs.len() - 1;
+            let (own, public) = (app.profile.dir.join("own"), app.profile.dir.join("public"));
+            for dir in [&own, &public] { std::fs::create_dir_all(dir).unwrap(); }
+            app.settings.download_dir = own.display().to_string();
+            app.public_folder_test = phone.then(|| public.clone());
+            app.bookmarks.toggle("https://a.test/", "A page");
+            app.save_bookmarks();
+            app.handle_internal_action(idx, &Url::parse("rabbithole://bookmark/export").unwrap());
+            let (there, not) = if phone { (&public, &own) } else { (&own, &public) };
+            assert!(std::fs::read_to_string(there.join("bookmarks.html")).unwrap().contains("https://a.test/"));
+            assert_eq!(std::fs::read_dir(not).unwrap().count(), 0, "one copy, phone: {phone}");
+            if phone { assert!(app.status.as_ref().unwrap().0.starts_with("Saved bookmarks.html to ")); }
+        }
+    }
+
+    /// The page may not write files, so its PDF comes to the browser, which
+    /// saves it where the user can open it.
+    #[test]
+    fn the_pdf_of_a_page_is_saved_where_the_user_can_open_it() {
+        for phone in [false, true] {
+            let mut app = snapshots::headless_app(if phone { "pdf-phone" } else { "pdf-desktop" });
+            let (own, public) = (app.profile.dir.join("own"), app.profile.dir.join("public"));
+            for dir in [&own, &public] { std::fs::create_dir_all(dir).unwrap(); }
+            let files = |dir: &PathBuf| std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+            app.settings.download_dir = own.display().to_string();
+            app.public_folder_test = phone.then(|| public.clone());
+            app.pdf = Some((7, 2, own.join("A page.pdf"), Vec::new()));
+            // Not from another page, nor from the one that was there before.
+            app.on_pdf(8, 2, b"other".to_vec(), Some(1));
+            app.on_pdf(7, 1, b"other".to_vec(), Some(1));
+            app.on_pdf(7, 2, b"%PDF".to_vec(), None);
+            assert!(files(&own).is_empty() && files(&public).is_empty());
+            app.on_pdf(7, 2, b"-1.4".to_vec(), Some(2));
+            let (there, not) = if phone { (&public, &own) } else { (&own, &public) };
+            assert_eq!(std::fs::read(there.join("A page.pdf")).unwrap(), b"%PDF-1.4");
+            assert!(files(not).is_empty(), "one copy, phone: {phone}");
+            assert!(app.status.as_ref().unwrap().0.starts_with(if phone { "Saved A page.pdf to " } else { "Saved PDF (2 pages): " }));
+            // It is asked for each time.
+            app.on_pdf(7, 2, b"more".to_vec(), Some(1));
+            assert_eq!(files(there).len(), 1);
+            app.pdf = Some((7, 2, own.join("Nothing.pdf"), Vec::new()));
+            app.on_pdf(7, 2, Vec::new(), Some(0));
+            assert!(files(there).len() == 1 && app.pdf.is_none() && app.status.as_ref().unwrap().0.starts_with("Could not save"));
+        }
+    }
+
+    #[test]
+    fn bookmarks_are_imported_from_a_file_or_as_pasted() {
+        let mut app = snapshots::headless_app("bookmarks-import");
+        let id = app.next_tab_id;
+        app.tabs.push(tab::Tab::new(id));
+        let idx = app.tabs.len() - 1;
+        let html = "<DL><DT><H3>News</H3><DL><DT><A HREF=\"https://a.test/?x=1&amp;y=2\">A &amp; b</A></DL></DL>";
+        let file = app.profile.dir.join("mine.html");
+        std::fs::write(&file, html.replace("a.test", "file.test")).unwrap();
+        let mut import = |name: &str, value: &str| {
+            app.handle_internal_action(idx, &Url::parse(&format!("rabbithole://bookmark/import?{name}={}", pages::percent_encode(value))).unwrap());
+            app.bookmarks.items.iter().map(|b| (b.url.clone(), b.title.clone(), b.folder.clone())).collect::<Vec<_>>()
+        };
+        let of = |url: &str, title: &str, folder: &str| (url.to_string(), title.to_string(), folder.to_string());
+        import("path", &file.display().to_string());
+        import("text", html);
+        let all = import("text", "My list\r\nhttps://b.test/ B, of course\r\n  https://a.test/?x=1&y=2\njavascript:alert(1)\nfile:///etc/passwd\n");
+        assert_eq!(all, [of("https://file.test/?x=1&y=2", "A & b", "News"), of("https://a.test/?x=1&y=2", "A & b", "News"), of("https://b.test/", "B, of course", "")]);
+    }
+}
 
 #[cfg(test)]
 mod back_step_tests {

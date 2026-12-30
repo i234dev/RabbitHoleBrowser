@@ -1019,16 +1019,22 @@ fn print_to_pdf_writes_pages() {
     let h = spawn(1, &sink);
     load(&h, TALL);
     wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
-    let path = std::env::temp_dir().join(format!("rh-print-{}.pdf", std::process::id()));
-    h.send(ToContent::PrintPdf(path.clone()));
-    let (_, m) = wait_for(&rx, 1, Duration::from_secs(60), |m| matches!(m, FromContent::Status(s) if s.contains("PDF"))).expect("status");
-    let FromContent::Status(msg) = m else { unreachable!() };
-    assert!(msg.starts_with("Saved PDF"), "{msg}");
-    let data = std::fs::read(&path).unwrap();
+    let data = print(&h, &rx, 1);
     assert!(data.starts_with(b"%PDF-1.4"));
     // 5000 px tall at 800 px wide → 5 A4 pages (800 × 1131).
     assert!(String::from_utf8_lossy(&data).contains("/Count 5"));
-    let _ = std::fs::remove_file(&path);
+}
+
+/// The PDF of the page, in the parts it comes in.
+fn print(h: &ContentHandle, rx: &Received, tab: u64) -> Vec<u8> {
+    h.send(ToContent::PrintPdf);
+    let mut pdf = Vec::new();
+    loop {
+        let (_, m) = wait_for(rx, tab, Duration::from_secs(60), |m| matches!(m, FromContent::Pdf { .. })).expect("a PDF");
+        let FromContent::Pdf { bytes, pages } = m else { unreachable!() };
+        pdf.extend(bytes);
+        if pages.is_some() { return pdf; }
+    }
 }
 
 #[test]

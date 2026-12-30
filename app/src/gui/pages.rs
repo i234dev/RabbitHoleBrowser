@@ -263,9 +263,11 @@ pub fn bookmarks_page(bookmarks: &Bookmarks, edit: Option<&str>, bar_shown: bool
         }
         body.push_str("</ul>");
     }
-    body.push_str(
-        "<h2>Import</h2><form action=\"rabbithole://bookmark/import\" method=\"get\"><p class=\"muted\">Path of a bookmarks HTML file exported from any browser:</p><input type=\"text\" name=\"path\" style=\"width:420px\" placeholder=\"/home/me/bookmarks.html\"> <input type=\"submit\" value=\"Import\"></form>",
-    );
+    // (A phone has no path to write here.)
+    let file = if cfg!(target_os = "android") { "" } else { "<p class=\"muted\">Path of a bookmarks HTML file exported from any browser, or its text below:</p><input type=\"text\" name=\"path\" style=\"width:420px\" placeholder=\"/home/me/bookmarks.html\"><br>" };
+    body.push_str(&format!(
+        "<h2>Import</h2><form action=\"rabbithole://bookmark/import\" method=\"get\">{file}<textarea name=\"text\" rows=\"3\" placeholder=\"Paste addresses, one in each line, or the text of a bookmarks file\" style=\"width:420px;max-width:100%;box-sizing:border-box\"></textarea><br><input type=\"submit\" value=\"Import\"></form>",
+    ));
     shell("Bookmarks", &body)
 }
 

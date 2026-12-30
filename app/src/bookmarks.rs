@@ -274,6 +274,19 @@ impl Bookmarks {
         Bookmarks { items }
     }
 
+    /// Of a file of bookmarks or, when there is none in `text`, of a list with
+    /// an address in each line and its title after it.
+    pub fn from_text(text: &str) -> Bookmarks {
+        let known = Bookmarks::from_netscape_html(text);
+        if !known.items.is_empty() { return known; }
+        let items = text.lines().filter_map(|line| {
+            let (url, title) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
+            let web = url.starts_with("https://") || url.starts_with("http://");
+            web.then(|| Bookmark { url: url.to_string(), title: clean(title.trim()), folder: String::new() })
+        }).collect();
+        Bookmarks { items }
+    }
+
     /// Add the bookmarks of `other` that are not present yet; returns how
     /// many were added.
     pub fn merge(&mut self, other: Bookmarks) -> usize {
