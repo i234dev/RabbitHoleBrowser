@@ -472,7 +472,14 @@ impl Menu {
             let mobile = Some(MobileRows { tops, height, offset: 0.0 });
             return Menu { rect, items, hover: None, item_h, sep_h, pad_top, first_visible: 0, max_visible, mobile };
         }
-        let max_visible = (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 26);
+        // Rows a little lower, if with that all of them fit the window.
+        let lines = items.iter().skip(1).filter(|i| i.separator_before).count() as f32 * sep_h + 8.0 * s;
+        let item_h = match ((win_h - lines) / items.len().max(1) as f32).floor() {
+            fits if fits >= 25.0 * s => item_h.min(fits),
+            _ => item_h,
+        };
+        let all_fit = items.len() as f32 * item_h + lines <= win_h;
+        let max_visible = if all_fit { items.len().max(1) } else { (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 26) };
         let visible = items.len().min(max_visible);
         let seps = items.iter().take(visible).filter(|i| i.separator_before).count() as f32;
         let h = visible as f32 * item_h + seps * sep_h + 8.0 * s;

@@ -405,6 +405,13 @@ fn cookie_menu_and_indicator() {
     assert!(m.items.iter().any(|i| i.label == "Cookie dialogs: Auto-reject"));
     assert!(m.items.iter().any(|i| i.label == "Handled cookie dialogs…"));
     assert!(m.items.len() <= m.max_visible, "menu fits without scrolling");
+    assert!(m.rect.bottom() <= 800.0 && m.rect.y >= 0.0);
+    // Nor with what there is to say of an overlay that was removed.
+    let idx = app.active;
+    app.tabs[idx].state.overlays_removed = true;
+    app.open_main_menu();
+    let m = app.menu.as_ref().unwrap();
+    assert!(m.items.len() <= m.max_visible && m.rect.y >= 0.0 && m.rect.bottom() <= 800.0, "{} rows, {:?}", m.items.len(), m.rect);
     app.menu = None;
 }
 
