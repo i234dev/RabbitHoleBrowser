@@ -388,7 +388,7 @@ pub enum ToContent {
     /// The color scheme of the element that embeds this document.
     Theme(bool),
     /// Render the page to a PDF file.
-    PrintPdf(PathBuf),
+    PrintPdf,
     /// Send the DOM tree (devtools Elements view).
     InspectTree,
     /// Snapshot the complete current document as HTML for Elements Copy all.
@@ -559,6 +559,10 @@ impl OrientationLock {
 /// Messages from a content thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum FromContent {
+    /// The next bytes of the PDF of the page that was asked for (the page may
+    /// not write files); with the last ones, how many pages it has, or none if
+    /// there was nothing to print.
+    Pdf { bytes: Vec<u8>, pages: Option<u32> },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteFrames(crate::gui::ipc::embedding::Snapshot),
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

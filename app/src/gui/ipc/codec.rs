@@ -1827,7 +1827,7 @@ impl Encode for ToContent {
             ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
             ToContent::Theme(dark) => { w.tag(57); dark.encode(w); }
-            ToContent::PrintPdf(path) => { w.tag(31); path.encode(w); }
+            ToContent::PrintPdf => w.tag(31),
             ToContent::InspectTree => w.tag(32),
             ToContent::CopyElements => w.tag(33),
             ToContent::InspectNode(node) => { w.tag(34); node.encode(w); }
@@ -1960,7 +1960,7 @@ impl Decode for ToContent {
             29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
             57 => ToContent::Theme(bool::decode(r)?),
-            31 => ToContent::PrintPdf(std::path::PathBuf::decode(r)?),
+            31 => ToContent::PrintPdf,
             32 => ToContent::InspectTree,
             33 => ToContent::CopyElements,
             34 => ToContent::InspectNode(Option::<usize>::decode(r)?),
@@ -2046,6 +2046,7 @@ impl Encode for FromContent {
             FromContent::Arrived(_) => unreachable!("browser-only answer"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
             FromContent::NavigateTop(request) => { w.tag(50); request.encode(w); }
+            FromContent::Pdf { bytes, pages } => { w.tag(52); w.byte_vec(bytes); pages.encode(w); }
             FromContent::Redirected { load, url, referrer_policy } => { w.tag(41); load.encode(w); url.encode(w); referrer_policy.encode(w); }
             FromContent::NoDocument { load } => { w.tag(42); load.encode(w); }
             FromContent::LoadSeen(n) => { w.tag(47); n.encode(w); }
@@ -2191,6 +2192,7 @@ impl FromContent {
             47 => FromContent::LoadSeen(u32::decode(r)?),
             48 => FromContent::FormState(Vec::decode(r)?),
             50 => FromContent::NavigateTop(Request::decode(r)?),
+            52 => FromContent::Pdf { bytes: r.byte_vec()?, pages: Option::decode(r)? },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2253,7 +2255,7 @@ mod tests {
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::EditField(_) => 59, T::Ime { .. } => 60, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
-            T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
+            T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::RestoreForm { .. } => 58, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
@@ -2291,7 +2293,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
-            F::FormState(_) => 48, F::TextField(_) => 49, F::NavigateTop(_) => 50,
+            F::FormState(_) => 48, F::TextField(_) => 49, F::NavigateTop(_) => 50, F::Pdf { .. } => 52,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) | F::NetworkAccess(_) => unreachable!("not a protocol variant"),
         }
@@ -2340,7 +2342,7 @@ mod tests {
             T::ShowText { push_history: false }, T::ShortcutLinks,
             T::ShowReader { source: url("https://example.test/article"), push_history: true, client: rabbithole_engine::net::Initiator::Browser },
             T::Settings(settings()),
-            T::PrintPdf("/tmp/out.pdf".into()),
+            T::PrintPdf,
             T::InspectTree, T::CopyElements,
             T::InspectNode(Some(5)),
             T::InspectAt { x: 10.0, y: 20.0 },
@@ -2533,6 +2535,7 @@ mod tests {
             F::FormState(saved_controls()),
             F::TextField(Some(Box::new(FieldText { field: 1, session: 2, n: 3, input: TextInput { kind: TextKind::Search, enter: EnterKey::Send, capitals: Capitals::Words, before: "ñ".into(), whole: (true, false), composing: true, ..Default::default() } }))),
             F::NavigateTop(request()),
+            F::Pdf { bytes: vec![1, 2, 3], pages: Some(4) },
         ]
     }
 
@@ -2760,7 +2763,7 @@ mod tests {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
         assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59, 60]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49, 50]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49, 50, 52]).collect::<Vec<_>>());
     }
 
     #[test]

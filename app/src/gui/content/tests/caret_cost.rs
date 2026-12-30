@@ -208,14 +208,7 @@ fn the_caret_in_a_frame_is_not_printed() {
         if let Some(f) = settle(&h, &rx, tab) { last = f; }
         caret_at(&present(&last, (0.0, 0.0), DEV1))
     };
-    let print = || {
-        let path = std::env::temp_dir().join(format!("rh-caret-{}.pdf", std::process::id()));
-        h.send(ToContent::PrintPdf(path.clone()));
-        wait_for(&rx, tab, Duration::from_secs(60), |m| matches!(m, FromContent::Status(s) if s.contains("PDF"))).expect("printed");
-        let pdf = std::fs::read(&path).expect("a PDF");
-        let _ = std::fs::remove_file(&path);
-        pdf
-    };
+    let print = || super::print(&h, &rx, tab);
     assert_eq!(shown(), None);
     let plain = print();
     h.send(ToContent::Eval("f.contentWindow.i.focus()".into()));

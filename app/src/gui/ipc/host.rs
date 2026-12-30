@@ -4340,6 +4340,22 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The process of the page may not write files: what it prints comes here.
+    #[test]
+    fn the_pdf_of_a_page_comes_to_the_browser() {
+        let (handle, rx) = start(config(view()));
+        handle.send(ToContent::LoadHtml { html: "<body style='height:5000px'>text".into(), url: Url::parse("about:blank").unwrap(), push_history: false });
+        until(&rx, 30, |m| matches!(m, FromContent::Frame(_))).expect("a frame");
+        handle.send(ToContent::PrintPdf);
+        let mut pdf = Vec::new();
+        loop {
+            let Some(FromContent::Pdf { bytes, pages }) = until(&rx, 60, |m| matches!(m, FromContent::Pdf { .. })) else { panic!("no PDF") };
+            pdf.extend(bytes);
+            if let Some(pages) = pages { break assert!(pages >= 2); }
+        }
+        assert!(pdf.starts_with(b"%PDF-1.4") && pdf.trim_ascii_end().ends_with(b"%%EOF"));
+    }
+
     #[test]
     fn frames_with_unusable_numbers_are_dropped() {
         let mut frame = Frame {
