@@ -65,7 +65,7 @@ pub fn definitions() -> Vec<Value> {
                 "hidden": { "type": "boolean", "description": "Also list hidden content, marked" },
                 "urls": { "type": "boolean", "description": "Show link targets" }
             } } }),
-        json!({ "name": "read", "description": "Main text as Markdown from the article beginning; a heading ref reads its section. find is cheaper for facts; links use refs.",
+        json!({ "name": "read", "description": "Main text as Markdown from its beginning; a heading ref reads its section. Links use refs.",
             "inputSchema": { "type": "object", "properties": {
                 "ref": r.clone(), "max_tokens": { "type": "integer", "description": "Default 4000" }, "offset": { "type": "integer", "description": "Character offset to continue from" },
                 "links": { "type": "boolean", "default": true }, "cites": { "type": "boolean", "default": false }
@@ -91,10 +91,10 @@ pub fn definitions() -> Vec<Value> {
                 "ref": r.clone(), "selector": selector, "values": { "type": "object", "description": "Name/label/@eN values; no ref: @eN keys or one form" },
                 "value": { "description": "Single field value" }, "submit": { "type": "boolean" }, "dialog": dialog, "until": until, "timeout": timeout
             } } }),
-        json!({ "name": "scroll", "description": "Scroll the page or an element into view; until=@eN|text scrolls until visible; load_more=true loads infinite lists.",
+        json!({ "name": "scroll", "description": "Scroll page or element into view; until=@eN|text scrolls until visible; load_more=true loads infinite lists; brief=true shortens added text.",
             "inputSchema": { "type": "object", "properties": {
                 "ref": r.clone(), "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"] }, "pages": { "type": "number" },
-                "until": { "type": "string" }, "load_more": { "type": "boolean" }, "max_steps": { "type": "integer" }
+                "until": { "type": "string" }, "load_more": { "type": "boolean" }, "brief": { "type": "boolean" }, "max_steps": { "type": "integer" }
             } } }),
         json!({ "name": "screenshot", "description": "PNG viewport/full page/element; refs marked by default.",
             "inputSchema": { "type": "object", "properties": {
@@ -316,6 +316,7 @@ fn dispatch_with_wait(agent: &mut Agent, name: &str, a: &Value, explicit: Option
 pub fn call(agent: &mut Agent, name: &str, args: &Value) -> Result<Out, String> {
     let args = if args.is_null() { json!({}) } else { args.clone() };
     agent.touched.clear();
+    agent.brief = name == "scroll" && b(&args, "brief").unwrap_or(false);
     // Validate the condition before even the normal background task pump.
     let explicit = action_wait(name, &args, agent.cfg.settle_cap)?;
     // Each inner call applies its own policies/events/waits. Reject an invalid
@@ -377,6 +378,7 @@ fn dispatch(agent: &mut Agent, name: &str, a: &Value) -> Result<Out, String> {
             let ti = agent.tab_index()?;
             agent.ensure_loaded(ti)?;
             let max = n(a, "max_tokens").map(|x| x as usize).unwrap_or(SNAPSHOT_TOKENS).max(100);
+            if s(a, "ref") == Some("changes") { return changes(agent, ti, max); }
             Ok(Out::text(agent.snapshot_text(ti, max, s(a, "ref"), b(a, "hidden").unwrap_or(false), b(a, "urls").unwrap_or(false))?))
         }
         "read" => read(agent, a),
@@ -636,6 +638,21 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             text.push_str(&h);
         }
     }
+    Ok(Out::text(text))
+}
+
+/// `snapshot ref="changes"`: what the reply of the last action left out.
+fn changes(agent: &Agent, ti: usize, max_tokens: usize) -> Result<Out, String> {
+    let lines = &agent.tabs[ti].changes;
+    if lines.is_empty() { return Err("the reply of the last action left out no changes".into()); }
+    let mut room = max_tokens.saturating_mul(4);
+    let shown = lines.iter().take_while(|line| {
+        let fits = line.chars().count() < room;
+        room = room.saturating_sub(line.chars().count() + 1);
+        fits
+    }).count();
+    let mut text = fence(&lines[..shown].join("\n"));
+    if shown < lines.len() { text.push_str(&format!("\n({} more changes; raise max_tokens)", lines.len() - shown)); }
     Ok(Out::text(text))
 }
 

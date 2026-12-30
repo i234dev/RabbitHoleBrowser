@@ -644,6 +644,11 @@ pub fn diff_touched(before: &Items, after: &Items, touched: &[(usize, NodeId)]) 
     d
 }
 
+/// Plain texts added in a row before a brief reply leaves the first ones out,
+/// and how many it keeps.
+const BRIEF_RUN: usize = 8;
+const BRIEF_KEEP: usize = 3;
+
 impl Diff {
     pub(crate) fn cap(&mut self, max_lines: usize) {
         if self.lines.len() > max_lines {
@@ -651,6 +656,19 @@ impl Diff {
             self.lines.truncate(max_lines);
             self.lines.push(format!("… and {extra} more changes"));
         }
+    }
+
+    /// Of each long run of added plain texts keep the last ones. Controls,
+    /// headings, changes and removals stay.
+    pub(crate) fn brief(&mut self) {
+        let plain = |line: &String| line.starts_with("+ text ");
+        let mut lines = Vec::new();
+        for run in self.lines.chunk_by(|a, b| plain(a) == plain(b)) {
+            let out = if plain(&run[0]) && run.len() >= BRIEF_RUN { run.len() - BRIEF_KEEP } else { 0 };
+            if out > 0 { lines.push(format!("… {out} added texts left out")); }
+            lines.extend_from_slice(&run[out..]);
+        }
+        self.lines = lines;
     }
 }
 
@@ -687,6 +705,17 @@ mod tests {
         assert_eq!(d.lines, ["~ textbox \"Name\" @e5 required focused ⇒ textbox \"Name\" @e5 required"]);
         let d = diff_touched(&[(k(1), "button \"Buy\" @e5".into())], &[(k(1), "button \"Bought\" @e5".into())], &[(0, k(1).1)]);
         assert_eq!(d.lines, ["~ button \"Buy\" @e5 ⇒ button \"Bought\" @e5"]);
+    }
+
+    #[test]
+    fn a_brief_diff_keeps_the_last_texts_and_everything_else() {
+        let mut d = Diff { lines: (1..=9).map(|i| format!("+ text \"{i}\"")).collect(), ..Default::default() };
+        d.lines.insert(0, "+ link \"Top\" @e1".into());
+        d.lines.push("~ text \"10 records\" ⇒ text \"20 records\"".into());
+        d.lines.extend((1..=7).map(|i| format!("+ text \"short {i}\"")));
+        d.brief();
+        assert_eq!(d.lines[..6], ["+ link \"Top\" @e1", "… 6 added texts left out", "+ text \"7\"", "+ text \"8\"", "+ text \"9\"", "~ text \"10 records\" ⇒ text \"20 records\""]);
+        assert_eq!(d.lines.len(), 13, "a short run stays whole");
     }
 
     #[test]

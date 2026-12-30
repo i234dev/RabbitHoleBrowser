@@ -33,7 +33,7 @@ Design goals, in order:
 | `click`      | Click by ref or `selector` (real hit-tested pointer sequence). `double=true` double-clicks; `hover=true` only hovers. `force=true` permits a normal click even if covered/invisible; double-click requires a real pointer point. `ref="cookies"` rejects a cookie banner. |
 | `type`       | Type `text` into a field with per-key events (`clear=true` replaces), and/or press a `key` (`Enter`, `Tab`, `Escape`, `ArrowDown`, `Backspace`, …). `submit=true` presses Enter afterwards (implicit submission). |
 | `fill`       | No arguments: list forms. `ref=@fN`: list its fields. `values={label|name|id|@eN: value}` fills text, checkbox booleans and select/radio options. Without `ref`, use only `@eN` keys or a page with one form. Stops remaining fields after navigation or document replacement. `submit=true` validates and submits. A single field: `ref=@eN value=…`. |
-| `scroll`     | `direction` (`down`/`up`/`top`/`bottom`, `pages`), `ref` (scroll into view), `until=@eN` or `until="text"` (scroll until visible; when `max_steps` is not enough it says where the target is), `load_more=true` (scroll to the end until the page stops growing, clicking a "load more" button when found). |
+| `scroll`     | `direction` (`down`/`up`/`top`/`bottom`, `pages`), `ref` (scroll into view), `until=@eN` or `until="text"` (scroll until visible; when `max_steps` is not enough it says where the target is), `load_more=true` (scroll to the end until the page stops growing, clicking a "load more" button when found). `brief=true` shortens the texts it adds. |
 | `screenshot` | PNG of the viewport, the `full` page or one element (`ref`), with set-of-marks: every visible interactive element boxed and labelled with its ref, plus a text legend. Only on demand. |
 | `network`    | The tab's requests: `#id METHOD STATUS type content-type size time path`, with API hints. `id=N` shows a response body (JSON pretty-printed). `filter`, `type`, `all` (include images/fonts/CSS), `limit`. |
 | `tabs`       | `action=list|switch|new|close` tabs (popups appear here), `download` (save an offered download to `path`), `save`/`load` a session (cookies, localStorage, open tabs) to/from a directory, `context` for isolated contexts. |
@@ -450,7 +450,12 @@ The result of an action is:
   (`~ textbox "Email" @e5 value="a@example.test" focused`) unless its name
   changed, and the control that lost the focus is left out when another line says
   which one has it. Every other change shows both states. When
-  most of the page changed, a new snapshot is returned instead.
+  most of the page changed, a new snapshot is returned instead. When lines were
+  left out, `snapshot ref="changes"` lists all of them until the next action.
+
+  `scroll brief=true` is for feeds whose older entries do not matter: of eight or
+  more plain texts added in a row it keeps the last three and says how many it
+  left out. Links, controls, headings, changes and removals stay.
 * **Only the look changed** (a class toggle, a highlight): the painted
   viewport before and after is compared —
   *"No content change, but the page changed visually: 1 region(s), 20000 px²,

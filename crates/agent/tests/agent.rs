@@ -1293,3 +1293,24 @@ fn a_snapshot_of_the_same_page_does_not_repeat_its_title_and_status() {
     let opened = ok(&mut a, "open", json!({"url": srv.url("/"), "snapshot": true}));
     assert!(header(&opened).starts_with("[page] \"One"), "a page that was loaded again has its own header: {opened}");
 }
+
+#[test]
+fn a_brief_scroll_shortens_the_added_texts_and_the_rest_can_be_asked_for() {
+    let srv = serve(Box::new(|_| html("<title>Feed</title><main><div id=list><p>Entry 0</p></div><p style='height:3000px'>Filler</p><p id=n>1 entries</p></main><script>let n=0,more=true;addEventListener('scroll',()=>{if(!more)return;more=false;for(let i=0;i<30;i++){const p=document.createElement('p');p.textContent='Entry '+(++n);list.append(p)}document.getElementById('n').textContent=(n+1)+' entries'})</script>")));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let e = err(&mut a, "snapshot", json!({"ref": "changes"}));
+    assert!(e.contains("left out no changes"), "{e}");
+    let out = ok(&mut a, "scroll", json!({"direction": "bottom", "brief": true}));
+    assert!(out.contains("… 27 added texts left out\n+ text \"Entry 28\"\n+ text \"Entry 29\"\n+ text \"Entry 30\"\n~ text \"1 entries\" ⇒ text \"31 entries\""), "{out}");
+    assert!(!out.contains("\"Entry 27\"") && out.contains("snapshot ref=\"changes\""), "{out}");
+    let all = ok(&mut a, "snapshot", json!({"ref": "changes"}));
+    assert!((1..=30).all(|i| all.contains(&format!("+ text \"Entry {i}\""))) && all.contains("⇒ text \"31 entries\""), "{all}");
+    let some = ok(&mut a, "snapshot", json!({"ref": "changes", "max_tokens": 100}));
+    assert!(some.contains("more changes; raise max_tokens)"), "{some}");
+    // Not asked for: everything, as before.
+    ok(&mut a, "debug", json!({"eval": "more=true;1"}));
+    let whole = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!((31..=60).all(|i| whole.contains(&format!("+ text \"Entry {i}\""))) && !whole.contains("left out"), "{whole}");
+    assert!(err(&mut a, "snapshot", json!({"ref": "changes"})).contains("left out no changes"));
+}

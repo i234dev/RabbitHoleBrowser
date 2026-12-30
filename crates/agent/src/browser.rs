@@ -192,6 +192,8 @@ pub struct Tab {
     pub before_frame: Option<rabbithole_engine::diff::Frame>,
     /// URL and title of the last page header given to the agent.
     header_given: Option<(String, String)>,
+    /// Every change of the last action, when its reply left some out.
+    pub(crate) changes: Vec<String>,
 }
 
 impl Tab {
@@ -218,6 +220,7 @@ impl Tab {
             status: 0,
             before_frame: None,
             header_given: None,
+            changes: Vec::new(),
         }
     }
 
@@ -271,6 +274,8 @@ pub struct Agent {
     pub(crate) defer_settle: bool,
     /// The first summary of the session said how to go on from one.
     advised: bool,
+    /// The client asked for the added texts of this action to be shortened.
+    pub(crate) brief: bool,
     /// The controls the current action is for (frame, node).
     pub(crate) touched: Vec<(usize, NodeId)>,
     /// Suggest `network` for content that came from an API: once, and then
@@ -319,6 +324,7 @@ impl Agent {
             fonts_loaded,
             defer_settle: false,
             advised: false,
+            brief: false,
             touched: Vec::new(),
             hint_network: true,
             uses_network: false,
@@ -562,6 +568,7 @@ impl Agent {
             entry.request = req.clone();
         }
         self.tabs[ti].header_given = None;
+        self.tabs[ti].changes.clear();
         self.load_frames(ti);
         self.contexts[self.tabs[ti].ctx].save_cookies();
         Ok(report)
@@ -970,6 +977,7 @@ impl Agent {
     pub fn finish_action(&mut self, ti: usize, frame: usize, before: Vec<((usize, NodeId, u16, bool), String)>, mut outcome: ScriptOutcome, request: Option<Request>, what: &str, target: Option<(usize, NodeId)>) -> Result<String, String> {
         let mut what = what.to_string();
         self.tabs[ti].refused_file = None;
+        self.tabs[ti].changes.clear();
         let mut same_document_navigation = false;
         let target_document=target.and_then(|(frame,_)|self.tabs[ti].frames.document(frame));
         let mut lines = Vec::new();
@@ -1142,13 +1150,18 @@ impl Agent {
             } else {
                 lines.push("No change in the page content.".into());
             }
-        } else if d.changed + d.added + d.removed > 60 || (d.total_after > 0 && (d.added + d.removed) * 2 > d.total_after + 20) {
+        } else if !self.brief && (d.changed + d.added + d.removed > 60 || (d.total_after > 0 && (d.added + d.removed) * 2 > d.total_after + 20)) {
             lines.push(format!("Page changed substantially ({} added, {} removed, {} changed). New snapshot:", d.added, d.removed, d.changed));
             lines.push(self.snapshot_text(ti, 1500, None, false, false)?);
         } else {
             let all = d.lines.clone();
+            if self.brief { d.brief(); }
             d.cap(40);
             lines.push(fence(&d.lines.join("\n")));
+            if d.lines != all {
+                lines.push("snapshot ref=\"changes\" lists every change of this action.".into());
+                self.tabs[ti].changes = all.clone();
+            }
             d.lines = all;
         }
         // API hints for content that just appeared.
