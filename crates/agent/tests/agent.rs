@@ -1314,3 +1314,26 @@ fn a_brief_scroll_shortens_the_added_texts_and_the_rest_can_be_asked_for() {
     assert!((31..=60).all(|i| whole.contains(&format!("+ text \"Entry {i}\""))) && !whole.contains("left out"), "{whole}");
     assert!(err(&mut a, "snapshot", json!({"ref": "changes"})).contains("left out no changes"));
 }
+
+/// Ten more entries each time the end of the page comes into view.
+fn feed_server(total: usize) -> Server {
+    let page: &'static str = Box::leak("<title>Feed</title><main><h1>Feed</h1><div id=list></div><p role=status id=n></p></main><script>const total=TOTAL;let n=0,busy=false;function add(){for(let i=0;i<10&&n<total;i++){const a=document.createElement('article');a.style.height='90px';a.innerHTML='<p>Entry '+(++n)+'</p><p>Author '+n+' of a line long enough to be cut from a list</p>';list.append(a)}document.getElementById('n').textContent=n+(n<total?' so far':' in all')}add();addEventListener('scroll',()=>{if(busy||n>=total||innerHeight+scrollY<document.documentElement.scrollHeight-5)return;busy=true;setTimeout(()=>{add();busy=false},30)})</script>".replace("TOTAL", &total.to_string()).into_boxed_str());
+    serve(Box::new(move |p| if p == "/" { html(page) } else { None }))
+}
+
+#[test]
+fn the_end_of_a_feed_shows_its_last_record() {
+    let srv = feed_server(100);
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let top = ok(&mut a, "snapshot", json!({"max_tokens": 100}));
+    assert!(!top.contains("the last one:"), "{top}");
+    let end = ok(&mut a, "scroll", json!({"load_more": true, "max_steps": 40}));
+    assert!(end.contains("[main] @e") && end.contains(" 100 articles") && end.contains("100 in all"), "{end}");
+    let (first, last) = end.split_once("; the last one:\n").unwrap_or_else(|| panic!("{end}"));
+    assert!(first.contains("\"Entry 1\"") && !first.contains("\"Entry 100\""), "{end}");
+    assert!(last.contains("\"Entry 100\"") && last.contains("\"Author 100 of a line") && !last.contains("\"Entry 99\""), "{end}");
+    let expand = first.rsplit("expand ").next().unwrap().trim().to_string();
+    let rest = ok(&mut a, "snapshot", json!({"ref": expand, "max_tokens": 9000}));
+    assert!(rest.contains("\"Entry 13\"") && rest.contains("\"Entry 99\"") && rest.contains("\"Entry 100\""), "{rest}");
+}

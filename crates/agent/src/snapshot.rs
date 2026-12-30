@@ -340,8 +340,20 @@ impl Renderer<'_, '_> {
                         s.push_str(&format!(" ({below} below the viewport)"));
                     }
                     s.push_str(&format!(", expand @e{r}"));
+                    // Someone who scrolled past the first items is looking at
+                    // the last ones: an answer must not be guessed from the
+                    // first ones only.
+                    let view = self.ctx.viewport;
+                    let record = |it: &&Ax| matches!(it.role.as_str(), "listitem" | "row" | "article");
+                    let last = rest.iter().copied().rfind(record).filter(|it| it.frame == 0 && self.in_secondary == 0)
+                        .filter(|it| items[0].rect.is_some_and(|r| r.y < view.y) && it.rect.is_some_and(|r| r.y < view.bottom() && r.bottom() > view.y));
+                    if last.is_some() { s.push_str("; the last one:"); }
                     self.push(depth, s, None, false);
                     self.brk();
+                    if let Some(it) = last {
+                        self.node(it, depth);
+                        self.brk();
+                    }
                 } else {
                     for it in items {
                         self.node(it, depth);

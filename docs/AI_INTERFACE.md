@@ -293,7 +293,7 @@ item       := "text " QUOTED
             | "heading(" LEVEL ") " QUOTED [ " " REF " → link" ]
             | role [ "(h" LEVEL ")" ] [ " " QUOTED ] [ " " REF ] { " " state } [ " → " URL ]
             [ " (hidden: " reason ")" ]     ; only with hidden=true
-more       := "… +" INT " more items" [ " (" INT " below the viewport)" ] ", expand " REF
+more       := "… +" INT " more items" [ " (" INT " below the viewport)" ] ", expand " REF [ "; the last one:" ]
 REF        := "@e" INT                      ; forms: "@f" INT (in fill output)
 QUOTED     := '"' escaped-text '"'
 state      := "checked" | "unchecked" | "mixed" | "disabled" | "expanded" | "collapsed"
@@ -345,7 +345,8 @@ earlier, had this URL and title and status 200.
 * **Lists** (`ul`/`ol`/tables/`role=list`… and runs of ≥ 6 similar siblings
   such as cards or feed entries) are truncated to the first items, with
   `… +N more items (M below the viewport), expand @eX`; `snapshot ref=@eX`
-  shows the whole list.
+  shows the rest. When the page is scrolled past the first items and the last
+  one is on screen, that one is shown too, after `; the last one:`.
 * **iframes** (same- and cross-origin, `srcdoc`, up to depth 3) are loaded,
   run, and inlined under `[iframe "title"]` with normal refs; clicks inside
   them work. **Shadow DOM** content (script `attachShadow` and declarative
