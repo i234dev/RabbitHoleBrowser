@@ -82,7 +82,7 @@
         pending: [], autoplaying: true, seekSerial: 0, seekTarget: 0, lastTimeupdate: 0, lastProgress: 0, waiting: false,
         loadeddata: false, played: [], playStart: null, sources: null, srcIdx: 0, deferred: false, width: 0, height: 0, status: null,
         lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, heldAt: null, waits: 0,
-        lent: false, lentAt: 0, lentSince: 0, clock: false, floor: 0, noneFree: false, tries: 0, retry: 0, reviving: false, watched: false, counted: false, seen: false, near: false, lastSeen: 0, shown: 0, dropped: 0, offer: false, inView: false, asked: false, userPaused: false, sought: 0, offerTimer: 0,
+        lent: false, lentAt: 0, lentSince: 0, clock: false, floor: 0, noneFree: false, tries: 0, retry: 0, reviving: false, watched: false, counted: false, hadPlayer: false, seen: false, near: false, lastSeen: 0, shown: 0, dropped: 0, offer: false, inView: false, asked: false, userPaused: false, sought: 0, offerTimer: 0,
       };
       states.set(el, s);
       if (el.isConnected) watch(el);
@@ -301,7 +301,8 @@
       fireQueued(el, 'error');
       return;
     }
-    const dur = s.ms ? s.ms[MSS].duration : stt.duration;
+    // (A new player may have to read a file to its end to know this again.)
+    const dur = s.ms ? s.ms[MSS].duration : s.hadPlayer && Number.isNaN(stt.duration) ? s.duration : stt.duration;
     if (stt.ready >= HAVE_METADATA && !(dur === s.duration || (Number.isNaN(dur) && Number.isNaN(s.duration)))) {
       const had = s.readyState >= HAVE_METADATA;
       s.duration = dur;
@@ -392,7 +393,7 @@
     if (s.id) { N.mediaDestroy(s.id); s.id = 0; }
     s.lent = s.noneFree = s.reviving = s.clock = false;
     s.floor = s.shown = s.dropped = 0;
-    s.counted = false;
+    s.counted = s.hadPlayer = false;
     if (s.ms) { detachSource(s.ms); s.ms = null; }
     active.delete(el);
     N.mediaForgetPicture(el);
@@ -438,6 +439,8 @@
       const at = s.ms[MSS].info().buffered.find((r) => r[0] <= s.lentAt + 0.1 && r[1] >= s.lentAt);
       t = Math.min(t, at ? at[1] : s.lentAt);
     } else if (Number.isFinite(d) && d > 0 && t >= d) t = hasAttr(el, 'loop') ? t % d : d;
+    // (Where a file ends may not be known before it was read.)
+    else if (!Number.isFinite(d)) t = s.lentAt;
     return t;
   }
   function lentFrom(s, t, runs) {
@@ -502,6 +505,7 @@
     s.id = id;
     s.reviving = s.readyState > HAVE_NOTHING;
     s.seekSerial = -1;
+    s.hadPlayer = s.reviving;
     s.pictures = false;
     s.heldAt = null;
     s.waits = 0;

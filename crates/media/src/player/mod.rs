@@ -663,11 +663,16 @@ fn fragment_key(shared: &Shared, gen: u64, mut format: Box<dyn FormatReader>, hi
     loop {
         let from = f64::max(t - back, 0.0);
         let time = Time::try_from_secs_f64(from).unwrap_or(Time::ZERO);
-        if format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: audio }).is_err() {
-            return Some((format, None, other_seek()));
-        }
         let mut key = None;
-        loop {
+        let mut found = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: audio }).is_ok();
+        if !found {
+            // (Beyond the end, for one.)
+            if other_seek() {
+                return Some((format, None, true));
+            }
+            format = reopen(shared, format, hint)?;
+        }
+        while found {
             if shared.stop.load(Ordering::SeqCst) {
                 return None;
             }
@@ -684,7 +689,7 @@ fn fragment_key(shared: &Shared, gen: u64, mut format: Box<dyn FormatReader>, hi
                 _ if other_seek() => return Some((format, None, true)),
                 _ => {
                     format = reopen(shared, format, hint)?;
-                    break;
+                    found = false;
                 }
             }
         }
