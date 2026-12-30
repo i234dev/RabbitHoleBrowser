@@ -18,6 +18,7 @@ pub mod refs;
 pub mod shot;
 pub mod snapshot;
 pub mod summary;
+pub mod table;
 pub mod tools;
 pub mod wait;
 

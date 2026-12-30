@@ -412,6 +412,7 @@ fn row_cells(a: &Ax) -> Option<Vec<String>> {
     if !plain {
         return None;
     }
+    if a.cells.iter().filter(|c| !c.is_empty()).count() >= 2 { return Some(a.cells.clone()); }
     let mut cells = Vec::new();
     for c in &a.children {
         let mut t = Vec::new();

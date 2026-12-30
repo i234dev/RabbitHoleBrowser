@@ -347,6 +347,14 @@ earlier, had this URL and title and status 200.
   `… +N more items (M below the viewport), expand @eX`; `snapshot ref=@eX`
   shows the rest. When the page is scrolled past the first items and the last
   one is on screen, that one is shown too, after `; the last one:`.
+* **Composite widgets** (custom list boxes, trees, menus, drop-downs) list
+  their parts with refs, also when a script draws the list elsewhere in the
+  page (it takes the name of the control whose `aria-controls` or `aria-owns`
+  names it) and when an option is scrolled out of the box of its list.
+  `active` marks the part that `aria-activedescendant` points at.
+* **Table rows** have a text per column. In a row below a cell with `rowspan`
+  that cell stands again as `"↑ text"`; `"←"` is a column that belongs to the
+  cell on its left. `read` marks them the same way.
 * **iframes** (same- and cross-origin, `srcdoc`, up to depth 3) are loaded,
   run, and inlined under `[iframe "title"]` with normal refs; clicks inside
   them work. **Shadow DOM** content (script `attachShadow` and declarative

@@ -126,3 +126,31 @@ fn a_drop_down_button_says_its_choice_and_a_tree_its_branches() {
     assert!(tree.contains("treeitem \"Notes\"") && tree.contains("treeitem \"Autumn\" @e"), "{tree}");
 }
 
+const PLAN: &str = r#"<!doctype html><title>Plan</title><main><h1>Plan</h1>
+<table><caption>Long sessions fill two hours</caption>
+<thead><tr><th>Hour</th><th>Barn</th><th>Loft</th><th>Yard</th></tr></thead>
+<tbody><tr><th>9</th><td>Baskets</td><td rowspan=2>Walls</td><td>Ropes</td></tr>
+<tr><th>10</th><td>Spoons</td><td>Letters</td></tr>
+<tr><th>11</th><td></td><td colspan=2>Dyes</td></tr></tbody>
+<tfoot><tr><th>12</th><td>Lunch</td><td>Songs</td></tr></tfoot></table></main>"#;
+
+#[test]
+fn a_cell_that_spans_rows_or_columns_stands_in_each_of_them() {
+    let mut agent = agent(PLAN);
+    let tree = ok(&mut agent, "snapshot", json!({}));
+    for row in ["row \"9\" | \"Baskets\" | \"Walls\" | \"Ropes\"\n", "row \"10\" | \"Spoons\" | \"↑ Walls\" | \"Letters\"\n",
+                "row \"11\" | \"\" | \"Dyes\" | \"←\"\n", "row \"12\" | \"Lunch\" | \"Songs\"\n"] {
+        assert!(tree.contains(row), "{row}: {tree}");
+    }
+    let text = ok(&mut agent, "read", json!({}));
+    for row in ["| 9 | Baskets | Walls | Ropes |\n", "| 10 | Spoons | ↑ Walls | Letters |\n", "| 11 | | Dyes | ← |\n", "| 12 | Lunch | Songs |"] {
+        assert!(text.contains(row), "{row}: {text}");
+    }
+}
+
+#[test]
+fn read_keeps_the_caption_of_a_table() {
+    let text = ok(&mut agent(PLAN), "read", json!({}));
+    assert!(text.contains("Long sessions fill two hours\n\n| Hour |"), "{text}");
+}
+

@@ -12,6 +12,7 @@ use rabbithole_engine::style::{ComputedStyle, Display, Overflow, Position, Visib
 use rabbithole_engine::{ControlKind, Page};
 
 use crate::refs::RefMap;
+use crate::table::{self, Slot};
 
 /// Where an element is painted (document coordinates of its frame).
 #[derive(Debug, Clone, Copy)]
@@ -163,6 +164,8 @@ pub struct Ax {
     pub hidden: Option<&'static str>,
     /// Ordinal among text items of the same element (diff key).
     pub ordinal: u16,
+    /// Of a table row: its text in each column, spanning cells marked.
+    pub cells: Vec<String>,
 }
 
 impl Ax {
@@ -182,6 +185,7 @@ impl Ax {
             fixed: false,
             hidden: None,
             ordinal: 0,
+            cells: Vec::new(),
         }
     }
 
@@ -246,6 +250,8 @@ pub struct BuildStats {
 }
 
 struct Builder<'a> {
+    /// Columns of the table rows of the tables met so far.
+    rows: HashMap<(usize, NodeId), HashMap<NodeId, Vec<Slot>>>,
     frames: &'a [FrameView<'a>],
     refs: &'a mut RefMap,
     opts: &'a BuildOptions,
@@ -267,7 +273,7 @@ pub(crate) fn build_for_search(frames: &[FrameView], refs: &mut RefMap, opts: &B
 
 fn build_mode(frames: &[FrameView], refs: &mut RefMap, opts: &BuildOptions, search: bool) -> (Ax, BuildStats) {
     let geos = frames.iter().map(|f| GeoMap::build(f.page)).collect();
-    let mut b = Builder { frames, refs, opts, stats: BuildStats::default(), geos, search };
+    let mut b = Builder { rows: HashMap::new(), frames, refs, opts, stats: BuildStats::default(), geos, search };
     let root = b.frame_root(0, 0);
     (root, b.stats)
 }
@@ -1237,6 +1243,7 @@ impl<'a> Builder<'a> {
                 let mut inner = Vec::new();
                 self.children(frame, n, child_ctx, &mut inner);
                 a.children = finish(inner, self.search.then_some(doc));
+                if role == "row" && tag == "tr" { a.cells = self.row_cells(frame, n, &a); }
                 if a.children.is_empty() && !matches!(kind, Kind::Dialog | Kind::Form) {
                     return;
                 }
@@ -1249,6 +1256,35 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// The texts of a table row, one per column up to the last with any.
+    fn row_cells(&mut self, frame: usize, row: NodeId, a: &Ax) -> Vec<String> {
+        let page = self.frames[frame].page;
+        let doc = &page.doc;
+        let table = doc.ancestor_or_self(row, |t| doc.is_element(t, "table")).unwrap_or(row);
+        let rows = self.rows.entry((frame, table)).or_insert_with(|| table::rows(doc, table).into_iter().collect());
+        let Some(slots) = rows.get(&row) else { return Vec::new() };
+        let mut texts: Vec<(NodeId, &str)> = Vec::new();
+        a.visit(&mut |x, _| if x.kind == Kind::Text && !x.name.is_empty() { texts.push((x.node, &x.name)); });
+        let mut cells: Vec<String> = Vec::new();
+        for slot in slots {
+            cells.push(match *slot {
+                Slot::Cell(cell) => {
+                    if !crate::ax::displayed(page, cell) { continue; }
+                    let own: Vec<&str> = texts.iter().filter(|(n, _)| *n == cell || doc.is_ancestor(cell, *n)).map(|(_, t)| *t).collect();
+                    own.join(" ")
+                }
+                Slot::Above(cell) => {
+                    let text = content_text(page, cell);
+                    if text.is_empty() { text } else { format!("{} {}", table::ABOVE, clip_text(&text, 60)) }
+                }
+                Slot::Left if cells.last().is_some_and(|c| !c.is_empty()) => table::LEFT.to_string(),
+                Slot::Left | Slot::Empty => String::new(),
+            });
+        }
+        while cells.last().is_some_and(String::is_empty) { cells.pop(); }
+        cells
     }
 
     /// Content of a declarative shadow root (no computed styles): text and

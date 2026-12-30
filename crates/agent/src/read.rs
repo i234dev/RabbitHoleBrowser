@@ -10,6 +10,7 @@ use rabbithole_engine::Page;
 
 use crate::ax::{clip_text, GeoMap};
 use crate::refs::RefMap;
+use crate::table::{self, Slot};
 
 const POSITIVE: &[&str] = &["article", "body", "content", "entry", "hentry", "main", "page", "post", "text", "blog", "story", "prose", "markdown"];
 const NEGATIVE: &[&str] = &[
@@ -607,13 +608,21 @@ impl Md<'_> {
                 }
                 "table" => {
                     self.block_sep();
-                    let rows: Vec<NodeId> = doc.descendants(c).filter(|&r| doc.is_element(r, "tr")).collect();
-                    for (i, r) in rows.iter().enumerate() {
-                        let cells: Vec<String> = doc
-                            .child_elements(*r)
-                            .filter(|&x| matches!(doc.tag(x), Some("td" | "th")))
-                            .map(|x| clip_text(&self.inline(x).replace('|', "/"), 240))
-                            .collect();
+                    if let Some(caption) = doc.child_elements(c).find(|&x| doc.is_element(x, "caption") && visible(self.page, self.geo, x)) {
+                        let t = self.inline(caption);
+                        if !t.is_empty() { self.out.push_str(&t); self.block_sep(); }
+                    }
+                    for (i, (_, slots)) in table::rows(doc, c).into_iter().enumerate() {
+                        let cells: Vec<String> = slots.into_iter().map(|slot| match slot {
+                            Slot::Cell(x) => clip_text(&self.inline(x).replace('|', "/"), 240),
+                            // Its text only: a second ref would be a second link.
+                            Slot::Above(x) => {
+                                let text = crate::ax::content_text(self.page, x);
+                                if text.is_empty() { text } else { format!("{} {}", table::ABOVE, esc_md(&clip_text(&text, 60).replace('|', "/"))) }
+                            }
+                            Slot::Left => table::LEFT.to_string(),
+                            Slot::Empty => String::new(),
+                        }).collect();
                         if cells.is_empty() {
                             continue;
                         }
