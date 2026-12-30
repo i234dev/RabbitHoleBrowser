@@ -275,7 +275,9 @@ fn action_wait(name: &str, a: &Value, default: Duration) -> Result<Option<Action
 
 fn wait_status(observation: &crate::wait::Observation, absent: bool) -> String {
     let status = if observation.matched {
-        format!("Wait satisfied{} after {} ms.", if absent { " (gone)" } else { "" }, observation.elapsed.as_millis())
+        // A wait that took a while is worth knowing; "after 0 ms" is not.
+        let ms = observation.elapsed.as_millis();
+        format!("Wait satisfied{}{}.", if absent { " (gone)" } else { "" }, if ms >= 1000 { format!(" after {ms} ms") } else { String::new() })
     } else if let Some(reason) = &observation.interrupted {
         format!("Wait stopped after {} ms: {reason}.", observation.elapsed.as_millis())
     } else {
@@ -1035,7 +1037,8 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
         } else { &passage_hits };
         let (snippet, shown) = search_snippet(&passages, snippet_hits, context);
         let mut line = format!("@e{reference} {role_name} \"{}\"{position}", esc(&snippet));
-        if let Some(terms) = terms {
+        // With one term, every result is a match of that term.
+        if let Some(terms) = terms.filter(|terms| terms.len() > 1) {
             let labels: Vec<_> = terms.iter().zip(&counts).filter(|(_, count)| **count > 0).map(|(term, _)| format!("\"{}\"", esc(term))).collect();
             line.push_str(&format!(" [text: {}]", labels.join(", ")));
         }

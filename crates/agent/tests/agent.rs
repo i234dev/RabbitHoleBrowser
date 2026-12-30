@@ -1029,7 +1029,7 @@ fn find_text_shows_the_container_of_short_matches() {
     let srv = serve(Box::new(move |p| match p { "/" => html(page), "/p" => html(PRODUCT_TABLE), _ => None }));
     let mut a = agent();
     let out = ok(&mut a, "open", json!({ "url": srv.url("/"), "find": "£", "limit": 20 }));
-    let lines: Vec<&str> = out.lines().filter(|l| l.contains("[text: \"£\"]")).collect();
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("@e") && l.contains("£")).collect();
     assert_eq!(lines.len(), 11, "{out}");
     for (i, l) in lines.iter().enumerate() {
         let title = format!("Book {}: An Unusually Long Title About Travelling Across the Islands, Volume {}", i + 1, i + 1);

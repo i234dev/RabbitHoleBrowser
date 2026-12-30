@@ -214,7 +214,8 @@ No matches for: "diciembre de 1989"
 ```
 
 The core result grammar stays `@eN role "snippet" (position)`, with an optional
-position; text matches append `[text: "term", …]` in request order. Occurrences
+position; matches of a search for two or more terms append
+`[text: "term", …]` in request order. Occurrences
 not wholly visible in the returned fragments append `(+N more in this element)`.
 This includes a term whose window did not fit; its presence is still reported.
 Terms are case-insensitive literals; duplicate terms
@@ -408,7 +409,8 @@ Actions accept `until="ready"`, `until={"text":"ready"}` or
 (default: the configured auto-wait cap, limited to 30 seconds). This observes
 the condition after the action and preserves one deadline through followed
 navigation. A timeout returns a normal result explaining pending work; a batch
-stops at that unmet condition. Synchronous page loads/native I/O keep their
+stops at that unmet condition. A condition that was met says `Wait satisfied.`,
+with the time when it took a second or more. Synchronous page loads/native I/O keep their
 existing network limits, so this is not a hard wall-clock cap for all work.
 
 After `open` and every action the page runs until **settled**, capped by
