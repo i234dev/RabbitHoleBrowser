@@ -174,7 +174,7 @@ fn hashchange_requested_navigation_is_followed_for_fragments_and_another_documen
     assert_eq!(eval(&mut a, "__mark+'|'+__hc+'|'+location.hash"), "'123|2|#/completed'");
     assert_eq!(count(&s, "/app"), 1);
     let text = ok(&mut a, "click", json!({"selector":"#deep-link"}));
-    assert!(text.contains("navigated to") && text.contains("/other"), "{text}");
+    assert!(text.contains("→ navigated") && text.contains("/other"), "{text}");
     assert!(!document.is_for(&a.tabs[ti].frames[0].doc));
     assert_eq!(a.tabs[ti].frames[0].url.to_string(), s.url("/other"));
     assert_eq!(eval(&mut a, "localStorage.getItem('fragment-before-leave')"), "'123|3|#deep'");

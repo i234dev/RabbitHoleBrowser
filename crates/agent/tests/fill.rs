@@ -130,7 +130,7 @@ fn fill_select_change_follows_form_submit_and_returns_settled_summary() {
     let node = a.tabs[ti].frames[0].doc.element_by_id("choice").unwrap();
     let field = format!("@e{}", a.tabs[ti].refs.lookup(0, node).unwrap());
     let output = ok(&mut a, "fill", json!({"ref":field,"value":"New"}));
-    assert!(output.contains("→ navigated to") && output.contains("pick=new"), "{output}");
+    assert!(output.contains("→ navigated") && output.contains("pick=new"), "{output}");
     assert!(output.contains("h1 \"Pick ready\"") && output.contains("Summary only"), "{output}");
     assert!(err(&mut a, "fill", json!({"ref":field,"value":"Old"})).contains("previous page"));
     assert_eq!(srv.requests().iter().filter(|(path, _)| path.starts_with("/picked?")).count(), 1);
@@ -153,7 +153,7 @@ fn fill_input_navigation_stops_change_pending_fields_and_explicit_submit() {
     // Full snapshots publish element refs; list forms before using @f1.
     assert!(ok(&mut a, "fill", json!({})).contains("@f1 form"));
     let output = ok(&mut a, "fill", json!({"ref":"@f1","values":{"a":"go","z":"must-not-write"},"submit":true}));
-    assert!(output.contains("→ navigated to") && output.contains("tail=untouched") && output.contains("Input arrived"), "{output}");
+    assert!(output.contains("→ navigated") && output.contains("tail=untouched") && output.contains("Input arrived"), "{output}");
     assert!(output.contains("Not attempted after navigation: \"z\"") && output.contains("submit=true was not attempted"), "{output}");
     assert!(srv.requests().iter().all(|(path, _)| !path.starts_with("/wrong-")));
     assert!(err(&mut a, "fill", json!({"ref":stale,"value":"late"})).contains("previous page"));
@@ -170,7 +170,7 @@ fn fill_waits_for_input_timer_navigation_before_the_next_field() {
     let mut a = agent();
     ok(&mut a, "open", json!({"url":srv.url("/")}));
     let output = ok(&mut a, "fill", json!({"ref":"@f1","values":{"a":"go","z":"must-not-write"}}));
-    assert!(output.contains("→ navigated to") && output.contains("tail=untouched") && output.contains("Delayed arrived"), "{output}");
+    assert!(output.contains("→ navigated") && output.contains("tail=untouched") && output.contains("Delayed arrived"), "{output}");
     assert!(output.contains("Not attempted after navigation: \"z\""), "{output}");
 }
 
@@ -207,7 +207,7 @@ fn fill_values_without_ref_uses_the_only_form_and_existing_control_conversions()
     let mut a = agent();
     ok(&mut a, "open", json!({"url":srv.url("/")}));
     let output = ok(&mut a, "fill", json!({"values":{"Name":"café","Remember":true,"choice":"English","Language":"English"},"submit":true}));
-    assert!(output.contains("→ navigated to") && output.contains("Sole form arrived"), "{output}");
+    assert!(output.contains("→ navigated") && output.contains("Sole form arrived"), "{output}");
     let path = srv.requests().into_iter().find(|(path, _)| path.starts_with("/sole?")).unwrap().0;
     for expected in ["q=caf%C3%A9", "remember=on", "choice=en", "lang=en"] {
         assert!(path.contains(expected), "{expected} absent in {path}");
@@ -229,7 +229,7 @@ fn fill_submit_cancellation_stays_on_page_and_uncancelled_submit_uses_click_path
     assert_eq!(control_value(&a, "name"), "first");
     assert!(srv.requests().iter().all(|(path, _)| !path.starts_with("/sent")));
     let output = ok(&mut a, "fill", json!({"ref":"@f1","values":{"Cancel":false,"Name":"second"},"submit":true}));
-    assert!(output.contains("→ navigated to") && output.contains("q=second") && output.contains("Sent"), "{output}");
+    assert!(output.contains("→ navigated") && output.contains("q=second") && output.contains("Sent"), "{output}");
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn fill_focus_navigation_stops_before_value_input_change_and_remaining_fields() 
     let mut a = agent();
     ok(&mut a, "open", json!({"url":srv.url("/")}));
     let output = ok(&mut a, "fill", json!({"ref":"@f1","values":{"a":"must-not-write","z":"must-not-write"},"submit":true}));
-    assert!(output.contains("→ navigated to") && output.contains("before=untouched") && output.contains("Focus arrived"), "{output}");
+    assert!(output.contains("→ navigated") && output.contains("before=untouched") && output.contains("Focus arrived"), "{output}");
     assert!(output.contains("a was not changed: navigation was requested while focusing"), "{output}");
     assert!(output.contains("Not attempted after navigation: \"z\"") && output.contains("submit=true was not attempted"), "{output}");
     assert!(srv.requests().iter().all(|(path, _)| !path.starts_with("/wrong-")));

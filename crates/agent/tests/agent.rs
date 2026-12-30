@@ -297,7 +297,7 @@ fn forms_fill_validate_submit() {
     assert!(snap.contains("invalid"), "invalid state shown: {snap}");
     // Valid submit navigates.
     let out = ok(&mut a, "fill", json!({ "ref": "@f1", "values": { "Email": "ana@example.test", "user": "ana", "Recordarme": true, "lang": "English" }, "submit": true }));
-    assert!(out.contains("navigated to"), "{out}");
+    assert!(out.contains("→ navigated"), "{out}");
     assert!(out.contains("email=ana%40example.test") && out.contains("remember=on") && out.contains("lang=en"), "{out}");
     assert!(out.contains("Bienvenido"), "{out}");
 }
@@ -483,7 +483,7 @@ fn silent_click_type_enter_and_scroll() {
     assert!(out.contains("no visible effect") && out.contains("no event listeners"), "{out}");
     let q = ref_of(&snap, "textbox \"Consulta\"");
     let out = ok(&mut a, "type", json!({ "ref": q, "text": "conejos", "submit": true }));
-    assert!(out.contains("navigated to") && out.contains("q=conejos"), "{out}");
+    assert!(out.contains("→ navigated") && out.contains("q=conejos"), "{out}");
     ok(&mut a, "open", json!({ "url": "back" }));
     let out = ok(&mut a, "scroll", json!({ "until": "Final de la página" }));
     assert!(out.contains("is visible"), "{out}");
@@ -605,7 +605,7 @@ fn open_returns_a_short_summary() {
     let snap = ok(&mut a, "snapshot", json!({ "ref": link }));
     let la = ref_of(&snap, "link \"A\"");
     let out = ok(&mut a, "click", json!({ "ref": la }));
-    assert!(out.contains("navigated to") && out.contains("h1 \"Arrived at A\" @e") && out.contains("Summary only"), "{out}");
+    assert!(out.contains("→ navigated") && out.contains("h1 \"Arrived at A\" @e") && out.contains("Summary only"), "{out}");
 }
 
 fn find_result_lines(text: &str) -> Vec<&str> {
@@ -918,7 +918,7 @@ fn search_plain_linked_prose_keeps_visibility_secrets_normal_snapshots_and_node_
     assert_eq!(without_fences(&snapshot_after), without_fences(&snapshot_before));
     assert_eq!(without_fences(&summary_after), without_fences(&summary_before));
     let clicked = ok(&mut a, "click", json!({"ref":link_before}));
-    assert!(clicked.contains("navigated to") && clicked.contains("Arrived"), "{clicked}");
+    assert!(clicked.contains("→ navigated") && clicked.contains("Arrived"), "{clicked}");
 }
 
 
@@ -1225,4 +1225,23 @@ fn the_advice_of_a_summary_is_given_once_per_session() {
     assert!(first.contains("Summary only: find locates facts") && !first.contains("open …"), "{first}");
     let second = ok(&mut a, "open", json!({"url": srv.url("/2")}));
     assert!(second.ends_with("\nSummary only."), "{second}");
+}
+
+#[test]
+fn a_navigation_states_its_destination_once_and_each_step_of_a_batch_keeps_it() {
+    let srv = serve(Box::new(|p| match p {
+        "/" => html("<title>Start</title><main><a id=go href=/a>Go</a><a id=gone href=/none>Gone</a></main>"),
+        "/a" => html("<title>Arrived</title><main><h1>Arrived</h1><a id=back href=/>Back</a></main>"),
+        _ => None,
+    }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let out = ok(&mut a, "click", json!({"selector": "#go"}));
+    assert!(out.starts_with("Clicked @e") && out.lines().next().unwrap().ends_with("\"Go\" → navigated"), "{out}");
+    assert_eq!(out.matches(&srv.url("/a")).count(), 1, "{out}");
+    assert!(out.contains("status=200"), "{out}");
+    let out = ok(&mut a, "batch", json!({"steps": [
+        {"tool": "click", "args": {"selector": "#back"}}, {"tool": "click", "args": {"selector": "#go"}}, {"tool": "snapshot"}
+    ]}));
+    assert!(out.contains(&format!("navigated to {} (status 200)", srv.url("/a"))), "{out}");
 }

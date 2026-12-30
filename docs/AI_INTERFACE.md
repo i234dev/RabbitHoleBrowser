@@ -422,9 +422,10 @@ If the cap is hit, the result says what was still pending:
 
 The result of an action is:
 
-* **Navigation:** `Clicked @e3 link "Nuevas" → navigated to URL (status 200)`
-  followed by the [page summary](#the-page-summary) of the new page (call
-  `snapshot` for the full tree).
+* **Navigation:** `Clicked @e3 link "Nuevas" → navigated` followed by the
+  [page summary](#the-page-summary) of the new page, whose header has the URL and
+  the status (call `snapshot` for the full tree). The earlier results of a
+  `batch`, cut to one line, say `→ navigated to URL (status 200)`.
 * **Same page:** a diff of the semantic tree, fenced:
 
   ```

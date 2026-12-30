@@ -268,6 +268,8 @@ pub struct Agent {
     pub(crate) defer_settle: bool,
     /// The first summary of the session said how to go on from one.
     advised: bool,
+    /// The reply will be cut to its first line (an earlier step of a batch).
+    pub(crate) one_line: bool,
 }
 
 /// Short form of a URL for messages.
@@ -308,6 +310,7 @@ impl Agent {
             fonts_loaded,
             defer_settle: false,
             advised: false,
+            one_line: false,
         };
         a.activate_ctx(0);
         a
@@ -979,7 +982,10 @@ impl Agent {
                     what.push_str(&format!(" → {report}"));
                 } else {
                     let same_doc = page.url.without_fragment() == from.without_fragment();
-                    lines.push(format!("{what} → navigated to {} (status {}){}", esc(&page.url.to_string()), page.status, if same_doc { " (same URL reloaded)" } else { "" }));
+                    // The page header below has the URL and the status. A
+                    // batch cuts the results of its earlier steps to a line.
+                    let to = if self.one_line { format!(" to {} (status {})", esc(&page.url.to_string()), page.status) } else { String::new() };
+                    lines.push(format!("{what} → navigated{to}{}", if same_doc { " (same URL reloaded)" } else { "" }));
                     if !report.trim().is_empty() {
                         lines.push(report.trim().to_string());
                     }

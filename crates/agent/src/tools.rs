@@ -438,6 +438,7 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     let mut succeeded = 0;
     let mut failed = false;
     let mut omitted_png = false;
+    let count = checked.len();
     for (tool, args) in checked {
         // Describe the target or operation, never typed/form values or JS.
         let principal = match tool {
@@ -447,7 +448,10 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             _ => ["url", "selector", "ref", "key", "text", "action", "id", "direction", "filter", "role", "name"].into_iter().find_map(|key| args.get(key)).map(|value| value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())).unwrap_or_else(|| "page".to_string()),
         };
         let principal = clip_text(&principal.split_whitespace().collect::<Vec<_>>().join(" "), 64);
-        let output = match call(agent, tool, &args) {
+        agent.one_line = !full && results.len() + 1 < count;
+        let output = call(agent, tool, &args);
+        agent.one_line = false;
+        let output = match output {
             Ok(output) => output,
             Err(error) => Out { failed: true, ..Out::text(error) },
         };
