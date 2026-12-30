@@ -9,6 +9,7 @@ use rabbithole_engine::gfx::{Canvas, Color};
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Viewport};
 
+use super::chrome::Action;
 use super::content::{Frame, NodeDetails};
 use super::omnibox;
 use super::tab::Tab;
@@ -131,6 +132,16 @@ fn mobile_layout_renders() {
     app.open_main_menu();
     app.paint(1200, 800);
     save_png(&app.canvas, "chrome-mobile-menu.png");
+    // What is in the way of a page goes without scrolling the menu, on a
+    // small phone too.
+    app.paint(360, 640);
+    app.open_main_menu();
+    let menu = app.menu.as_ref().unwrap();
+    let at = |a: Action| menu.items.iter().position(|i| i.action == a);
+    assert!(menu.max_visible < menu.items.len() && at(Action::RemoveOverlays).unwrap() < menu.max_visible);
+    assert!(at(Action::CycleTheme) < at(Action::RemoveOverlays) && at(Action::OpenInDefaultBrowser) > at(Action::Find));
+    app.paint(360, 640);
+    save_png(&app.canvas, "chrome-phone-menu.png");
 }
 
 #[test]
