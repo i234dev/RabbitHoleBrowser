@@ -148,7 +148,7 @@ The advice after `Summary only` comes with the first summary of a session; the
 next ones end with `Summary only.`
 
 * Overlays and dialogs come first (`⚠`), with their buttons.
-* `landmarks`: up to 10 groups with refs; `main` and `search` have priority.
+* `landmarks` (left out when `main`, which the last line has, is the only one): up to 10 groups with refs; `main` and `search` have priority.
   Repeated navigation landmarks share one `nav ×N` entry retaining the first ref
   (use `snapshot ref=@eN` to expand that navigation).
 * `outline`: up to 12 headings, prioritising the two highest heading levels

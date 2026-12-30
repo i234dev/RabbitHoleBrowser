@@ -158,7 +158,8 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
         }
         let mut line = format!("landmarks: {}", items.join("  "));
         if marks.len() > chosen.len() { line.push_str(&format!("  +{} more", marks.len() - chosen.len())); }
-        out.push(line);
+        // The counts at the end name an only main and its ref.
+        if !matches!(marks[..], [only] if only.role == "main" && only.name.is_empty()) { out.push(line); }
     }
 
     // Heading outline.
