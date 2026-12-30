@@ -121,28 +121,24 @@ impl AncestorBloom {
 
 /// Hashes of features that ancestors of the subject must have: for every
 /// compound followed by a descendant/child combinator, its id, else its
-/// first class, else its tag (at most four).
+/// last class, else its tag, and in the places left its other classes (at
+/// most four).
 pub(crate) fn ancestor_hashes(sel: &Selector) -> [u32; 4] {
     let mut out = [0u32; 4];
     let mut n = 0;
     let last = sel.compounds.len().saturating_sub(1);
-    for i in (0..last).rev() {
-        if n == 4 {
-            break;
-        }
-        if !matches!(sel.combinators[i], Combinator::Descendant | Combinator::Child) {
-            continue;
-        }
-        let c = &sel.compounds[i];
-        let h = if let Some(id) = &c.id {
-            feature_hash(b'#', id)
-        } else if let Some(cls) = c.classes.first() {
-            feature_hash(b'.', cls)
-        } else if let Some(t) = c.tag.as_deref().filter(|t| *t != "*") {
-            tag_hash(t)
+    let above = || (0..last).rev().filter(|&i| matches!(sel.combinators[i], Combinator::Descendant | Combinator::Child)).map(|i| &sel.compounds[i]);
+    let first = above().filter_map(|c| {
+        if let Some(id) = &c.id {
+            Some(feature_hash(b'#', id))
+        } else if let Some(cls) = c.classes.last() {
+            Some(feature_hash(b'.', cls))
         } else {
-            continue;
-        };
+            c.tag.as_deref().filter(|t| *t != "*").map(tag_hash)
+        }
+    });
+    let more = above().flat_map(|c| c.classes.iter().rev().skip(c.id.is_none() as usize)).map(|cls| feature_hash(b'.', cls));
+    for h in first.chain(more).take(4) {
         out[n] = h;
         n += 1;
     }
@@ -211,8 +207,10 @@ struct InvalidationMap {
     attrs: HashMap<String, Dep>,
     /// Attribute selectors by attribute name, with their relation: a
     /// change restyles by the relations of the selectors whose match
-    /// differs between the old and the new value.
-    attr_sels: HashMap<String, Vec<(rabbithole_css::selector::AttrSelector, Dep)>>,
+    /// differs between the old and the new value. With the names of its
+    /// compound, if any: an element that does not have them now either did not
+    /// match, or lost one, which is a change of its own.
+    attr_sels: HashMap<String, Vec<(rabbithole_css::selector::AttrSelector, Option<CompoundNames>, Dep)>>,
     /// Relation of `:dir()` to the content of `dir=auto` elements.
     dir_auto: u8,
     /// Compounds using `:hover` / `:active` / `:focus`, so a state change
@@ -272,18 +270,52 @@ struct InvalidationMap {
     /// element must have one, from the compounds to its left; none when
     /// unknown.
     above: Vec<Above>,
+    /// While recording a compound left of a `>`: what one of the children of
+    /// its element must be (one of these; none when unknown).
+    child: Vec<CompoundNames>,
 }
 
-/// An ancestor (`direct`: the parent) of the element has the feature.
+/// An ancestor (`direct`: the parent) of the element has the features.
 ///
-/// Where it does not, a compound to the right of one with the feature cannot
+/// Where it does not, a compound to the right of one with them cannot
 /// decide whether the selector matches. Asked of the document after the
-/// changes: an ancestor that lost the feature is a change of its own, which
+/// changes: an ancestor that lost one is a change of its own, which
 /// restyles what is below it.
 #[derive(Debug, Clone, PartialEq)]
 struct Above {
-    feature: Feature,
+    names: CompoundNames,
     direct: bool,
+}
+
+/// What an element must have to match a compound: one feature to look it up
+/// by, and the others.
+#[derive(Debug, Clone, PartialEq)]
+struct CompoundNames {
+    feature: Feature,
+    also: Vec<Feature>,
+}
+
+impl CompoundNames {
+    /// Of `c` itself or, where it names nothing, of the alternatives of its
+    /// `:is()`. Empty: unknown.
+    fn of(c: &Compound) -> Vec<CompoundNames> {
+        let own = Feature::of(c);
+        let features = match &own {
+            Some(f) => vec![f.clone()],
+            None => Feature::any_of(c).unwrap_or_default(),
+        };
+        features.into_iter().map(|feature| {
+            let mut also: Vec<Feature> = c.classes.iter().map(|c| Feature::Class(c.to_string())).filter(|f| *f != feature).collect();
+            if own.is_some() && !matches!(feature, Feature::Tag(_)) {
+                also.extend(tag_of(c).map(|t| Feature::Tag(t.to_ascii_lowercase())));
+            }
+            CompoundNames { feature, also }
+        }).collect()
+    }
+
+    fn match_el(&self, el: &rabbithole_dom::ElementData) -> bool {
+        self.feature.matches(el) && self.also.iter().all(|f| f.matches(el))
+    }
 }
 
 impl Above {
@@ -304,19 +336,24 @@ impl Above {
             if crosses_trees(&sel.compounds[j]) {
                 break;
             }
-            let features = Feature::any_of(&sel.compounds[j]).unwrap_or_default();
+            let names = CompoundNames::of(&sel.compounds[j]);
             // (Everything is below `<body>`: that tells nothing.)
-            if !features.is_empty() && (direct || !features.iter().any(|f| matches!(f, Feature::Tag(t) if t == "body" || t == "html"))) {
-                return features.into_iter().map(|feature| Above { feature, direct }).collect();
+            if !names.is_empty() && (direct || !names.iter().any(|n| matches!(&n.feature, Feature::Tag(t) if t == "body" || t == "html"))) {
+                return names.into_iter().map(|names| Above { names, direct }).collect();
             }
         }
         Vec::new()
     }
 
+    /// Is `el` such an ancestor for what is below it?
+    fn is(&self, el: &rabbithole_dom::ElementData) -> bool {
+        self.names.match_el(el)
+    }
+
     fn holds(&self, doc: &Document, node: NodeId) -> bool {
         let mut cur = doc.parent(node);
         while let Some(p) = cur {
-            if doc.element(p).is_some_and(|el| self.feature.matches(el)) {
+            if doc.element(p).is_some_and(|el| self.is(el)) {
                 return true;
             }
             if self.direct {
@@ -342,6 +379,11 @@ fn named_by<'a>(c: &'a Compound, same: &[Compound]) -> std::borrow::Cow<'a, Comp
     }
 }
 
+/// The type a compound names.
+fn tag_of(c: &Compound) -> Option<&std::sync::Arc<str>> {
+    c.tag.as_ref().filter(|t| &***t != "*")
+}
+
 fn crosses_trees(c: &Compound) -> bool {
     c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_) | Pseudo::Slotted(_) | Pseudo::Part(_)))
 }
@@ -361,15 +403,17 @@ enum Feature {
 }
 
 impl Feature {
-    /// The most selective feature of `c` (none for universal compounds).
+    /// The most selective feature of `c` (none for universal compounds). Of
+    /// several classes the last one: they go from the general to the
+    /// particular, and some pages give the first to every element.
     fn of(c: &Compound) -> Option<Feature> {
         if let Some(id) = &c.id {
             return Some(Feature::Id(id.to_string()));
         }
-        if let Some(cls) = c.classes.first() {
+        if let Some(cls) = c.classes.last() {
             return Some(Feature::Class(cls.to_string()));
         }
-        if let Some(t) = c.tag.as_ref().filter(|t| &***t != "*") {
+        if let Some(t) = tag_of(c) {
             return Some(Feature::Tag(t.to_ascii_lowercase()));
         }
         let a = c.attrs.first()?;
@@ -542,9 +586,9 @@ impl InvalidationMap {
     /// [`InvalidationMap::add_selector`] for a selector nested where the
     /// enclosing rule's subject feature does not hold.
     fn add_selector_unscoped(&mut self, sel: &Selector, outer: u8, in_has: bool, same: &[Compound]) {
-        let saved = (self.subject.take(), std::mem::take(&mut self.above));
+        let saved = (self.subject.take(), std::mem::take(&mut self.above), std::mem::take(&mut self.child));
         self.add_selector(sel, outer, in_has, same);
-        (self.subject, self.above) = saved;
+        (self.subject, self.above, self.child) = saved;
     }
 
     /// Can inserting or removing the subtree at `root` change what some
@@ -581,13 +625,25 @@ impl InvalidationMap {
     fn add_selector(&mut self, sel: &Selector, outer: u8, in_has: bool, same: &[Compound]) {
         let last = sel.compounds.len() - 1;
         // Of the compound this selector is nested in, if any: the element of
-        // its last compound is the same.
+        // its last compound is the same, and the siblings before it have the
+        // same ancestors.
         let outer_above = std::mem::take(&mut self.above);
+        let outer_child = std::mem::take(&mut self.child);
         for (i, c) in sel.compounds.iter().enumerate() {
             self.above = if crosses_trees(c) || in_has { Vec::new() } else { Above::of(sel, i) };
-            if self.above.is_empty() && i == last && !crosses_trees(c) && !in_has {
+            let beside = sel.combinators[i..last].iter().all(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling));
+            if self.above.is_empty() && beside && !crosses_trees(c) && !in_has {
                 self.above.clone_from(&outer_above);
             }
+            self.child = if in_has || crosses_trees(c) {
+                Vec::new()
+            } else if i == last {
+                outer_child.clone()
+            } else if sel.combinators[i] == Combinator::Child && !crosses_trees(&sel.compounds[i + 1]) {
+                CompoundNames::of(&sel.compounds[i + 1])
+            } else {
+                Vec::new()
+            };
             let own = if i == last {
                 R_SELF
             } else {
@@ -613,7 +669,7 @@ impl InvalidationMap {
                 let before = sel.combinators[i - 1];
                 if matches!(before, Combinator::NextSibling | Combinator::SubsequentSibling) {
                     let named = named_by(c, if i == last { same } else { &[] });
-                    self.structural.add(Sibling::Follow, &named, rel, self.subject.as_ref(), &self.above);
+                    self.structural.add(Sibling::Follow, &named, rel, self.subject.as_ref(), &self.above, &self.child);
                     self.has_adjacent |= in_has && before == Combinator::NextSibling;
                 }
             }
@@ -624,6 +680,7 @@ impl InvalidationMap {
             self.subject = below.or(self.subject.take());
         }
         self.above = outer_above;
+        self.child = outer_child;
     }
 
     fn add_compound(&mut self, c: &Compound, rel: u8, in_has: bool, same: &[Compound]) {
@@ -664,7 +721,7 @@ impl InvalidationMap {
         }
         let subject = self.subject.clone();
         let subject = subject.as_ref();
-        let above = self.above.clone();
+        let (above, child) = (self.above.clone(), self.child.clone());
         let named = named_by(c, same);
         for cls in &c.classes {
             self.classes.entry(cls.to_string()).or_default().add(rel, subject);
@@ -672,6 +729,7 @@ impl InvalidationMap {
         if let Some(id) = &c.id {
             self.ids.entry(id.to_string()).or_default().add(rel, subject);
         }
+        let names = if c.id.is_some() || !c.classes.is_empty() || tag_of(c).is_some() { CompoundNames::of(c).pop() } else { None };
         for a in &c.attrs {
             let mut keys = vec![a.name.clone()];
             if let Some(exact) = &a.exact_name {
@@ -679,18 +737,18 @@ impl InvalidationMap {
             }
             for key in keys {
                 let sels = self.attr_sels.entry(key).or_default();
-                if let Some(e) = sels.iter_mut().find(|(s, _)| s == a) {
-                    e.1.add(rel, subject);
+                if let Some(e) = sels.iter_mut().find(|(s, n, _)| s == a && *n == names) {
+                    e.2.add(rel, subject);
                 } else {
                     let mut d = Dep::default();
                     d.add(rel, subject);
-                    sels.push((a.clone(), d));
+                    sels.push((a.clone(), names.clone(), d));
                 }
             }
         }
         for p in &c.pseudos {
             if matches!(p, Pseudo::Default | Pseudo::Indeterminate | Pseudo::Valid | Pseudo::Invalid | Pseudo::UserValid | Pseudo::UserInvalid) {
-                self.form_state.add(c, rel, subject);
+                self.form_state.add(c, rel, subject, &[]);
             }
             match p {
                 Pseudo::Hover => self.hover.add(&named, rel, subject, &above),
@@ -698,25 +756,25 @@ impl InvalidationMap {
                 Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(&named, rel, subject, &above),
                 Pseudo::Target => self.target |= rel,
                 Pseudo::ScrollMarker(_) => self.scroll_marker |= rel,
-                Pseudo::FirstChild => self.structural.add(Sibling::First, &named, rel, subject, &above),
-                Pseudo::LastChild => self.structural.add(Sibling::Last, &named, rel, subject, &above),
+                Pseudo::FirstChild => self.structural.add(Sibling::First, &named, rel, subject, &above, &child),
+                Pseudo::LastChild => self.structural.add(Sibling::Last, &named, rel, subject, &above, &child),
                 Pseudo::OnlyChild => {
-                    self.structural.add(Sibling::First, &named, rel, subject, &above);
-                    self.structural.add(Sibling::Last, &named, rel, subject, &above);
+                    self.structural.add(Sibling::First, &named, rel, subject, &above, &child);
+                    self.structural.add(Sibling::Last, &named, rel, subject, &above, &child);
                 }
                 Pseudo::NthChildOf(_, _, list) | Pseudo::NthLastChildOf(_, _, list) => {
-                    if matches!(p, Pseudo::NthChildOf(..)) { self.structural.add(Sibling::NthFwd, &named, rel, subject, &above); } else { self.structural.add(Sibling::NthBack, &named, rel, subject, &above); }
+                    if matches!(p, Pseudo::NthChildOf(..)) { self.structural.add(Sibling::NthFwd, &named, rel, subject, &above, &child); } else { self.structural.add(Sibling::NthBack, &named, rel, subject, &above, &child); }
                     // A filter change can alter sibling membership, including
                     // complex selectors depending on ancestors or :has().
                     for s in list { self.add_selector_unscoped(s, R_GLOBAL, false, &[]); }
                 }
-                Pseudo::NthChild(..) => self.structural.add(Sibling::NthFwd, &named, rel, subject, &above),
-                Pseudo::NthLastChild(..) => self.structural.add(Sibling::NthBack, &named, rel, subject, &above),
-                Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.structural.add(Sibling::TypeFwd, &named, rel, subject, &above),
-                Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.structural.add(Sibling::TypeBack, &named, rel, subject, &above),
+                Pseudo::NthChild(..) => self.structural.add(Sibling::NthFwd, &named, rel, subject, &above, &child),
+                Pseudo::NthLastChild(..) => self.structural.add(Sibling::NthBack, &named, rel, subject, &above, &child),
+                Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.structural.add(Sibling::TypeFwd, &named, rel, subject, &above, &child),
+                Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.structural.add(Sibling::TypeBack, &named, rel, subject, &above, &child),
                 Pseudo::OnlyOfType => {
-                    self.structural.add(Sibling::TypeFwd, &named, rel, subject, &above);
-                    self.structural.add(Sibling::TypeBack, &named, rel, subject, &above);
+                    self.structural.add(Sibling::TypeFwd, &named, rel, subject, &above, &child);
+                    self.structural.add(Sibling::TypeBack, &named, rel, subject, &above, &child);
                 }
                 Pseudo::Empty => {
                     self.empty |= rel;
@@ -898,36 +956,41 @@ struct KeyedDep {
     tag: Option<std::sync::Arc<str>>,
     id: Option<Box<str>>,
     classes: Box<[std::sync::Arc<str>]>,
+    /// The element must have a child that is one of these (none: whatever its children).
+    child: Vec<CompoundNames>,
     dep: Dep,
 }
 
 impl CompoundDeps {
-    fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>) {
+    fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>, child: &[CompoundNames]) {
         self.rel |= rel;
         let tag = c.tag.clone().filter(|t| &**t != "*");
         let key = if let Some(id) = &c.id {
             format!("#{}", id.to_ascii_lowercase())
-        } else if let Some(cls) = c.classes.first() {
+        } else if let Some(cls) = c.classes.last() {
             format!(".{}", cls.to_ascii_lowercase())
         } else if let Some(t) = &tag {
             t.to_ascii_lowercase()
-        } else {
+        } else if child.is_empty() {
             self.any.add(rel, subject);
             return;
+        } else {
+            String::new()
         };
         let list = self.by_key.entry(key).or_default();
-        match list.iter_mut().find(|k| k.tag == tag && k.id == c.id && k.classes == c.classes) {
+        match list.iter_mut().find(|k| k.tag == tag && k.id == c.id && k.classes == c.classes && k.child == child) {
             Some(k) => k.dep.add(rel, subject),
             None => {
                 let mut dep = Dep::default();
                 dep.add(rel, subject);
-                list.push(KeyedDep { tag, id: c.id.clone(), classes: c.classes.clone(), dep });
+                list.push(KeyedDep { tag, id: c.id.clone(), classes: c.classes.clone(), child: child.to_vec(), dep });
             }
         }
     }
 
-    /// Merge into `out` the dependencies of the compounds `el` may match.
-    fn collect(&self, el: &rabbithole_dom::ElementData, out: &mut Dep) {
+    /// Merge into `out` the dependencies of the compounds `node` may match.
+    fn collect(&self, doc: &Document, node: NodeId, out: &mut Dep) {
+        let Some(el) = doc.element(node) else { return };
         if self.rel == 0 {
             return;
         }
@@ -941,11 +1004,13 @@ impl CompoundDeps {
                 if k.tag.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(&el.tag))
                     && k.id.as_ref().is_none_or(|i| el.id().is_some_and(|v| v.eq_ignore_ascii_case(i)))
                     && k.classes.iter().all(|c| classes.iter().any(|h| h.eq_ignore_ascii_case(c)))
+                    && has_child(doc, node, &k.child)
                 {
                     out.merge(&k.dep);
                 }
             }
         };
+        look("");
         look(&el.tag.to_ascii_lowercase());
         if let Some(id) = el.id() {
             look(&format!("#{}", id.to_ascii_lowercase()));
@@ -954,6 +1019,14 @@ impl CompoundDeps {
             look(&format!(".{}", c.to_ascii_lowercase()));
         }
     }
+}
+
+/// Is a child of `node` one of `names`? (Yes when there are none.)
+///
+/// Asked, like [`Above`], after the changes: a child that was one is a change
+/// of its own.
+fn has_child(doc: &Document, node: NodeId, names: &[CompoundNames]) -> bool {
+    names.is_empty() || doc.child_elements(node).any(|k| doc.element(k).is_some_and(|el| names.iter().any(|n| n.match_el(el))))
 }
 
 /// Compounds whose match depends on the siblings of the element, by what
@@ -999,13 +1072,16 @@ enum Sibling {
 #[derive(Debug)]
 struct BelowDep {
     above: Above,
+    /// See [`KeyedDep::child`].
+    child: Vec<CompoundNames>,
     kind: Sibling,
     tag: Option<std::sync::Arc<str>>,
     dep: Dep,
 }
 
 impl StructuralDeps {
-    fn add(&mut self, kind: Sibling, c: &Compound, rel: u8, subject: Option<&Feature>, above: &[Above]) {
+    #[allow(clippy::too_many_arguments)]
+    fn add(&mut self, kind: Sibling, c: &Compound, rel: u8, subject: Option<&Feature>, above: &[Above], child: &[CompoundNames]) {
         let list = match kind {
             Sibling::First => &mut self.first,
             Sibling::Last => &mut self.last,
@@ -1016,25 +1092,25 @@ impl StructuralDeps {
             Sibling::Follow => &mut self.follow,
         };
         if above.is_empty() || c.id.is_some() || !c.classes.is_empty() {
-            list.add(c, rel, subject);
+            list.add(c, rel, subject, child);
             return;
         }
         list.rel |= rel;
         let tag = c.tag.clone().filter(|t| &**t != "*");
         for a in above {
-            let key = match &a.feature {
+            let key = match &a.names.feature {
                 Feature::Id(id) => format!("#{}", id.to_ascii_lowercase()),
                 Feature::Class(c) => format!(".{}", c.to_ascii_lowercase()),
                 Feature::Tag(t) => t.to_ascii_lowercase(),
                 _ => String::new(),
             };
             let list = self.below.entry(key).or_default();
-            match list.iter_mut().find(|k| k.kind == kind && k.tag == tag && k.above == *a) {
+            match list.iter_mut().find(|k| k.kind == kind && k.tag == tag && k.above == *a && k.child == child) {
                 Some(k) => k.dep.add(rel, subject),
                 None => {
                     let mut dep = Dep::default();
                     dep.add(rel, subject);
-                    list.push(BelowDep { above: a.clone(), kind, tag: tag.clone(), dep });
+                    list.push(BelowDep { above: a.clone(), child: child.to_vec(), kind, tag: tag.clone(), dep });
                 }
             }
         }
@@ -1052,7 +1128,7 @@ impl StructuralDeps {
             let Some(el) = doc.element(p) else { continue };
             let mut look = |key: &str| {
                 for k in self.below.get(key).into_iter().flatten() {
-                    if (p == parent || !k.above.direct) && k.above.feature.matches(el) && !out.iter().any(|o| std::ptr::eq(*o, k)) {
+                    if (p == parent || !k.above.direct) && k.above.is(el) && !out.iter().any(|o| std::ptr::eq(*o, k)) {
                         out.push(k);
                     }
                 }
@@ -1069,9 +1145,10 @@ impl StructuralDeps {
         out
     }
 
-    /// Merge into `out` what the compounds of `kind` that `el` may match
+    /// Merge into `out` what the compounds of `kind` that `node` may match
     /// relate to (`below`: see [`StructuralDeps::below`]).
-    fn collect(&self, kind: Sibling, el: &rabbithole_dom::ElementData, below: &[&BelowDep], out: &mut Dep) {
+    fn collect(&self, kind: Sibling, doc: &Document, node: NodeId, below: &[&BelowDep], out: &mut Dep) {
+        let Some(el) = doc.element(node) else { return };
         match kind {
             Sibling::First => &self.first,
             Sibling::Last => &self.last,
@@ -1081,8 +1158,8 @@ impl StructuralDeps {
             Sibling::TypeBack => &self.type_back,
             Sibling::Follow => &self.follow,
         }
-        .collect(el, out);
-        for k in below.iter().filter(|k| k.kind == kind && k.tag.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(&el.tag))) {
+        .collect(doc, node, out);
+        for k in below.iter().filter(|k| k.kind == kind && k.tag.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(&el.tag)) && has_child(doc, node, &k.child)) {
             out.merge(&k.dep);
         }
     }
@@ -1240,6 +1317,9 @@ struct Marks<'d> {
     /// Elements [`Marks::has_scope`] went up from or through, and those it asked as preceding
     /// siblings (the ones before them were asked, too).
     has_asked: (HashSet<NodeId>, HashSet<NodeId>),
+    /// Elements [`Marks::has_subject`] asked (and whether as siblings): several changes lead to
+    /// the same ones, and within a pass the answer is the same.
+    has_answered: HashSet<(NodeId, bool)>,
     /// Subtrees whose `:has()` subjects are restyled without their cached
     /// results being re-evaluated: (root, root itself included). Their
     /// entries are dropped once marking is done ([`Marks::drop_stale_has`]).
@@ -1408,7 +1488,7 @@ impl Marks<'_> {
                     found.extend(&all[1..]);
                     continue;
                 }
-                for &n in all.iter().filter(|&&n| doc.element(n).is_some_and(|el| a.feature.matches(el))) {
+                for &n in all.iter().filter(|&&n| doc.element(n).is_some_and(|el| a.is(el))) {
                     if a.direct {
                         found.extend(doc.child_elements(n));
                     } else {
@@ -1573,7 +1653,7 @@ impl Marks<'_> {
             return;
         }
         self.mark(a, N_SELF);
-        if !self.has_global || self.global {
+        if !self.has_global || self.global || !self.has_answered.insert((a, sibling)) {
             return;
         }
         let rules = self.has_rules;
@@ -1621,13 +1701,13 @@ impl Marks<'_> {
                 let Some(el) = doc.element(s) else { continue };
                 let mut dep = Dep::default();
                 if nearest {
-                    sd.collect(Sibling::First, el, &below, &mut dep);
+                    sd.collect(Sibling::First, doc, s, &below, &mut dep);
                 }
-                sd.collect(Sibling::NthFwd, el, &below, &mut dep);
+                sd.collect(Sibling::NthFwd, doc, s, &below, &mut dep);
                 if el.tag.eq_ignore_ascii_case(tag) {
-                    sd.collect(Sibling::TypeFwd, el, &below, &mut dep);
+                    sd.collect(Sibling::TypeFwd, doc, s, &below, &mut dep);
                 }
-                sd.collect(Sibling::Follow, el, &below, &mut dep);
+                sd.collect(Sibling::Follow, doc, s, &below, &mut dep);
                 nearest = false;
                 has |= self.apply_structural(s, &dep, scoped);
                 if sd.nth_fwd.rel | sd.type_fwd.rel | sd.follow.rel == 0 {
@@ -1646,11 +1726,11 @@ impl Marks<'_> {
                 let Some(el) = doc.element(s) else { continue };
                 let mut dep = Dep::default();
                 if nearest {
-                    sd.collect(Sibling::Last, el, &below, &mut dep);
+                    sd.collect(Sibling::Last, doc, s, &below, &mut dep);
                 }
-                sd.collect(Sibling::NthBack, el, &below, &mut dep);
+                sd.collect(Sibling::NthBack, doc, s, &below, &mut dep);
                 if el.tag.eq_ignore_ascii_case(tag) {
-                    sd.collect(Sibling::TypeBack, el, &below, &mut dep);
+                    sd.collect(Sibling::TypeBack, doc, s, &below, &mut dep);
                 }
                 nearest = false;
                 if (dep.rel | dep.has_rel) & R_SIB != 0 {
@@ -1664,9 +1744,11 @@ impl Marks<'_> {
             let mut cur = relates.and_then(|s| doc.next_sibling(s));
             while let Some(s) = cur.filter(|&s| s != child) {
                 cur = doc.next_sibling(s);
-                let Some(el) = doc.element(s) else { continue };
+                if doc.element(s).is_none() {
+                    continue;
+                }
                 let mut dep = Dep::default();
-                sd.collect(Sibling::Follow, el, &below, &mut dep);
+                sd.collect(Sibling::Follow, doc, s, &below, &mut dep);
                 has |= self.apply_structural(s, &dep, scoped);
             }
         }
@@ -1684,11 +1766,11 @@ impl Marks<'_> {
             let Some(el) = doc.element(k) else { continue };
             let mut dep = Dep::default();
             for kind in [Sibling::First, Sibling::Last, Sibling::NthFwd, Sibling::NthBack, Sibling::Follow] {
-                sd.collect(kind, el, &below, &mut dep);
+                sd.collect(kind, doc, k, &below, &mut dep);
             }
             if tags.iter().any(|t| el.tag.eq_ignore_ascii_case(t)) {
-                sd.collect(Sibling::TypeFwd, el, &below, &mut dep);
-                sd.collect(Sibling::TypeBack, el, &below, &mut dep);
+                sd.collect(Sibling::TypeFwd, doc, k, &below, &mut dep);
+                sd.collect(Sibling::TypeBack, doc, k, &below, &mut dep);
             }
             has |= self.apply_structural(k, &dep, scoped);
         }
@@ -2499,7 +2581,7 @@ impl StyleEngine {
             }
         }
         let forced = std::mem::take(&mut self.forced);
-        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_asked: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subjects_below: &inval.has_subjects_below, has_subtrees: Vec::new(), has_flips: Vec::new(), has_come: HashSet::new() };
+        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_asked: Default::default(), has_answered: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subjects_below: &inval.has_subjects_below, has_subtrees: Vec::new(), has_flips: Vec::new(), has_come: HashSet::new() };
         if inval.has_has {
             m.has_come.extend(log.entries.iter().filter_map(|mu| match mu {
                 Mutation::Children { parent, child } if doc.parent(*child) == Some(*parent) => Some(*child),
@@ -2663,7 +2745,11 @@ impl StyleEngine {
                     let mut dep = inval.attrs.get(name.as_str()).cloned().unwrap_or_default();
                     let new = doc.attr(node, name);
                     if let Some(sels) = inval.attr_sels.get(name.as_str()) {
-                        for (a, d) in sels {
+                        let el = doc.element(node);
+                        for (a, names, d) in sels {
+                            if names.as_ref().is_some_and(|n| !el.is_some_and(|el| n.match_el(el))) {
+                                continue;
+                            }
                             if a.any_namespace || a.namespace.is_some() || rabbithole_css::selector::attr_value_matches(a, old.as_deref()) != rabbithole_css::selector::attr_value_matches(a, new) {
                                 dep.merge(d);
                             }
@@ -2805,9 +2891,8 @@ impl StyleEngine {
         }
         if inval.form_state.rel != 0 {
             for e in form_state_flips(doc, log, &left) {
-                let Some(el) = doc.element(e) else { continue };
                 let mut dep = Dep::default();
-                inval.form_state.collect(el, &mut dep);
+                inval.form_state.collect(doc, e, &mut dep);
                 if dep.rel | dep.has_rel != 0 {
                     m.apply_state(e, &dep, &mut scoped);
                 }
