@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::pointer::PointerUp;
-use rabbithole_engine::{ClickAction, Engine, Page, TouchAction, TouchPhase, Viewport};
+use rabbithole_engine::{ClickAction, Engine, Page, ScrollInput, ScrollStep, TouchAction, TouchPhase, Viewport};
 use serde_json::Value;
 
 use crate::discover::TestId;
@@ -245,18 +245,15 @@ impl Finger {
 }
 
 /// A user scroll by (dx, dy) over viewport point `at`, as the app applies
-/// it: the scroller there, else the page, then its `scroll` event.
-fn user_scroll(engine: &Engine, page: &mut Page, at: (f32, f32), dx: f32, dy: f32) {
-    let doc = (at.0 + page.page_scroll.0, at.1 + page.page_scroll.1);
-    let container = page.layout.scroll_container_under_axes(&page.doc, doc, at, (dx != 0.0, dy != 0.0)).map(|i| i.node);
-    if engine.scroll_at_view(page, doc, at, dx, dy) {
-        if let Some(node) = container {
+/// it: what is there, else the page, then its `scroll` event.
+fn user_scroll(engine: &Engine, page: &mut Page, at: (f32, f32), dx: f32, dy: f32, input: ScrollInput) {
+    match engine.user_scroll_step(page, at, dx, dy, input) {
+        ScrollStep::Moved(Some(node)) => {
             let _ = engine.dispatch_event(page, node, "scroll", rabbithole_engine::script::EventInit::simple(false, false));
+            return;
         }
-        return;
-    }
-    if engine.overscroll_contained(page, doc, at, dx, dy) {
-        return;
+        ScrollStep::Moved(None) | ScrollStep::Kept => return,
+        ScrollStep::Free => {}
     }
     let max = ((page.content_width() - page.viewport.width).max(0.0), (page.content_height() - page.viewport.height).max(0.0));
     let (sx, sy) = page.page_scroll;
@@ -279,7 +276,7 @@ fn touch_pan(engine: &Engine, page: &mut Page, f: &mut Finger) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
-    user_scroll(engine, page, f.pos, dx, dy);
+    user_scroll(engine, page, f.start, dx, dy, ScrollInput::Touch);
 }
 
 /// One action of a touch pointer source: the events of a finger, with the
@@ -418,7 +415,8 @@ fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<
                             let (x, y, dx, dy) = (num(&a["x"]), num(&a["y"]), num(&a["deltaX"]), num(&a["deltaY"]));
                             let (prevented, _) = engine.wheel(page, x, y, dx, dy, m);
                             if !prevented {
-                                user_scroll(engine, page, (x, y), dx, dy);
+                                engine.hold_user_scroll(page, false); // (Each action is a scroll of its own.)
+                                user_scroll(engine, page, (x, y), dx, dy, ScrollInput::Wheel);
                             }
                         }
                         ("pointer", "pointerUp") => {

@@ -655,7 +655,7 @@ mod tests {
         let mut verdict = |page: &rabbithole_engine::Page| {
             a.tabs[at].state.overscroll_kept = engine.overscroll_kept(page);
             a.tabs[at].state.scroll_lock_y = engine.viewport_scroll_lock(page).1;
-            let said = Some(engine.pull_reaches_page(page, (200.0, 100.0), (200.0, 100.0)));
+            let said = Some(engine.pull_reaches_page(page, (200.0, 100.0)));
             Drag { dy: 30.0, from_top: a.page_at_top(), browsers: true, pulls_page: said, ..a.pull_state() }.verdict()
         };
         assert_eq!(verdict(&page), Verdict::No(Why::Overscroll));

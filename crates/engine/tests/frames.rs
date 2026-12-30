@@ -3400,11 +3400,12 @@ fn setting_the_same_frame_src_again_loads_it_again() {
 #[test]
 fn overscroll_behavior_on_a_frame_root_keeps_the_scroll_inside() {
     let mut engine = engine();
-    let page = load(&mut engine, r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 200px; height: 100px }</style>
+    let mut page = load(&mut engine, r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 200px; height: 100px }</style>
         <iframe srcdoc="<style>:root { overscroll-behavior-y: contain }</style>"></iframe>"#);
-    assert!(engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), 0.0, -10.0));
-    assert!(!engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), -10.0, 0.0));
-    assert!(!engine.overscroll_contained(&page, (50.0, 300.0), (50.0, 300.0), 0.0, -10.0));
+    use rabbithole_engine::{ScrollInput::Wheel, ScrollStep::{Free, Kept}};
+    assert_eq!(engine.user_scroll_step(&mut page, (50.0, 50.0), 0.0, -10.0, Wheel), Kept);
+    assert_eq!(engine.user_scroll_step(&mut page, (50.0, 50.0), -10.0, 0.0, Wheel), Free);
+    assert_eq!(engine.user_scroll_step(&mut page, (50.0, 300.0), 0.0, -10.0, Wheel), Free);
 }
 
 #[test]
@@ -3417,7 +3418,7 @@ fn a_pull_reaches_the_page_only_where_nothing_above_can_scroll() {
         <iframe srcdoc="<style>body { margin: 0; height: 900px }</style>"></iframe>
         <iframe srcdoc="<style>body { overscroll-behavior: none }</style>"></iframe>"#);
     settle(&engine, &mut page);
-    let reaches = |page: &rabbithole_engine::Page, y: f32| engine.pull_reaches_page(page, (50.0, y), (50.0, y));
+    let reaches = |page: &rabbithole_engine::Page, y: f32| engine.pull_reaches_page(page, (50.0, y));
     assert!(reaches(&page, 50.0), "both scrollers at their top");
     assert!(!reaches(&page, 150.0), "contain");
     assert!(reaches(&page, 250.0), "a frame at its top");

@@ -57,6 +57,7 @@ mod textarea;
 mod sizes;
 mod text;
 mod userscroll;
+pub use userscroll::{ScrollInput, ScrollStep};
 mod view_transition;
 mod visual;
 
@@ -4601,78 +4602,6 @@ impl Engine {
         }
     }
 
-    /// Scroll the innermost scroll container under (x, y) (document
-    /// coordinates) by (dx, dy). Returns false when there is none (the
-    /// caller should scroll the page instead) or it is already at its limit.
-    pub fn scroll_at(&self, page: &mut Page, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        self.scroll_at_view(page, (x, y), (x, y), dx, dy)
-    }
-
-    /// [`Self::scroll_at`] for a point given in document coordinates and
-    /// in viewport coordinates (the latter locates fixed boxes).
-    pub fn scroll_at_view(&self, page: &mut Page, doc: (f32, f32), view: (f32, f32), dx: f32, dy: f32) -> bool {
-        let (x, y) = doc;
-        // A frame that is at its end hands the step to the containers
-        // around it, then to the caller (the page).
-        if self.frame_scroll_at(page, x, y, dx, dy) == Some(true) {
-            return true;
-        }
-        let Some(info) = page.layout.scroll_container_under_axes(&page.doc, doc, view, (dx != 0.0, dy != 0.0)) else {
-            return false;
-        };
-        let (end_x, end_y) = info.end;
-        let nx = if info.user_axes.0 { clamp_scroll(info.offset.0 + dx, end_x) } else { info.offset.0 };
-        let ny = if info.user_axes.1 { clamp_scroll(info.offset.1 + dy, end_y) } else { info.offset.1 };
-        if (nx, ny) == info.offset {
-            return false;
-        }
-        // With tiled rendering a step by the user lands on a whole device pixel, so the
-        // contents move by whole pixels and what was painted can be kept. A step too small to move
-        // a pixel keeps its fraction. Untiled rendering keeps the offset as it is.
-        let tiled = crate::tiles::enabled();
-        let snap = |old: f32, new: f32, end: f32| {
-            if !tiled || new == old {
-                return new;
-            }
-            let dpr = self.device_pixel_ratio.max(1.0);
-            let to = clamp_scroll((new * dpr).round() / dpr, end);
-            if to != old { to } else { new }
-        };
-        let (nx, ny) = (snap(info.offset.0, nx, end_x), snap(info.offset.1, ny, end_y));
-        let delta = (nx - info.offset.0, ny - info.offset.1);
-        page.initial_scroll.note_scroll(Some(info.node));
-        if let Some(from) = page.layout.box_of(&page.doc, info.node).map(|b| b.scroll_offset) {
-            self.note_user_scroll(page, Some(info.node), from);
-        }
-        self.apply_scroll_motion(page, info.node, info.axes.to_layout((nx, ny)), Some(delta));
-        true
-    }
-
-    /// Whether `overscroll-behavior` keeps a user scroll that nothing under
-    /// the point could take from moving the page (CSS Overscroll Behavior 1
-    /// §3): on the scroll container there, or on a frame's root.
-    pub fn overscroll_contained(&self, page: &Page, doc: (f32, f32), view: (f32, f32), dx: f32, dy: f32) -> bool {
-        let contains = |node| {
-            page.styles.get(node).is_some_and(|s| {
-                (dx != 0.0 && s.overscroll_x != rabbithole_style::Overscroll::Auto) || (dy != 0.0 && s.overscroll_y != rabbithole_style::Overscroll::Auto)
-            })
-        };
-        if let Some((node, x, y)) = page.frame_at_viewport(view.0, view.1) {
-            if let Some(child) = page.frames.children.iter().find(|c| c.node == node).and_then(|c| c.page.as_ref()) {
-                let root = child.doc.html_element();
-                let at = (x + child.page_scroll.0, y + child.page_scroll.1);
-                if self.overscroll_contained(child, at, (x, y), dx, dy)
-                    || root.and_then(|n| child.styles.get(n)).is_some_and(|s| {
-                        (dx != 0.0 && s.overscroll_x != rabbithole_style::Overscroll::Auto) || (dy != 0.0 && s.overscroll_y != rabbithole_style::Overscroll::Auto)
-                    })
-                {
-                    return true;
-                }
-            }
-        }
-        page.layout.scroll_container_under_axes(&page.doc, doc, view, (dx != 0.0, dy != 0.0)).is_some_and(|info| contains(info.node))
-    }
-
     /// Whether `overscroll-behavior-y` on the root or the body keeps a scroll
     /// past the top of the page to the page. (Either: pages set it on both.)
     /// Not on a page the user freed (`overlays`): that was part of the lock.
@@ -4680,28 +4609,6 @@ impl Engine {
         if page.overlays_freed() { return false; }
         [page.doc.html_element(), page.doc.body()].into_iter().flatten()
             .any(|n| page.styles.get(n).is_some_and(|s| s.overscroll_y != rabbithole_style::Overscroll::Auto))
-    }
-
-    /// Whether a finger that pulls down at this point pulls the page itself,
-    /// if that is at its top: no scroller or frame around the point has
-    /// anything above to scroll to, and no `overscroll-behavior` keeps the
-    /// scroll inside.
-    pub fn pull_reaches_page(&self, page: &Page, doc: (f32, f32), view: (f32, f32)) -> bool {
-        // (Where the content starts at the bottom the offsets are negative.)
-        let above = |at: f32, end: f32| at > end.min(0.0) + 0.5;
-        if let Some((node, x, y)) = page.frame_at_viewport(view.0, view.1) {
-            if let Some(child) = page.frames.children.iter().find(|c| c.node == node).and_then(|c| c.page.as_ref()) {
-                let at = (x + child.page_scroll.0, y + child.page_scroll.1);
-                if above(child.page_scroll.1, child.viewport_scroll_end().1) || !self.pull_reaches_page(child, at, (x, y)) {
-                    return false;
-                }
-            }
-        }
-        !self.overscroll_kept(page)
-            && page.layout.scroll_containers_under_axes(&page.doc, doc, view, (false, true)).iter().all(|info| {
-                !above(info.offset.1, info.end.1)
-                    && page.styles.get(info.node).is_none_or(|s| s.overscroll_y == rabbithole_style::Overscroll::Auto)
-            })
     }
 
     /// Move a scroll container's contents to `offset` (already clamped).

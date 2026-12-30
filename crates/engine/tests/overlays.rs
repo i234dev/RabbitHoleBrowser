@@ -318,7 +318,7 @@ fn a_bar_under_a_sheet_is_not_taken_with_it() {
 fn a_freed_page_can_be_pulled_down() {
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}<style>html, .stop-scroll {{ overscroll-behavior: none }}</style>", page!("sheet-open")));
-    let pulls = |page: &Page| !e.overscroll_kept(page) && !e.viewport_scroll_lock(page).1 && e.pull_reaches_page(page, (200.0, 100.0), (200.0, 100.0));
+    let pulls = |page: &Page| !e.overscroll_kept(page) && !e.viewport_scroll_lock(page).1 && e.pull_reaches_page(page, (200.0, 100.0));
     assert!(!pulls(&page));
     e.remove_overlays(&mut page, false);
     assert!(pulls(&page));

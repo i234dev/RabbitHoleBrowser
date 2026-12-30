@@ -1021,9 +1021,9 @@ mod video_tests {
     fn a_scrolled_frame_places_its_video_at_the_frame_scroll() {
         let child = CHILD.replace("margin:10px 0 0 12px", "margin:100px 0 300px 12px");
         let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", &child, "", "");
-        assert_frame_layer(&html, 1.0, 1, &|engine, page| { engine.frame_scroll_at(page, 30.0, 30.0, 0.0, 60.0); }, 0);
+        assert_frame_layer(&html, 1.0, 1, &|engine, page| { engine.scroll_at(page, 30.0, 30.0, 0.0, 60.0); }, 0);
         // The frame really scrolled: the video is 40px above where it starts.
-        let (_, page) = frame_scene(&html, 1.0, 1, 0, &|engine, page| { engine.frame_scroll_at(page, 30.0, 30.0, 0.0, 60.0); });
+        let (_, page) = frame_scene(&html, 1.0, 1, 0, &|engine, page| { engine.scroll_at(page, 30.0, 30.0, 0.0, 60.0); });
         assert_eq!(page.frames.children[0].page.as_ref().unwrap().page_scroll.1, 60.0);
     }
 

@@ -1697,3 +1697,21 @@ fn a_download_link_reaches_the_browser_only_after_user_activation() {
     assert!(download.user_activation);
     assert_eq!(download.referrer_policy, rabbithole_engine::net::ReferrerPolicy::NoReferrer);
 }
+
+/// A menu that hangs from the header, over content that comes later in the
+/// document: the wheel and the finger scroll it, not the page.
+#[test]
+fn a_menu_over_the_page_takes_the_wheel_and_the_finger() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<!doctype html><body style='margin:0'><header style='position:relative;z-index:50;height:40px'>\
+        <div style='position:absolute;top:40px;left:-200px;transform:translateX(200px)'><div id=menu style='width:200px;height:100px;overflow-y:auto'><div style='height:900px'></div></div></div>\
+        </header><main style='position:relative'><div style='height:3000px'></div></main>");
+    assert!(frame_with(&rx, |f| f.scroll_container_at_axis((50., 90.), (0., 0.), true)), "the browser asks the page there");
+    h.send(ToContent::Wheel { x: 50., y: 90., dx: 0., dy: 30., mods: Modifiers::default(), scrolled: false, precise: true });
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('menu').scrollTop"), 30.);
+    for _ in 0..3 {
+        h.send(ToContent::TouchScroll { x: 50., y: 90., dx: 0., dy: 20. });
+    }
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('menu').scrollTop"), 90.);
+}
