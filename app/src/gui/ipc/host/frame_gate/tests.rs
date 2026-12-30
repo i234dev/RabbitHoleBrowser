@@ -506,3 +506,70 @@ fn only_a_granted_document_may_cover_the_screen() {
         assert!(!refused.may_fullscreen());
     }
 }
+
+#[test]
+fn a_document_cannot_take_from_the_policy_it_was_delivered_with() {
+    let own = |csp: &[(&str, bool)]| WindowPolicy { csp: csp.iter().map(|(policy, report)| (policy.to_string(), *report)).collect(), ..Default::default() };
+    let header = [
+        ("Content-Security-Policy".to_string(), "script-src 'self', img-src 'none'".to_string()),
+        ("Content-Security-Policy-Report-Only".to_string(), "font-src 'none'".to_string()),
+        ("Referrer-Policy".to_string(), "same-origin".to_string()),
+    ];
+    let known = own(&[("script-src 'self'", false), ("img-src 'none'", false), ("font-src 'none'", true)]).csp;
+    let mut record = DocumentPolicy::default();
+    assert_eq!(record.window(&url(CHILD)), WindowPolicy::default());
+    record.delivered(&url(CHILD), &header);
+    // (It starts before its commit.)
+    for committed in [false, true] {
+        if committed { record.commit(&url(CHILD), false); }
+        let policy = record.window(&url(CHILD));
+        assert_eq!((&policy.csp, policy.referrer), (&known, Some(ReferrerPolicy::SameOrigin)));
+        // It says nothing, less, the same with another kind, or more.
+        for (says, more) in [(&[][..], None), (&[("img-src 'none'", false)][..], None), (&[("script-src 'self'", true), ("font-src 'none'", false)][..], Some(2)), (&[("style-src 'self'", false)][..], Some(1))] {
+            let mut policy = policy.clone();
+            policy.add(own(says));
+            assert_eq!(policy.csp[..known.len()], known[..], "{says:?}");
+            assert_eq!(policy.csp.len(), known.len() + more.unwrap_or(0), "{says:?}");
+        }
+        // More than fits closes it.
+        let many: Vec<String> = (0..200).map(|n| format!("img-src https://{n}.test")).collect();
+        let mut policy = policy.clone();
+        policy.add(WindowPolicy { csp: many.into_iter().map(|p| (p, false)).collect(), ..Default::default() });
+        assert!(policy.csp.len() < 80 && policy.csp.last().unwrap() == &("default-src 'none'".to_string(), false));
+    }
+    // Another address of its origin, without a delivery, is under it too; another origin is not.
+    assert_eq!(record.window(&url("https://child.test/other")).csp, known);
+    assert_eq!(record.window(&url(FOREIGN)), WindowPolicy::default());
+}
+
+#[test]
+fn a_document_that_does_not_say_it_is_there_opens_windows_under_its_policy() {
+    let header = |policy: &str| vec![("content-security-policy".to_string(), policy.to_string()), ("content-type".to_string(), "text/html".to_string())];
+    let texts = |record: &DocumentPolicy| record.asking().csp.into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+    let mut record = DocumentPolicy::default();
+    record.delivered(&url(CHILD), &header("img-src 'none'"));
+    assert_eq!(texts(&record), ["img-src 'none'"], "delivered, and silent");
+    // A blank document does not speak for it.
+    record.window(&url("about:blank"));
+    assert_eq!(texts(&record), ["img-src 'none'"]);
+    record.window(&url(CHILD));
+    assert!(texts(&record).is_empty(), "the window has it already");
+    record.commit(&url(CHILD), false);
+    assert_eq!(texts(&record), ["img-src 'none'"]);
+    // The next one, while either may be asking, and once it has spoken.
+    record.delivered(&url(CHILD), &header("font-src 'none'"));
+    assert_eq!(texts(&record), ["img-src 'none'", "font-src 'none'"]);
+    record.window(&url(CHILD));
+    assert!(texts(&record).is_empty());
+    record.commit(&url(CHILD), false);
+    assert_eq!(texts(&record), ["font-src 'none'"]);
+    // A file to save changes nothing for the page that stays.
+    let mut file = header("sandbox");
+    file.push(("content-disposition".into(), "attachment".into()));
+    record.delivered(&url(CHILD), &file);
+    assert_eq!(texts(&record), ["font-src 'none'"]);
+    // Nor for one of its origin that starts without a response.
+    assert_eq!(record.window(&url("https://child.test/other")).csp, [("font-src 'none'".to_string(), false)]);
+    record.commit(&url("https://child.test/other"), false);
+    assert_eq!(texts(&record), ["font-src 'none'"]);
+}

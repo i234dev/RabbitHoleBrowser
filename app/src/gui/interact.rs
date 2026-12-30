@@ -2203,6 +2203,16 @@ mod link_menu_tests {
             assert_eq!(app.status.as_ref().unwrap().0, "This link requires an explicit selection.");
         }
         assert_eq!(from(&mut app, "https://example.test/", FromContent::OpenTab(Request::get(u("about:blank")))).1, 1);
+        // A data: document is the user's to open, or its own to load again.
+        let (data, web) = (u("data:text/html,y"), Initiator::of(&u("https://example.test/")));
+        assert_eq!(from(&mut app, "https://example.test/", FromContent::OpenTab(Request::get(data.clone()).from_client(web.clone()))).1, 0);
+        for (page, client, may) in [("https://example.test/", web.clone(), false), ("data:text/html,x", Initiator::default(), false),
+            ("data:text/html,y", Initiator::default(), true), ("about:history", Initiator::Browser, true)] {
+            app.tabs[idx].current_url = Some(u(page));
+            assert_eq!(app.page_may_open(idx, &data, &client, false), may, "{page}");
+        }
+        app.tabs[idx].current_url = Some(u("https://example.test/"));
+        assert!(app.page_may_open(idx, &u("data:application/zip,x"), &web, false), "something to save");
         if !crate::gui::ipc::sites::active() {
             assert_eq!(from(&mut app, "about:history", navigate(clear)), (false, 0), "the browser's own page");
         }

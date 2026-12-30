@@ -56,11 +56,16 @@ struct Prepared {
     fetcher: rabbithole_net::Fetcher,
     request: Request,
     origin: String,
+    csp: Vec<rabbithole_net::csp::Policy>,
 }
 
 impl Prepared {
     fn run(&self) -> Option<Response> {
-        let response = self.fetcher.request(&self.request).ok()?;
+        let (response, urls) = self.fetcher.request_with_url_list(&self.request).ok()?;
+        let origins = crate::response_origins(&response, &urls);
+        if !crate::sources::Sources::new(&self.csp).accept("img-src", &self.request.url, &origins) {
+            return None;
+        }
         let cors = self.request.mode == Some(RequestMode::Cors) && rabbithole_net::cors_enforced();
         ((200..300).contains(&response.status) && (cors || response.url.origin() == self.origin)).then_some(response)
     }
@@ -85,7 +90,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn prepare_with(&self, url: &Url, max_body: usize, options: Option<&UrlRequest>) -> Option<Prepared> {
-        if !self.loader.load_images || !url.is_http() {
+        if !self.loader.load_images || !url.is_http() || !crate::sources::Sources::new(&self.cache.policies).ask("img-src", url) {
             return None;
         }
         let origin = self.inherited_origin.map(str::to_string).unwrap_or_else(|| self.page_url.origin());
@@ -108,7 +113,7 @@ impl<'a> Resolver<'a> {
         crate::report_timings_to(&mut fetcher, self.timings);
         fetcher.restrict_local_network(self.restrictions);
         fetcher.max_body = max_body;
-        Some(Prepared { fetcher, request, origin })
+        Some(Prepared { fetcher, request, origin, csp: self.cache.policies.clone() })
     }
 
     fn at_document<'b>(&'b self, url: &'b Url) -> Resolver<'b> {

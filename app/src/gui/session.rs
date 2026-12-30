@@ -3411,8 +3411,8 @@ mod frame_link_tests {
         }
         // What opens a tab, and what asks the server for its page: until it has, on a slow machine.
         let shut = ["/sandboxed", "/popups", "/nested"].iter().any(|p| page.ends_with(p));
-        let opens = !shut && !matches!(case, "javascript" | "file" | "enter");
-        let asks = opens && !matches!(case, "about-blank" | "about-history" | "data" | "blob");
+        let opens = !shut && !matches!(case, "javascript" | "file" | "data" | "enter");
+        let asks = opens && !matches!(case, "about-blank" | "about-history" | "blob");
         s.pump_until(LONG, |s| !opens || (s.app.tabs.len() > 1 && (!asks || !seen.lock().unwrap().is_empty())));
         s.run_script("wait 0.5");
         let mut requests = seen.lock().unwrap().clone();
@@ -3447,7 +3447,7 @@ mod frame_link_tests {
             // opener); a frame has none, so only the load counts.
             let same = |line: &str| if case == "window-open" { line.split(" new=").next().unwrap_or_default().to_string() } else { line.to_string() };
             if same(&top) != same(&framed) && case != "enter" { differ.push(format!("top {top}\nframe {framed}")); }
-            let opens = !matches!(case, "javascript" | "file" | "enter");
+            let opens = !matches!(case, "javascript" | "file" | "data" | "enter");
             assert_eq!(framed.contains("tabs=2"), opens, "{framed}");
             // What the page opens comes to the front; what the user asks for
             // in the background stays there.

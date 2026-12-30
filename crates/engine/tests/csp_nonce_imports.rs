@@ -69,3 +69,21 @@ fn imports_use_the_nonce_of_their_frames_script() {
     }
     assert_eq!(page.doc.title().unwrap_or_default(), "a:ok b:ok");
 }
+
+/// The nodes of a page have the numbers of those of the page before.
+#[test]
+fn a_nonce_set_by_a_script_stays_in_its_document() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let url = Url::parse("https://example.test/").unwrap();
+    for set in ["", "n", "other"] {
+        let first = format!("<!doctype html><body><script>for (let i = 0; i < 40; i++) document.body.append(Object.assign(document.createElement('p'), {{ nonce: '{set}' }}));</script>");
+        drop(engine.load_html(&first, url.clone(), VIEW));
+        let mut page = engine.load_html(
+            "<!doctype html><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'\"><body><p>a<p>b<p>c<script nonce=n>var ran = 'parsed ';</script><script>ran += 'plain ';</script><script nonce=n>
+            for (const nonce of ['', 'n']) { const s = document.createElement('script'); s.textContent = `ran += 'made${nonce} '`; if (nonce) s.nonce = nonce; document.body.append(s); }</script>",
+            url.clone(), VIEW);
+        assert_eq!(engine.eval_in_page(&mut page, "ran").trim_matches('\''), "parsed maden ", "after a page that set {set:?}");
+    }
+}

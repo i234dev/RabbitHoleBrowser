@@ -98,7 +98,7 @@ pub use navapi::{set_permission_override, POLICY_FEATURES};
 mod csp;
 mod reporting;
 mod windows;
-pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
+pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest, WindowPolicy};
 mod workers;
 mod console;
 pub use console::{ConsoleEvaluation, ConsolePoll};
@@ -824,6 +824,7 @@ impl ScriptHost {
             select_events: std::collections::VecDeque::new(),
             frames_pending_setup: Vec::new(),
             file_input_values: HashMap::default(),
+            element_nonces: HashMap::default(),
             implicitly_focusable: HashSet::default(),
             mutation_records: HashMap::default(),
             recorded_docs: HashSet::default(),
@@ -2240,6 +2241,12 @@ impl ScriptHost {
             Some(url) => crate::csp::blocks_style_link(realm, n, url),
             None => crate::csp::blocks_inline_style(realm, n, effective, source),
         })
+    }
+
+    /// Report `violations` already found of a request of `node` for `url`.
+    pub fn csp_report_found(&mut self, env: &mut dyn HostEnv, node: NodeId, url: &Url, violations: &[rabbithole_net::csp::Violation]) {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| violations.iter().for_each(|v| crate::csp::report(realm, v, url, Some(n))));
     }
 
     /// The referrer policy of requests from this realm: a worker's own,

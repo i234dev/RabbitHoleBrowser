@@ -183,7 +183,7 @@
         });
         return st.loaded;
       }
-      g.fetch(st.cssUrl).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }).then((buf) => {
+      N.fetchFont(st.cssUrl).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }).then((buf) => {
         // Workers have no style engine: the face is given to the canvas
         // text renderer directly.
         if (!g.document) { st.binary = new Uint8Array(buf); registerWorkerFace(this); return; }

@@ -157,3 +157,26 @@ fn popup_navigated_to_about_srcdoc_gets_an_opaque_error_page() {
     settle(&engine, &mut page);
     assert_js(&engine, &mut page, "var blocked = false; try { w.origin; } catch (e) { blocked = e.name === 'SecurityError'; } blocked");
 }
+
+#[test]
+fn a_page_with_a_strict_policy_still_writes_into_its_blank_windows() {
+    let (engine, mut page) = load("<!doctype html><meta http-equiv=Content-Security-Policy content=\"default-src 'self'; script-src 'nonce-n'; style-src 'nonce-n'\"><body></body>");
+    // Through the DOM, and as a print window: with the nonce, scripts and styles of its own too.
+    assert_js(&engine, &mut page, r#"(function () {
+        var w = window.open('about:blank', '_blank');
+        w.document.title = 'Receipt';
+        w.document.body.innerHTML = '<p id=p>text</p>';
+        w.document.getElementById('p').style.color = 'red';
+        return w.document.body.textContent === 'text' && w.document.title === 'Receipt' && w.getComputedStyle(w.document.getElementById('p')).color === 'rgb(255, 0, 0)';
+    })()"#);
+    assert_js(&engine, &mut page, r#"(function () {
+        window.w = window.open('', 'print');
+        w.document.open();
+        w.document.write('<!doctype html><title>Print</title><style nonce=n>p { margin-left: 5px }</style><style>p { margin-left: 9px }</style><p id=p>text</p>'
+            + '<script nonce=n>window.ran = 1<\/script><script>window.other = 1<\/script>');
+        w.document.close();
+        return true;
+    })()"#);
+    settle(&engine, &mut page);
+    assert_js(&engine, &mut page, "w.document.title === 'Print' && w.ran === 1 && w.other === undefined && w.getComputedStyle(w.document.getElementById('p')).marginLeft === '5px'");
+}

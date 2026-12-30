@@ -5,6 +5,7 @@
 use rabbithole_engine::net::Initiator;
 use super::{lock, policy::{NetPlan, Scope}, FetchError, Request, ToContent, Url};
 use crate::gui::ipc::embedding::{self, Embedding, Sender};
+use rabbithole_engine::script::WindowPolicy;
 use rabbithole_engine::{FeatureSet, ALL_FEATURES};
 use rabbithole_engine::net::{cors, mime::is_http_token, Destination, RedirectHandoff, RequestMode};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,19 +61,58 @@ fn policy_header(headers: &[(String, String)]) -> Option<String> {
     (!values.is_empty()).then(|| values.join(", "))
 }
 
-/// The browser's record of a top-level tab's policy header: what it delivered
+/// What a delivered document's headers say.
+#[derive(Clone, Default)]
+struct Header {
+    permissions: Option<String>,
+    window: WindowPolicy,
+    /// It goes to a file: no document comes of it.
+    saved: bool,
+}
+
+/// The browser's record of a top-level tab's policy headers: what it delivered
 /// last, and what the committed document came with.
 #[derive(Default)]
 pub(super) struct DocumentPolicy {
-    delivered: Option<(Url, Option<String>)>,
-    committed: Option<(String, Option<String>)>,
+    delivered: Option<(Url, Header)>,
+    committed: Option<(String, Header)>,
+    /// The document of `delivered` has said that it is there.
+    announced: bool,
     /// Some document has committed here, whatever it was.
     started: bool,
 }
 
 impl DocumentPolicy {
     fn delivered(&mut self, url: &Url, headers: &[(String, String)]) {
-        self.delivered = Some((url.clone(), policy_header(headers)));
+        let named = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+        let saved = rabbithole_engine::is_download(named("content-disposition"), named("content-type").unwrap_or(""));
+        self.announced = false;
+        self.delivered = Some((url.clone(), Header { permissions: policy_header(headers), window: WindowPolicy::from_headers(headers, url), saved }));
+    }
+
+    /// What a window that the document now starting at `url` opens takes from
+    /// it, as far as the browser knows: by the same rules as [`Self::commit`],
+    /// which comes after.
+    pub(super) fn window(&mut self, url: &Url) -> WindowPolicy {
+        self.announced |= !url.is_blank_document();
+        match &self.delivered {
+            Some((_, header)) if !header.saved => header.window.clone(),
+            _ => self.committed.as_ref().filter(|(known, _)| *known == url.origin()).map(|(_, header)| header.window.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// What the document that now asks for a window has at least, for one that
+    /// does not say it is there. Until it says so it may be the one delivered
+    /// last or the one before: both count.
+    pub(super) fn asking(&self) -> WindowPolicy {
+        let mut out = WindowPolicy::default();
+        if self.delivered.is_some() && self.announced { return out; }
+        let delivered = self.delivered.as_ref().map(|(_, header)| header).filter(|header| !header.saved);
+        for header in self.committed.iter().map(|(_, header)| header).chain(delivered) {
+            // (A `<meta>` may have changed the referrer policy since.)
+            out.add(WindowPolicy { referrer: None, ..header.window.clone() });
+        }
+        out
     }
 
     /// A document delivered since the last commit is this one, whatever the
@@ -86,8 +126,9 @@ impl DocumentPolicy {
         let inherited = initial_blank && first && self.delivered.is_none() && url.is_blank_document();
         let network_response = self.delivered.as_ref().is_some_and(|(source, _)| source.origin() == origin);
         self.committed = match self.delivered.take() {
-            Some((_, header)) => Some((origin, header)),
-            None => self.committed.take().filter(|(known, _)| *known == origin),
+            Some((_, header)) if !header.saved => Some((origin, header)),
+            // (A file that was saved since says nothing of this document.)
+            _ => self.committed.take().filter(|(known, _)| *known == origin),
         };
         inherited || network_response
     }
@@ -95,7 +136,7 @@ impl DocumentPolicy {
     /// A top-level document has no containers: all features are its to pass
     /// on, as far as its header goes.
     pub(super) fn sender(&self) -> Sender {
-        Sender { granted: ALL_FEATURES, header: self.committed.as_ref().and_then(|(_, header)| header.clone()) }
+        Sender { granted: ALL_FEATURES, header: self.committed.as_ref().and_then(|(_, header)| header.permissions.clone()) }
     }
 }
 

@@ -19,6 +19,13 @@ pub struct Policy {
     self_url: Url,
 }
 
+impl Policy {
+    /// Whose requests the policy is for, or the creator of who makes them.
+    pub fn client(&self) -> crate::Initiator {
+        crate::Initiator::of(&self.self_url)
+    }
+}
+
 /// A request blocked (or reported) by a policy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Violation {

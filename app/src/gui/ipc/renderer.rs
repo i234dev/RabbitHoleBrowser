@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
 use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CancelToken, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
-use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
+use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest, WindowPolicy};
 use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
 
 #[cfg(not(target_os = "android"))]
@@ -1121,8 +1121,8 @@ impl WindowHost for RemoteWindowHost {
     fn disown(&self, source: u64) {
         self.rpc.notify(self.tab, self.epoch, RpcCall::WindowDisown { source });
     }
-    fn document_changed(&self, id: u64, url: Url, origin: String) {
-        self.rpc.notify(self.tab, self.epoch, RpcCall::WindowDocumentChanged { id, url, origin });
+    fn document_changed(&self, id: u64, url: Url, origin: String, policy: WindowPolicy) {
+        self.rpc.notify(self.tab, self.epoch, RpcCall::WindowDocumentChanged { id, url, origin, policy });
     }
 }
 

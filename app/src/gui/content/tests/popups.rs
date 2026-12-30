@@ -18,7 +18,8 @@ impl Server {
             let path=line.split_whitespace().nth(1).unwrap_or("/").to_owned();
             loop{line.clear();if std::io::BufRead::read_line(&mut reader,&mut line).unwrap_or(0)==0||line=="\r\n"{break;}}
             let body=if path=="/callback" {r#"<!doctype html><title>Callback</title><script>opener.postMessage({kind:'callback',value:42},location.origin);close();</script>"#}else{"<!doctype html><title>Popup parent</title><body>local fixture</body>"};
-            let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            let policy=if path.starts_with("/strict"){"Content-Security-Policy: script-src 'nonce-n'; img-src 'none'\r\nReferrer-Policy: no-referrer\r\n"}else{""};
+            let _=write!(stream,"HTTP/1.1 200 OK\r\n{policy}Content-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
         });Self{origin,stop,task:Some(task)}
     }
 }
@@ -34,9 +35,10 @@ impl Ui {
         let mut cfg=config(ViewSize::new(320,240,1.0));cfg.window_context=Some(binding);
         let handle=ContentHandle::spawn(tab,epoch,cfg,self.sink.clone());handle.send(ToContent::SetActive(true));self.handles.insert(tab,handle);
     }
-    fn parent(&mut self,origin:&str)->u64 {
+    fn parent(&mut self,origin:&str)->u64 {self.parent_at(origin,"parent")}
+    fn parent_at(&mut self,origin:&str,path:&str)->u64 {
         let tab=self.next_tab;self.next_tab+=1;let binding=self.registry.reserve_tab(tab,1);self.spawn(tab,1,binding);
-        self.handles[&tab].send(ToContent::Navigate{request:Request::get(url(&format!("{origin}/parent"))),push_history:true});
+        self.handles[&tab].send(ToContent::Navigate{request:Request::get(url(&format!("{origin}/{path}"))),push_history:true});
         self.until_commit(tab,"Popup parent");tab
     }
     fn pump(&mut self,timeout:Duration)->Option<(u64,FromContent)>{
@@ -127,4 +129,38 @@ fn gui_popup_messages_and_close_cross_renderer_processes(){
     ui.until(child,"got==='ping2'");
     assert_eq!(ui.eval(parent,"p.close();p.closed"),"true");
     ui.until(parent,"p.closed===true");
+}
+
+/// The scripts that run in the document: one without the nonce, one with it.
+const TRIES:&str="(()=>{window.ran='';for(const [name,nonce] of [['plain',''],['nonce','n']]){\
+    const s=document.createElement('script');s.textContent=`ran+='${name} '`;if(nonce)s.nonce=nonce;document.documentElement.append(s);}return ran.trim()})()";
+
+fn blank_windows_keep_the_policy_of_their_opener(){
+    let server=Server::new();
+    for (path,got) in [("parent","plain nonce"),("strict","nonce")]{
+        let mut ui=Ui::new();let parent=ui.parent_at(&server.origin,path);
+        for (i,open) in ["open('','one')!==null","open('about:blank')!==null","open('','three','noopener')===null"].into_iter().enumerate(){
+            assert_eq!(ui.eval(parent,open),"true","{path}: {open}");ui.opened_count(i+1);
+            let(context,child)=ui.opened[i];ui.until(child,"document.readyState!=='loading'");
+            assert_eq!(ui.registry.info(context).unwrap().origin,server.origin);
+            assert_eq!(ui.eval(child,TRIES).trim_matches('"'),got,"{path}: {open}");
+            // Its own document.open keeps it.
+            ui.eval(child,"document.open();document.write('<!doctype html><title>Written</title><body>x');document.close();1");
+            ui.until(child,"document.title==='Written'");
+            assert_eq!(ui.eval(child,TRIES).trim_matches('"'),got,"{path}: {open}: written");
+            // So does a reload, as the browser asks for one.
+            ui.commits.clear();
+            ui.handles[&child].send(ToContent::LoadHtml{html:"<!doctype html><title>Again</title><head></head>".into(),url:url("about:blank"),push_history:false});
+            ui.until_commit(child,"Again");
+            assert_eq!(ui.eval(child,TRIES).trim_matches('"'),got,"{path}: {open}: reloaded");
+        }
+    }
+}
+#[test]
+fn gui_popup_blank_keeps_the_policy_of_its_opener(){blank_windows_keep_the_policy_of_their_opener();}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn gui_popup_blank_keeps_the_policy_of_its_opener_in_another_process(){
+    crate::gui::ipc::host::tests::use_test_renderer();let _processes=crate::gui::ipc::host::tests::TestHost::new(crate::gui::ipc::host::ProcessModel::PerTab,16);
+    blank_windows_keep_the_policy_of_their_opener();
 }

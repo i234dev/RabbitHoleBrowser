@@ -456,6 +456,9 @@ pub struct HostState {
     pub frames_pending_setup: Vec<NodeId>,
     /// `value` of file inputs with selected files (C:\fakepath\name).
     pub file_input_values: HashMap<NodeRef, String>,
+    /// [[CryptographicNonce]] slots of elements whose nonce was set since
+    /// parsing (absent: the parsed nonce attribute's value).
+    pub element_nonces: HashMap<NodeRef, String>,
     /// Elements focusable through a platform-provided behavior.
     pub implicitly_focusable: HashSet<NodeRef>,
     pub mutation_records: HashMap<ObjectId, Vec<MutationRecord>>,

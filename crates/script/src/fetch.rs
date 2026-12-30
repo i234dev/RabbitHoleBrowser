@@ -2291,9 +2291,9 @@ pub(crate) struct PendingFetch {
     keepalive: Option<KeepaliveReservation>,
     /// The request's integrity metadata (empty when there is none).
     integrity: String,
-    /// Redirect targets found in violation of connect-src, to report.
+    /// Redirect targets found in violation of a directive, to report.
     /// With the URL first requested, which violation reports name.
-    csp_guard: Option<(crate::csp::RedirectGuard, Url)>,
+    csp_guard: Option<(crate::csp::RedirectGuard, Url, &'static str)>,
     /// Abandons the network request if this entry is dropped before its
     /// response head arrived (abort, document teardown).
     abort: AbortOnDrop,
@@ -2447,9 +2447,9 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     while let Some((sink, r, timed_out, keepalive, integrity, csp_guard)) = next_ready(realm) {
         any = true;
         // Redirects a policy refused or reported are reported now.
-        if let Some((guard, requested)) = csp_guard {
+        if let Some((guard, requested, directive)) = csp_guard {
             for target in guard.take() {
-                crate::csp::blocks(realm, "connect-src", &target, Some(&requested), None);
+                crate::csp::blocks(realm, directive, &target, Some(&requested), None);
             }
         }
         let r = r.and_then(|reply| check_integrity(reply, &integrity));
@@ -2496,13 +2496,9 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     run_fetch_read_jobs(realm, started) || any
 }
 
-/// The connect-src check of each redirect target (documents only: a worker's
-/// violations are reported from its own checks).
-fn connect_src_redirect_check() -> Option<(rabbithole_net::RedirectCheck, crate::csp::RedirectGuard)> {
-    if state().borrow().worker_info.is_some() {
-        return None;
-    }
-    crate::csp::redirect_check(crate::csp::RedirectKind::Url("connect-src"))
+/// The check of each redirect target against `directive`.
+fn fetch_redirect_check(directive: &'static str) -> Option<(rabbithole_net::RedirectCheck, crate::csp::RedirectGuard)> {
+    crate::csp::redirect_check(crate::csp::RedirectKind::Url(directive))
 }
 
 impl FetchReply {
@@ -2627,6 +2623,16 @@ pub(crate) fn fetch_imported_script(realm: &mut Realm, href: &str, cache: Option
 }
 
 fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    fetch_under(realm, args, "connect-src")
+}
+
+/// `__rhNative.fetchFont(url)`: `fetch` for the source of a `FontFace`.
+pub(crate) fn fetch_font_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    fetch_under(realm, args, "font-src")
+}
+
+/// `fetch`, a request of the policies' `directive`.
+fn fetch_under(realm: &mut Realm, args: &[Value], directive: &'static str) -> JsResult<Value> {
     if args.is_empty() {
         return rejected(realm, "TypeError", "fetch requires a URL");
     }
@@ -2660,7 +2666,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
                 return Err(realm.throw_type_error("Failed to fetch"));
             }
         }
-        if navigation.is_none() && crate::csp::blocks(realm, "connect-src", &req.url, None, None) {
+        if navigation.is_none() && crate::csp::blocks(realm, directive, &req.url, None, None) {
             return Err(realm.throw_type_error("Failed to fetch"));
         }
         let option = |realm: &mut Realm, name: &str| -> JsResult<Option<(String, bool)>> {
@@ -2763,9 +2769,9 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         let mut request = request.clone();
         request.keepalive = survives_unload;
         if navigation.is_none() {
-            if let Some((check, g)) = connect_src_redirect_check() {
+            if let Some((check, g)) = fetch_redirect_check(directive) {
                 request.redirect_check = Some(check);
-                csp_guard = Some((g, request.url.clone()));
+                csp_guard = Some((g, request.url.clone(), directive));
             }
         }
         // An intercepted fetch may fall through to the same network wait.
@@ -2792,6 +2798,11 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         }
     }
     let result = if url.starts_with("blob:") { blob_url_request(&url, &request.method, &request.headers) } else { with_env(|env| env.fetch(request)) };
+    if let Some((guard, requested, directive)) = csp_guard {
+        for target in guard.take() {
+            crate::csp::blocks(realm, directive, &target, Some(&requested), None);
+        }
+    }
     drop(keepalive);
     match result {
         Ok(resp) => {
@@ -4151,9 +4162,9 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             let mut request = request.clone();
             request.cancel = Some(token.clone());
             let mut xhr_guard = None;
-            if let Some((check, g)) = connect_src_redirect_check() {
+            if let Some((check, g)) = fetch_redirect_check("connect-src") {
                 request.redirect_check = Some(check);
-                xhr_guard = Some((g, request.url.clone()));
+                xhr_guard = Some((g, request.url.clone(), "connect-src"));
             }
             let request = &request;
             let (background, cancellation) = match crate::service_worker::intercept_fetch(request) {
@@ -4176,7 +4187,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     }
     let mut sync_guard = None;
     let request = request.map(|mut request| {
-        if let Some((check, g)) = connect_src_redirect_check() {
+        if let Some((check, g)) = fetch_redirect_check("connect-src") {
             request.redirect_check = Some(check);
             sync_guard = Some((g, request.url.clone()));
         }

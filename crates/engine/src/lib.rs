@@ -41,6 +41,7 @@ mod early;
 pub mod keyscroll;
 pub mod overlays;
 mod snap;
+mod sources;
 pub mod pointer;
 pub mod touch;
 pub mod reader;
@@ -75,6 +76,7 @@ use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
 use rabbithole_layout::tree::clamp_scroll;
 use rabbithole_net::{decode_text, Destination, FetchError, Fetcher, Initiator, LocalFiles, Response, Url};
 use rabbithole_style::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
+use sources::Sources;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -154,6 +156,18 @@ struct Caches {
     /// context, not a failed load (no fallback content).
     documents: HashSet<String>,
     fonts: HashMap<String, Option<Arc<Vec<u8>>>>,
+    /// The origins those of `fonts` came through.
+    font_origins: HashMap<String, Vec<String>>,
+}
+
+impl Caches {
+    /// The font `request` asks for, for a document of `sources`: `None` when
+    /// it was not fetched yet, `Some(None)` when there is none to use.
+    fn font(&self, request: &FontRequest, sources: &Sources) -> Option<Option<Arc<Vec<u8>>>> {
+        let data = self.fonts.get(&request.key)?.clone();
+        let origins = self.font_origins.get(&request.key).map_or(&[][..], Vec::as_slice);
+        Some(data.filter(|_| sources.accept("font-src", &request.url, origins)))
+    }
 }
 
 /// The origin of every URL a response came through (see [`ImageAccess::origins`]).
@@ -231,6 +245,16 @@ fn may_import(text: &str) -> bool {
 }
 
 impl CssSheet {
+    /// The `style-src-elem` violations of the way this response to a request
+    /// for `url` came, of an element with `nonce` or of an import.
+    fn redirect_violations(&self, csp: &[rabbithole_net::csp::Policy], url: &Url, nonce: Option<&str>) -> Vec<rabbithole_net::csp::Violation> {
+        if csp.is_empty() || self.failed {
+            return Vec::new();
+        }
+        let own = url.origin();
+        sources::way(self.access.origins.iter().filter(|origin| **origin != own), |hop| rabbithole_net::csp::check_style_element(csp, hop, nonce, true))
+    }
+
     /// The text a document applies. A wrong Content-Type is ignored, except
     /// in quirks mode for a CORS-same-origin response whose URL has the
     /// document's origin: one redirected through another origin needs the
@@ -549,6 +573,10 @@ pub struct Loader {
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// Policies of its elements' `referrerpolicy` attributes, by URL.
     pub element_referrer_policies: Arc<HashMap<String, rabbithole_net::ReferrerPolicy>>,
+    /// The Content Security Policies of the document being loaded, known
+    /// before there is a page to ask: of its response, or of the creator of a
+    /// document without one. Its own `<meta>` ones are not here.
+    pub(crate) csp: Arc<Vec<rabbithole_net::csp::Policy>>,
     /// Fetch `<img>` and CSS background images before the page is built
     /// (otherwise the engine loads them in the background after the first
     /// layout, so the page can be shown sooner).
@@ -1168,12 +1196,62 @@ pub(crate) struct StyleRefusal {
     /// A CSP violation (enforced or report-only) must be reported; false
     /// for an integrity failure.
     pub csp: bool,
-    /// The refused `<link>` request.
+    /// The refused request: of a `<link>`, or of a sheet that the element's
+    /// sheet imports (which does not drop the element's own).
     pub url: Option<Url>,
     /// The `<style>` element's text.
     pub source: String,
     /// Identifies the refused content (URL or text) for de-duplication.
     pub key: u64,
+    /// What to report, when asking again about `url` would not tell: an
+    /// import has no nonce, and a response has the way it came.
+    pub violations: Vec<rabbithole_net::csp::Violation>,
+}
+
+/// A stylesheet or style attribute violation to report at its element.
+pub(crate) struct StyleViolation {
+    pub node: NodeId,
+    pub effective: &'static str,
+    pub url: Option<Url>,
+    /// Inline source.
+    pub source: String,
+    /// See [`StyleRefusal::violations`].
+    pub found: Vec<rabbithole_net::csp::Violation>,
+}
+
+/// The document whose sheets import others, as [`Loader::resolve_imports`]
+/// needs it.
+struct ImportsFor<'a> {
+    env: MediaEnv,
+    quirks: bool,
+    csp: &'a [rabbithole_net::csp::Policy],
+    /// The element of the sheet, if it has one, for the reports.
+    owner: Option<NodeId>,
+    refused: &'a std::cell::RefCell<Vec<StyleRefusal>>,
+}
+
+impl ImportsFor<'_> {
+    /// Whether an import of `url` may go on with `violations`, which are kept
+    /// for the reports.
+    fn allows(&self, url: &Url, violations: Vec<rabbithole_net::csp::Violation>) -> bool {
+        let allowed = !refuses(&violations);
+        if let Some(node) = self.owner.filter(|_| !violations.is_empty()) {
+            let key = hash_of(&("import", url.to_string()));
+            self.refused.borrow_mut().push(StyleRefusal { node, blocked: false, csp: true, url: Some(url.clone()), source: String::new(), key, violations });
+        }
+        allowed
+    }
+}
+
+/// Whether one of `violations` is of a policy that is enforced.
+fn refuses(violations: &[rabbithole_net::csp::Violation]) -> bool {
+    violations.iter().any(|v| !v.report_only)
+}
+
+/// The `style-src-elem` violations of an `@import` of `url`: the nonce and the
+/// hashes of the element are for its own sheet.
+fn import_violations(csp: &[rabbithole_net::csp::Policy], url: &Url) -> Vec<rabbithole_net::csp::Violation> {
+    rabbithole_net::csp::check_url(csp, "style-src-elem", url, false)
 }
 
 fn hash_of<T: std::hash::Hash + ?Sized>(v: &T) -> u64 {
@@ -1202,8 +1280,15 @@ pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>
     let self_url = own.as_ref().unwrap_or_else(|| page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base));
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
+    let first_meta = meta_csp(&page.doc, self_url, &mut out);
+    (out, header_len, first_meta)
+}
+
+/// Add the policies of the `<meta http-equiv>` children of the `<head>` of
+/// `doc` to `out`; the first element that has one.
+fn meta_csp(doc: &Document, self_url: &Url, out: &mut Vec<rabbithole_net::csp::Policy>) -> Option<NodeId> {
+    use rabbithole_net::csp::parse_header;
     let mut first_meta = None;
-    let doc = &page.doc;
     let head = doc.child_elements(Document::ROOT).next().and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
     if let Some(head) = head {
         for n in doc.child_elements(head) {
@@ -1218,7 +1303,7 @@ pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>
             }
         }
     }
-    (out, header_len, first_meta)
+    first_meta
 }
 
 /// Original document resource and about base URL of a loaded srcdoc.
@@ -1259,6 +1344,8 @@ pub struct LoadedPage {
     pub csp_headers: Vec<(String, bool)>,
     /// Stylesheet elements refused while loading (Subresource Integrity).
     pub(crate) style_refusals: Vec<StyleRefusal>,
+    /// Images and fonts of its sheets that violate its policies.
+    violations_found: Vec<sources::Found>,
     /// The response's `X-Frame-Options` header values joined with ", ".
     pub x_frame_options: Option<String>,
     /// The response's `Permissions-Policy` header values joined with ", ".
@@ -1373,6 +1460,7 @@ impl Default for Loader {
             made_by: None,
             referrer_policy: None,
             element_referrer_policies: Arc::default(),
+            csp: Arc::default(),
             prefetch_images: true,
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
@@ -1487,7 +1575,11 @@ impl Loader {
         let sandbox = self.sandbox.restrict(frames::response_sandbox(headers, url));
         let load_scripts = self.load_scripts && !sandbox.scripts_disabled;
         let early = self.defer_scripts.then(Arc::default);
-        let mut bound = Loader { initiator: Some(url.clone()), origin: None, client: None, made_by: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() };
+        // (A `data:` or `blob:` document has those of its creator too.)
+        let mut csp = if matches!(url.scheme.as_str(), "about" | "data" | "blob") { self.csp.to_vec() } else { Vec::new() };
+        csp.extend(frames::embedding_headers(headers).0.iter().flat_map(|(value, report_only)| rabbithole_net::csp::parse_header(value, url, *report_only)));
+        let csp = Arc::new(csp);
+        let mut bound = Loader { initiator: Some(url.clone()), origin: None, client: None, made_by: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), csp, sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() };
         bound.bind_network_policy(url, headers);
         bound
     }
@@ -1672,9 +1764,12 @@ impl Loader {
         rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
         rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let env = media_env(viewport, self.load_scripts);
+        let mut csp = self.csp.to_vec();
+        let self_url = if url.is_inherited_document() { fallback } else { &url };
+        meta_csp(&doc, self_url, &mut csp);
         let mut late_sheets = Vec::new();
         let wait = if self.defer_scripts { Wait::InUse(&mut late_sheets) } else { Wait::All };
-        let sheets = self.collect_stylesheets_with(&doc, &base_url, env, wait, None, &[], &mut style_refusals);
+        let sheets = self.collect_stylesheets_with(&doc, &base_url, env, wait, None, &csp, &mut style_refusals);
         if debug {
             eprintln!("[load] stylesheets {:?}", t.elapsed());
         }
@@ -1715,12 +1810,13 @@ impl Loader {
             eprintln!("[load] discovery cascade {:?}", t.elapsed());
         }
         let t = std::time::Instant::now();
-        let images = if self.load_images && self.prefetch_images { self.load_images(&doc, &styles, &base_url, viewport) } else { Vec::new() };
+        let images = if self.load_images && self.prefetch_images { self.load_images(&doc, &styles, &base_url, viewport, &csp) } else { Vec::new() };
         if debug {
             eprintln!("[load] images {:?}", t.elapsed());
         }
         let t = std::time::Instant::now();
-        let background_images = if self.load_images && self.prefetch_images { self.load_background_images(&styles) } else { Vec::new() };
+        let sources = Sources::new(&csp);
+        let background_images = if self.load_images && self.prefetch_images { self.load_background_images(&styles, &sources) } else { Vec::new() };
         if debug {
             eprintln!("[load] background images {:?}", t.elapsed());
         }
@@ -1729,9 +1825,9 @@ impl Loader {
         let (fonts, pending_fonts) = if !self.load_fonts {
             (Vec::new(), None)
         } else if self.defer_scripts {
-            self.fonts_for_first_paint(&doc, &styles)
+            self.fonts_for_first_paint(&doc, &styles, &sources)
         } else {
-            (self.load_fonts(&doc, &styles), None)
+            (self.load_fonts(&doc, &styles, &sources), None)
         };
         if debug {
             eprintln!("[load] fonts {:?}", t.elapsed());
@@ -1779,6 +1875,7 @@ impl Loader {
             referrer_policy: None,
             csp_headers: Vec::new(),
             style_refusals,
+            violations_found: sources.take(),
             x_frame_options: None,
             permissions_policy: None,
             network_restrictions: self.network_policy.restrictions,
@@ -1928,12 +2025,12 @@ impl Loader {
                 if violations.is_empty() {
                     return true;
                 }
-                let blocked = violations.iter().any(|v| !v.report_only);
+                let blocked = refuses(&violations);
                 let key = match &url {
                     Some(u) => hash_of(&u.to_string()),
                     None => hash_of(&text),
                 };
-                refused.push(StyleRefusal { node: n, blocked, csp: true, url, source: text, key });
+                refused.push(StyleRefusal { node: n, blocked, csp: true, url, source: text, key, violations: Vec::new() });
                 !blocked
             });
         }
@@ -2016,6 +2113,8 @@ impl Loader {
             if let Src::Inline(text, ..) = &s {
                 self.note_inline_imports(text, base, document);
             }
+            let imports_refused = std::cell::RefCell::new(Vec::new());
+            let imports_for = ImportsFor { env, quirks, csp, owner: elem, refused: &imports_refused };
             // The thread's parse cache outlives the loader. Never put
             // resolved @imports there: their bytes and permissions belong
             // to this document's resource cache, even on a text hit.
@@ -2028,7 +2127,7 @@ impl Loader {
                     if imports { sheet } else { wrap_media(sheet, media) }
                 });
                 if !imports { return sheet; }
-                self.resolve_imports(&mut sheet, url, external.unwrap_or(document), 0, env, blocking(elem), quirks);
+                self.resolve_imports(&mut sheet, url, external.unwrap_or(document), 0, blocking(elem), &imports_for);
                 wrap_media(sheet, media)
             };
             let parsed = match &s {
@@ -2044,13 +2143,24 @@ impl Loader {
                         self.note_sheet_requests(url, *cors, sheet, 0);
                     }
                     let mut text = entry.as_ref().and_then(|sheet| sheet.applicable(quirks, &css_origin));
+                    // Content Security Policy, for where the response came from.
+                    if let (Some(sheet), Some(n)) = (&entry, elem) {
+                        let violations = sheet.redirect_violations(csp, url, doc.attr(n, "nonce"));
+                        if !violations.is_empty() {
+                            let blocked = refuses(&violations);
+                            refused.push(StyleRefusal { node: n, blocked, csp: true, url: Some(url.clone()), source: String::new(), key: hash_of(&("redirect", url.to_string())), violations });
+                            if blocked {
+                                text = None;
+                            }
+                        }
+                    }
                     // Subresource Integrity.
                     if let (Some(sheet), Some(meta)) = (entry.filter(|sheet| !sheet.failed && text.is_some()), elem.and_then(|n| link_integrity.get(&n))) {
                         let verdict = sheet.integrity(meta, sheet.readable_by(url, *cors, &css_origin, self.fetcher.local_files != LocalFiles::Refused));
                         if verdict != Some(true) {
                             // None: being fetched again (see above).
                             if verdict == Some(false) {
-                                refused.push(StyleRefusal { node: elem.unwrap(), blocked: true, csp: false, url: Some(url.clone()), source: String::new(), key: hash_of(&key) });
+                                refused.push(StyleRefusal { node: elem.unwrap(), blocked: true, csp: false, url: Some(url.clone()), source: String::new(), key: hash_of(&key), violations: Vec::new() });
                             }
                             text = None;
                         }
@@ -2058,6 +2168,7 @@ impl Loader {
                     text.map(|text| parse(&text, media.as_deref(), &format!("link {import_key}{url}"), quirks, Some(url)))
                 }
             };
+            refused.append(&mut imports_refused.borrow_mut());
             if let Some(mut sheet) = parsed {
                 sheet.source_id = {
                     use std::hash::{Hash, Hasher};
@@ -2092,8 +2203,9 @@ impl Loader {
 
     /// Fetch stylesheets and (recursively) the sheets they `@import` into
     /// the cache, so that collecting them later does not wait for the
-    /// network. Runs on a background thread.
-    pub(crate) fn fetch_css_with_imports(&self, urls: &[CssRequest], env: MediaEnv) {
+    /// network. Runs on a background thread. `csp`: the document's policies,
+    /// which `urls` passed already.
+    pub(crate) fn fetch_css_with_imports(&self, urls: &[CssRequest], env: MediaEnv, csp: &[rabbithole_net::csp::Policy]) {
         rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let mut level = urls.to_vec();
         for _ in 0..MAX_IMPORT_DEPTH {
@@ -2104,7 +2216,11 @@ impl Loader {
             let origin = self.css_origin();
             let texts: Vec<_> = {
                 let caches = self.caches.lock().unwrap();
-                level.into_iter().filter_map(|r| caches.css.get(&r.key(&origin)).map(|sheet| (r, sheet.text.clone()))).collect()
+                level.into_iter().filter_map(|r| {
+                    let sheet = caches.css.get(&r.key(&origin))?;
+                    // (Without the nonce of a `<link>`: at worst its imports wait for the collection.)
+                    (!refuses(&sheet.redirect_violations(csp, &r.url, None))).then(|| (r, sheet.text.clone()))
+                }).collect()
             };
             let mut next = Vec::new();
             for (parent, text) in texts {
@@ -2113,7 +2229,7 @@ impl Loader {
                 }
                 for r in rabbithole_css::parse_stylesheet(&text).rules.iter() {
                     if let Rule::Import { href, modifiers, query, supported: true, .. } = r {
-                        if let Some(url) = css_import_url(&parent.url, href).filter(|u| self.may_use(u)) {
+                        if let Some(url) = css_import_url(&parent.url, href).filter(|u| self.may_use(u) && !refuses(&import_violations(csp, u))) {
                             let render_blocking = parent.render_blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
                             next.push(CssRequest::import(url, &parent.url, modifiers.as_deref(), render_blocking));
                         }
@@ -2213,16 +2329,17 @@ impl Loader {
     }
 
     /// Replace `@import` rules with the imported sheet's rules (wrapped in
-    /// their media query), fetching as needed, up to a fixed depth.
-    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, source: &Url, depth: usize, env: MediaEnv, blocking: bool, quirks: bool) {
+    /// their media query), fetching as needed, up to a fixed depth. One that
+    /// the document's policies refuse is not asked for, nor taken from the cache.
+    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, source: &Url, depth: usize, blocking: bool, page: &ImportsFor) {
         if depth >= MAX_IMPORT_DEPTH || !self.load_stylesheets {
             Arc::make_mut(&mut sheet.rules).retain(|r| !matches!(r, Rule::Import { .. }));
             return;
         }
         let imports: Vec<_> = sheet.rules.iter().enumerate().filter_map(|(i, rule)| {
             let Rule::Import { href, modifiers, query, supported: true, .. } = rule else { return None };
-            let url = css_import_url(sheet_url, href).filter(|u| self.may_use(u))?;
-            let blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
+            let url = css_import_url(sheet_url, href).filter(|u| self.may_use(u) && page.allows(u, import_violations(page.csp, u)))?;
+            let blocking = blocking && query.evaluate_dpr(&page.env, self.device_pixel_ratio);
             let request = CssRequest::import(url, source, modifiers.as_deref(), blocking);
             Some((i, request))
         }).collect();
@@ -2250,21 +2367,25 @@ impl Loader {
             }
             let loaded = request.and_then(|request| {
                 let entry = self.caches.lock().unwrap().css.get(&self.css_request_key(&request)).cloned();
-                let text = entry.filter(|s| !s.failed)?.applicable(quirks, &self.css_origin())?;
+                let entry = entry.filter(|s| !s.failed)?;
+                if !page.allows(&request.url, entry.redirect_violations(page.csp, &request.url, None)) {
+                    return None;
+                }
+                let text = entry.applicable(page.quirks, &self.css_origin())?;
                 Some((request, text))
             });
             let Some((request, text)) = loaded else {
-                // The layer has its place in the order though the sheet did not load
-                // (CSS Cascade 5, "Importing Style Sheets": `@import`).
+                // The layer has its place in the order though the sheet did not load, or was
+                // refused (CSS Cascade 5, "Importing Style Sheets": `@import`).
                 if let Some(name) = &layer {
                     new_rules.push(rabbithole_css::import_into_layer(Vec::new(), name).0);
                 }
                 continue;
             };
             let url = request.url;
-            let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
+            let mut imported = rabbithole_css::parse_stylesheet_in(&text, page.quirks);
             imported.base_url = Some(url.to_string());
-            self.resolve_imports(&mut imported, &url, &url, depth + 1, env, request.render_blocking, quirks);
+            self.resolve_imports(&mut imported, &url, &url, depth + 1, request.render_blocking, page);
             // Preserve the declaring sheet, not just resolved URL
             // strings: the source of a referrer is this sheet.
             let import_base = imported.base_url.map(String::into_boxed_str);
@@ -2281,7 +2402,7 @@ impl Loader {
 
     // ------------------------------------------------------------ images
 
-    fn load_images(&self, doc: &Document, styles: &StyledTree, base: &Url, viewport: Viewport) -> Vec<(NodeId, Arc<Image>)> {
+    fn load_images(&self, doc: &Document, styles: &StyledTree, base: &Url, viewport: Viewport, csp: &[rabbithole_net::csp::Policy]) -> Vec<(NodeId, Arc<Image>)> {
         let mut wanted: Vec<(NodeId, Url, f32)> = Vec::new();
         for n in doc.shadow_including_descendants(Document::ROOT) {
             if !images::is_image_element(doc, n) {
@@ -2300,6 +2421,10 @@ impl Loader {
             if url.scheme == "javascript" || !self.may_use(&url) || images::is_blocked_set(doc, n, &url, || self.font_client()) {
                 continue;
             }
+            // (The page asks again about this one, and reports it.)
+            if refuses(&rabbithole_net::csp::check_request(csp, images::source_directive(doc, n), &url, &self.font_client())) {
+                continue;
+            }
             if let Some(timings) = &self.timings {
                 timings.lock().unwrap().asked_by_element(&url);
             }
@@ -2313,10 +2438,12 @@ impl Loader {
         }
         let requests: Vec<_> = wanted.iter().map(|(n, u, _)| ImageRequest::new(u.clone(), images::cors_credentials(doc, *n))).collect();
         let caches = self.fetch_images_with_hints(&requests, None);
+        let sources = Sources::new(csp);
         wanted
             .into_iter()
             .zip(requests)
-            .filter_map(|((n, _, d), request)| caches.images.get(&request.key(self)).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
+            .filter_map(|((n, _, d), request)| caches.images.get(&request.key(self)).cloned().flatten()
+                .filter(|img| sources.accept(images::source_directive(doc, n), &request.url, images::origins(img))).map(|img| (n, images::apply_density(img, d))))
             .collect()
     }
 
@@ -2447,7 +2574,7 @@ impl Loader {
         options.key_with_document(&key, document.as_deref())
     }
 
-    fn load_background_images(&self, styles: &StyledTree) -> Vec<(String, Arc<Image>)> {
+    fn load_background_images(&self, styles: &StyledTree, sources: &Sources) -> Vec<(String, Arc<Image>)> {
         let mut keys = Vec::new();
         let mut requests = Vec::new();
         let mut seen = HashSet::new();
@@ -2458,14 +2585,15 @@ impl Loader {
             if seen.contains(key.as_ref()) { return; }
             let key = key.into_owned();
             seen.insert(key.clone());
-            if let Some(request) = ImageRequest::css(source, mask).filter(|r| self.may_use(&r.url)) {
+            if let Some(request) = ImageRequest::css(source, mask).filter(|r| self.may_use(&r.url) && sources.ask("img-src", &r.url)) {
                 keys.push(key);
                 requests.push(request);
             }
         });
         let caches = self.fetch_images_with_hints(&requests, None);
         keys.into_iter().zip(requests)
-            .filter_map(|(key, request)| caches.images.get(&request.key(self)).cloned().flatten().map(|image| (key, image)))
+            .filter_map(|(key, request)| caches.images.get(&request.key(self)).cloned().flatten()
+                .filter(|image| sources.accept("img-src", &request.url, images::origins(image))).map(|image| (key, image)))
             .collect()
     }
 
@@ -2692,34 +2820,35 @@ impl Loader {
 
     // ------------------------------------------------------------- fonts
 
-    fn load_fonts(&self, doc: &Document, styles: &StyledTree) -> Vec<LoadedFont> {
-        self.load_fonts_for(doc, styles, None)
+    fn load_fonts(&self, doc: &Document, styles: &StyledTree, sources: &Sources) -> Vec<LoadedFont> {
+        self.load_fonts_for(doc, styles, None, sources)
     }
 
     /// [`Loader::load_fonts`]; `also` are families to load even when no
     /// text uses them yet (rules added by scripts, which canvases and
     /// later styles may use).
-    fn load_fonts_for(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>) -> Vec<LoadedFont> {
-        self.load_fonts_skipping(doc, styles, also, &|_| false)
+    fn load_fonts_for(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, sources: &Sources) -> Vec<LoadedFont> {
+        self.load_fonts_skipping(doc, styles, also, &|_| false, sources)
     }
 
     /// [`Loader::load_fonts_for`] leaving out the faces `skip` holds
     /// (registered already: they do not use up the font budget).
-    fn load_fonts_skipping(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool) -> Vec<LoadedFont> {
+    fn load_fonts_skipping(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool, sources: &Sources) -> Vec<LoadedFont> {
         if styles.font_faces.is_empty() {
             return Vec::new();
         }
-        let picked = self.pick_fonts(doc, styles, also, skip);
-        let (_, fetch) = self.cached_fonts(&picked);
+        let picked = self.pick_fonts(doc, styles, also, skip, sources);
+        let (_, fetch) = self.cached_fonts(&picked, sources);
         self.fetch_fonts_into_cache(&fetch);
         let caches = self.caches.lock().unwrap();
         picked
             .into_iter()
-            .filter_map(|(face, request)| caches.fonts.get(&request.key).cloned().flatten().map(|data| LoadedFont { face, data }))
+            .filter_map(|(face, request)| caches.font(&request, sources).flatten().map(|data| LoadedFont { face, data }))
             .collect()
     }
 
-    fn font_source(&self, face: &FontFace) -> Option<FontRequest> {
+    /// The source of `face` to ask for: of those the document allows.
+    fn font_source(&self, face: &FontFace, sources: &Sources) -> Option<FontRequest> {
         // Prefer woff2, then woff, then ttf/otf; skip eot/svg.
         let mut best: Option<(u8, &style::FontSource)> = None;
         for src in &face.sources {
@@ -2742,7 +2871,7 @@ impl Loader {
                 "truetype" | "opentype" | "truetype-variations" => 1,
                 _ => 0,
             };
-            if rank > 0 && best.map(|(r, _)| rank > r).unwrap_or(true) {
+            if rank > 0 && best.map(|(r, _)| rank > r).unwrap_or(true) && Url::parse_absolute(&src.url).is_none_or(|url| sources.ask("font-src", &url)) {
                 best = Some((rank, src));
             }
         }
@@ -2754,7 +2883,7 @@ impl Loader {
 
     /// The faces of the `@font-face` rules to load for the page (see
     /// [`Loader::load_fonts`]) with their font URLs.
-    fn pick_fonts(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool) -> FontPick {
+    fn pick_fonts(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool, sources: &Sources) -> FontPick {
         // Only fetch families that some element actually asks for. (Styles
         // mostly repeat their neighbours' family lists: skip repeats.)
         let mut used: HashSet<String> = HashSet::new();
@@ -2918,7 +3047,7 @@ impl Loader {
             if skip(face) {
                 continue;
             }
-            if let Some(request) = self.font_source(face) {
+            if let Some(request) = self.font_source(face, sources) {
                 picked.push((face.clone(), request));
             }
             if picked.len() >= self.max_fonts {
@@ -2930,13 +3059,13 @@ impl Loader {
 
     /// The faces of `pick` whose fonts are in the cache, and the fetch of
     /// the others.
-    fn cached_fonts(&self, pick: &FontPick) -> (Vec<LoadedFont>, FontFetch) {
+    fn cached_fonts(&self, pick: &FontPick, sources: &Sources) -> (Vec<LoadedFont>, FontFetch) {
         let caches = self.caches.lock().unwrap();
         let mut loaded = Vec::new();
         let mut fetch = FontFetch::default();
         for (face, request) in pick {
-            match caches.fonts.get(&request.key) {
-                Some(Some(data)) => loaded.push(LoadedFont { face: face.clone(), data: data.clone() }),
+            match caches.font(request, sources) {
+                Some(Some(data)) => loaded.push(LoadedFont { face: face.clone(), data }),
                 Some(None) => {}
                 None => {
                     if !fetch.requests.iter().any(|r| r.key == request.key) {
@@ -2952,11 +3081,11 @@ impl Loader {
     /// [`Loader::load_fonts_for`] without waiting for the network: the
     /// faces whose fonts are cached, and the fetch of the others (to run in
     /// the background).
-    pub(crate) fn load_fonts_deferred(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool) -> (Vec<LoadedFont>, FontFetch) {
+    pub(crate) fn load_fonts_deferred(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool, sources: &Sources) -> (Vec<LoadedFont>, FontFetch) {
         if styles.font_faces.is_empty() {
             return (Vec::new(), FontFetch::default());
         }
-        self.cached_fonts(&self.pick_fonts(doc, styles, also, skip))
+        self.cached_fonts(&self.pick_fonts(doc, styles, also, skip, sources), sources)
     }
 
     fn font_request(&self, url: &Url, credentials: bool) -> Request {
@@ -2983,15 +3112,21 @@ impl Loader {
         }).collect();
         let results = self.request_many(&fetcher, &requests, 6);
         for (font, result) in fetch.requests.iter().zip(results) {
+            let mut origins = Vec::new();
             let data = match result {
                 Ok((resp, urls)) if resp.status != 0 && resp.status < 400 && !resp.body.is_empty()
                     && css_integrity(font.options.as_deref(), &resp, || {
                         !font.url.is_http() || net::cors_enforced()
                             || image_access(&resp, &urls, None).readable_by(&self.cors_origin(), None)
-                    }) => Some(Arc::new(resp.body)),
+                    }) => {
+                    origins = response_origins(&resp, &urls);
+                    Some(Arc::new(resp.body))
+                }
                 _ => None,
             };
-            self.caches.lock().unwrap().fonts.insert(font.key.clone(), data);
+            let mut caches = self.caches.lock().unwrap();
+            caches.fonts.insert(font.key.clone(), data);
+            caches.font_origins.insert(font.key.clone(), origins);
         }
     }
 
@@ -3163,6 +3298,8 @@ impl Loader {
         let mut c = self.caches.lock().unwrap();
         c.css.retain(|_, v| Arc::strong_count(v) > 1);
         c.fonts.retain(|_, v| v.as_ref().is_some_and(|f| Arc::strong_count(f) > 1));
+        let Caches { fonts, font_origins, .. } = &mut *c;
+        font_origins.retain(|key, _| fonts.contains_key(key));
         c.documents.clear();
         drop(c);
         if force {
@@ -3465,8 +3602,8 @@ pub struct Page {
     /// Running CSS transitions and animations.
     pub anim: animations::AnimationState,
     /// Stylesheet and style attribute CSP violations to report at their
-    /// elements: (element, effective directive, request URL, inline source).
-    pub(crate) csp_style_violations: Vec<(NodeId, &'static str, Option<Url>, String)>,
+    /// elements.
+    pub(crate) csp_style_violations: Vec<StyleViolation>,
     /// Refused stylesheet content already reported: (element, content key).
     pub(crate) csp_style_reported: HashSet<(NodeId, u64)>,
 }
@@ -3750,7 +3887,7 @@ impl Engine {
         for (_, u) in rabbithole_style::color_profile::collect(&page.sheets, env, &opts) {
             if !rabbithole_style::color_profile::is_registered(&u) {
                 if let Some(u) = Url::parse_absolute(&u) {
-                    if !urls.contains(&u) {
+                    if !urls.contains(&u) && !refuses(&import_violations(&page.svg_filters.policies, &u)) {
                         urls.push(u);
                     }
                 }
@@ -3808,6 +3945,8 @@ impl Engine {
         let current: HashSet<String> = page.styles.font_faces.iter().map(|f| f.family.to_ascii_lowercase()).collect();
         let fresh_families: HashSet<String> = current.difference(&previous).cloned().collect();
         page.incr.set_known_families(current);
+        let csp = if first { Vec::new() } else { page_csp(page) };
+        let sources = Sources::new(&csp);
         let loaded = if first {
             Vec::new()
         } else if !page.resources.in_background() {
@@ -3817,7 +3956,7 @@ impl Engine {
             let registered = page.incr.registered_faces();
             // (One already on its way is neither asked for again nor waited
             // for here: it delays `load` itself.)
-            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)) || page.resources.is_fetching(f, &bound))
+            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)) || page.resources.is_fetching(f, &bound, &sources), &sources)
         } else {
             // Families still waiting for their fonts stay picked (their
             // faces register once the fonts arrive).
@@ -3827,7 +3966,7 @@ impl Engine {
             let registered = page.incr.registered_faces();
             // (The cache is shared with other documents: see `may_use`.)
             let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.bound_to_frames_of(page) };
-            let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
+            let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)), &sources);
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
             if !fetch.requests.is_empty() {
@@ -3835,6 +3974,7 @@ impl Engine {
             }
             loaded
         };
+        page.report_found(sources.take());
         self.register_web_fonts(page, &loaded);
         if !first {
             page.doc.css_font_faces = css_font_faces(&page.styles.font_faces, &loaded, &page.incr.registered_faces(), &page.resources.first_paint);
@@ -3951,6 +4091,7 @@ impl Engine {
         }
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
+        let violations_found = std::mem::take(&mut loaded.violations_found);
         let file_origin = loaded.url.scheme == "file" || frame.as_ref().is_some_and(|f| f.file_origin);
         let phone = loaded.phone_viewport.filter(|_| self.viewport_meta.is_some() && frame.is_none() && !self.has_remote_parent());
         let mut page = Page {
@@ -4096,9 +4237,12 @@ impl Engine {
                         page.frame_origin = Some(info.origin);
                         page.file_origin |= info.file_origin;
                         page.inherit_about_base(info.base_url);
+                        page.inherit_window_policy(info.policy);
                     }
                 }
-                context.host.document_changed(context.id, page.url.clone(), frames::serialize_origin(&frames::page_origin(&page)));
+                let own = page_csp(&page).into_iter().map(|p| (p.serialized, p.report_only)).collect();
+                let policy = rabbithole_script::WindowPolicy { csp: own, sandboxed: false, referrer: Some(page.referrer_policy) };
+                context.host.document_changed(context.id, page.url.clone(), frames::serialize_origin(&frames::page_origin(&page)), policy);
             }
         }
         if self.scripting && !page.frame_scripts_disabled {
@@ -4115,6 +4259,7 @@ impl Engine {
         page.resources.progressive = self.loader.defer_scripts && page.frame_depth == 0;
         let mut late_sheets = std::mem::take(&mut loaded.late_sheets);
         self.apply_load_time_style_policy(&mut page, style_refusals, &mut late_sheets);
+        page.report_found(violations_found);
         if let Some(pending) = loaded.pending_fonts.take() {
             self.adopt_pending_fonts(&mut page, pending);
         }
@@ -4145,7 +4290,8 @@ impl Engine {
         // A sandboxed document's CORS sheets are asked for again under its
         // own origin, which the load could not always know.
         let opaque_cors = page.frame_origin_sandboxed && page.doc.descendants(Document::ROOT).any(|n| page.doc.is_element(n, "link") && page.doc.attr(n, "crossorigin").is_some());
-        if !csp.is_empty() || opaque_cors {
+        // (Its sheets too, if the load went by policies that are not its own.)
+        if !csp.is_empty() || opaque_cors || refusals.iter().any(|r| r.csp) {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
             late.clear();
@@ -4168,13 +4314,13 @@ impl Engine {
                 if blocked {
                     page.doc.csp_blocked_style_attrs.insert(n);
                 }
-                page.csp_style_violations.push((n, "style-src-attr", None, value));
+                page.csp_style_violations.push(StyleViolation { node: n, effective: "style-src-attr", url: None, source: value, found: Vec::new() });
             }
             // Inline event handler attributes are checked (and reported) as
             // the parser creates them; the script side finds which fail.
             let handlers: Vec<NodeId> = page.doc.descendants(Document::ROOT).filter(|&n| page.doc.element(n).is_some_and(|el| el.attrs.iter().any(|(name, _)| name.starts_with("on") && name.len() > 2))).collect();
             for n in handlers {
-                page.csp_style_violations.push((n, "script-src-attr", None, String::new()));
+                page.csp_style_violations.push(StyleViolation { node: n, effective: "script-src-attr", url: None, source: String::new(), found: Vec::new() });
             }
         }
         page.svg_filters.policies = csp;
@@ -5401,13 +5547,30 @@ impl Page {
         }
         for r in refused {
             if r.csp && self.csp_style_reported.insert((r.node, r.key)) {
-                self.csp_style_violations.push((r.node, "style-src-elem", r.url, r.source));
+                self.csp_style_violations.push(StyleViolation { node: r.node, effective: "style-src-elem", url: r.url, source: r.source, found: r.violations });
             }
         }
     }
 }
 
 impl Page {
+    /// A blank window's document is under the policies of the one that opened
+    /// it or sent it there.
+    fn inherit_window_policy(&mut self, policy: rabbithole_script::WindowPolicy) {
+        if policy.sandboxed {
+            let sandbox = frames::csp_sandbox(&policy.csp, &self.base_url);
+            self.frame_sandboxed |= sandbox.sandboxed;
+            self.frame_scripts_disabled |= sandbox.scripts_disabled;
+            self.frame_forms_disabled |= sandbox.forms_disabled;
+            self.frame_sandbox_flags |= sandbox.flags;
+            if sandbox.flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS != 0 {
+                self.frame_sandbox_flags |= rabbithole_script::SANDBOX_NO_POPUPS;
+            }
+        }
+        self.csp_headers = policy.csp;
+        self.referrer_policy = policy.referrer.unwrap_or(self.referrer_policy);
+    }
+
     fn inherit_about_base(&mut self, inherited: Url) {
         self.doc.fallback_base = Some(inherited.to_string());
         self.base_url = inherited;

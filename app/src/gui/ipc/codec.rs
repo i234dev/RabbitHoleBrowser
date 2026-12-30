@@ -41,7 +41,7 @@ use rabbithole_engine::net::csp::{FormAction, RefusedForm};
 use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
 use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::CookieContext;
-use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
+use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest, WindowPolicy};
 use rabbithole_engine::style::{Edges, FilterOp, Length};
 use rabbithole_engine::{Modifiers, Viewport};
 
@@ -503,6 +503,19 @@ impl Decode for WindowMessage {
     }
 }
 
+impl Encode for WindowPolicy {
+    fn encode(&self, w: &mut Writer) {
+        self.csp.encode(w);
+        self.sandboxed.encode(w);
+        self.referrer.encode(w);
+    }
+}
+impl Decode for WindowPolicy {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(WindowPolicy { csp: Vec::<(String, bool)>::decode(r)?, sandboxed: bool::decode(r)?, referrer: Option::<ReferrerPolicy>::decode(r)? })
+    }
+}
+
 impl Encode for WindowOpenRequest {
     fn encode(&self, w: &mut Writer) {
         self.source.encode(w);
@@ -514,6 +527,7 @@ impl Encode for WindowOpenRequest {
         self.noopener.encode(w);
         self.noreferrer.encode(w);
         self.activated.encode(w);
+        self.policy.encode(w);
     }
 }
 impl Decode for WindowOpenRequest {
@@ -528,6 +542,7 @@ impl Decode for WindowOpenRequest {
             noopener: bool::decode(r)?,
             noreferrer: bool::decode(r)?,
             activated: bool::decode(r)?,
+            policy: WindowPolicy::decode(r)?,
         })
     }
 }
@@ -542,6 +557,7 @@ impl Encode for WindowInfo {
         self.opener.encode(w);
         self.closed.encode(w);
         self.name.encode(w);
+        self.policy.encode(w);
     }
 }
 impl Decode for WindowInfo {
@@ -555,6 +571,7 @@ impl Decode for WindowInfo {
             opener: Option::<u64>::decode(r)?,
             closed: bool::decode(r)?,
             name: String::decode(r)?,
+            policy: WindowPolicy::decode(r)?,
         })
     }
 }
@@ -591,11 +608,11 @@ impl Decode for CookieContext {
 }
 
 impl Encode for BlankOrigin {
-    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.file_origin.encode(w); self.base_url.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.file_origin.encode(w); self.base_url.encode(w); self.policy.encode(w); }
 }
 impl Decode for BlankOrigin {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, file_origin: bool::decode(r)?, base_url: Url::decode(r)? })
+        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, file_origin: bool::decode(r)?, base_url: Url::decode(r)?, policy: WindowPolicy::decode(r)? })
     }
 }
 
@@ -2336,7 +2353,7 @@ mod tests {
             T::Navigate { request: request(), push_history: true },
             T::ContextNavigate {
                 id: 7, ticket: 9, request: request(), replace: true,
-                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), file_origin: false, base_url: url("https://example.test/base") }),
+                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), file_origin: false, base_url: url("https://example.test/base"), policy: Default::default() }),
                 javascript_origin: Some("https://example.test".into()),
             },
             T::ContextMessage { id: 1, ticket: 2, message: WindowMessage { source: 3, data: "{\"a\":1}".into(), origin: "https://example.test".into(), target_origin_key: Some("key".into()) } },

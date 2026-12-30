@@ -2055,6 +2055,9 @@ impl Engine {
             let mut l = self.loader.bound_to_frames_of(page);
             l.defer_scripts = false;
             l.xml_documents = true;
+            if page.frames.children.iter().any(ChildFrame::needs_load) {
+                l.csp = Arc::new(inherited_policies_of(page));
+            }
             l
         };
         let ancestors = ancestor_origins_of(page);
@@ -3348,6 +3351,7 @@ impl Engine {
         loader.sandbox = loading_sandbox(page, node, false);
         loader.frame_network_policy(page, node, false);
         refuse_files_if_opaque(&mut loader);
+        loader.csp = Arc::new(inherited_policies_of(page));
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -3686,6 +3690,9 @@ impl Engine {
         loader.sandbox = loading_sandbox(page, node, popup);
         loader.fetcher.timing = None;
         loader.frame_network_policy(page, node, popup);
+        if !req.url.is_http() {
+            loader.csp = Arc::new(inherited_policies_of(page));
+        }
         let ancestors = if popup { Vec::new() } else { ancestor_origins_of(page) };
         if req.url.scheme == "about" {
             refuse_files_if_opaque(&mut loader);
@@ -3984,10 +3991,15 @@ pub(crate) struct FrameContext {
 /// The policies of `page` as `(serialized policy, report-only)` pairs: what
 /// a local-scheme frame it creates inherits (CSP3 §4.2.2).
 fn inherited_csp_of(page: &Page) -> Vec<(String, bool)> {
+    inherited_policies_of(page).into_iter().map(|p| (p.serialized, p.report_only)).collect()
+}
+
+/// [`inherited_csp_of`], parsed for the origin of `page`.
+fn inherited_policies_of(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
     if page.csp_headers.is_empty() && page.doc.child_elements(Document::ROOT).next().is_none() {
         return Vec::new();
     }
-    crate::page_csp(page).into_iter().map(|p| (p.serialized.clone(), p.report_only)).collect()
+    crate::page_csp(page)
 }
 
 /// The origins of the ancestors of a frame hosted by `page`: its own
@@ -4086,7 +4098,12 @@ pub fn response_is_opaque(headers: &[(String, String)], url: &Url) -> bool {
 /// `sandbox` directive of every enforced `Content-Security-Policy` header
 /// policy (CSP 3 §6.3.2). `<meta>` and report-only policies have none.
 pub(crate) fn response_sandbox(headers: &[(String, String)], url: &Url) -> DocumentSandbox {
-    embedding_headers(headers).0.iter()
+    csp_sandbox(&embedding_headers(headers).0, url)
+}
+
+/// The restrictions of the `sandbox` directives of (policy, report-only) pairs.
+pub(crate) fn csp_sandbox(csp: &[(String, bool)], url: &Url) -> DocumentSandbox {
+    csp.iter()
         .filter(|(_, report_only)| !report_only)
         .flat_map(|(value, _)| rabbithole_net::csp::parse_header(value, url, false))
         .filter_map(|policy| policy.directive("sandbox").map(|tokens| parse_sandbox(&tokens.join(" "))))

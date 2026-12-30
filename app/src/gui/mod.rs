@@ -155,6 +155,9 @@ pub struct MouseDown {
 
 /// Shown when anything but a page of the browser asks for an internal action.
 const BLOCKED_ACTION: &str = "Blocked an internal action from a web page";
+const BLOCKED_DATA: &str = "A page cannot open a data: address as a page of its own";
+/// Kinds of text that are files to keep, not pages.
+const DATA_FILES: [&str; 7] = ["text/csv", "text/x-csv", "text/comma-separated-values", "text/tab-separated-values", "text/calendar", "text/vcard", "text/x-vcard"];
 
 /// "Save download as" prompt.
 pub struct SavePrompt {
@@ -558,10 +561,23 @@ impl UserEvent {
     }
 }
 
+/// Is `url` a `data:` address with something to show, not to save?
+pub(crate) fn shows_data(url: &Url) -> bool {
+    if url.scheme != "data" { return false; }
+    let kind = url.path.split(',').next().unwrap_or("").split(';').next().unwrap_or("").trim();
+    // (What pages export this way goes on as before: other browsers save it.)
+    !rabbithole_engine::is_download(None, kind) && !DATA_FILES.iter().any(|file| kind.eq_ignore_ascii_case(file))
+}
+
 /// May a document whose requests are `client`'s send the browser to `url`?
 /// The tab it is in does not count: a web frame of a local file or of one of
 /// the browser's pages is still the web.
 pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
+    // Such an address does not say who made the document: only the user, or a
+    // page of the browser's, makes one the page of a tab.
+    if shows_data(url) {
+        return *client == Initiator::Browser || client.creator().is_some_and(Initiator::is_browser_page);
+    }
     let local = *client == Initiator::Browser
         || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from));
     local || match url.scheme.as_str() {
@@ -2937,7 +2953,9 @@ impl App {
         // browser's record of the tab's address says what it is.
         let original = client.creator().is_none()
             && self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()).is_some_and(|page| reader_of(page, url));
-        (original || client_may_open(client, url)) && self.accepts_page_link(idx, url, new_tab)
+        // (One that is shown may load itself again.)
+        let again = shows_data(url) && !new_tab && self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()) == Some(url);
+        (original || again || client_may_open(client, url)) && self.accepts_page_link(idx, url, new_tab)
     }
 
     /// Only browser input can select a local object. A renderer-provided
@@ -3309,6 +3327,8 @@ impl App {
             if !self.page_may_open(idx, url, client, new_tab) {
                 if url.scheme == "rabbithole" {
                     self.set_status(BLOCKED_ACTION);
+                } else if shows_data(url) {
+                    self.set_status(BLOCKED_DATA);
                 }
                 return;
             }

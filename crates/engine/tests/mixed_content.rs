@@ -109,3 +109,16 @@ fn an_insecure_address_of_a_set_is_not_asked_for() {
         }
     }
 }
+
+/// The images of a sheet go by the same rules as those of an element.
+#[test]
+fn a_policy_is_asked_about_the_address_that_an_image_of_a_sheet_uses() {
+    for style in ["#a { background: url(H/i.png) }", "#a::before { display: block; content: url(H/i.png) }"] {
+        for prefetch in [true, false] {
+            for (sources, call) in [("https:", Secure), ("'self'", NoCall)] {
+                let got = load(prefetch, &format!("img-src {sources}"), &format!("<style>{style}</style><div id=a>x</div>"));
+                assert_eq!(got, (call, if call == NoCall { "img-src http".into() } else { String::new() }), "prefetch {prefetch}: {sources}: {style}");
+            }
+        }
+    }
+}

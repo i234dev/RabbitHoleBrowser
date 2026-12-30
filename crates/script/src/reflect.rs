@@ -589,35 +589,38 @@ fn translate_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
 
 // ------------------------------------------------------------- nonces
 
-rabbithole_tls::thread_local! {
-    /// [[CryptographicNonce]] slots of elements whose nonce was set since
-    /// parsing (absent: the parsed nonce attribute's value).
-    static NONCES: std::cell::RefCell<std::collections::HashMap<NodeRef, String>> = Default::default();
+/// The nonce set since parsing, if one was. (It goes with the document: the
+/// next one has the same node numbers.)
+fn nonce_slot(n: NodeRef) -> Option<String> {
+    crate::host::state().borrow().element_nonces.get(&n).cloned()
+}
+
+fn set_nonce_slot(n: NodeRef, value: String) {
+    crate::host::state().borrow_mut().element_nonces.insert(n, value);
 }
 
 /// The nonce attribute's change steps: the slot follows the attribute.
 pub(crate) fn nonce_attribute_changed(n: NodeRef, value: Option<&str>) {
-    NONCES.with(|m| m.borrow_mut().insert(n, value.unwrap_or("").to_string()));
+    set_nonce_slot(n, value.unwrap_or("").to_string());
 }
 
 /// Element `n`'s [[CryptographicNonce]] (what Content Security Policy
 /// checks): the value the IDL setter or the attribute last set.
 pub(crate) fn element_nonce(n: NodeRef) -> Option<String> {
-    NONCES.with(|m| m.borrow().get(&n).cloned()).or_else(|| crate::host::with_doc(n.doc, |doc| doc.attr(n.node, "nonce").map(str::to_owned)))
+    nonce_slot(n).or_else(|| crate::host::with_doc(n.doc, |doc| doc.attr(n.node, "nonce").map(str::to_owned)))
 }
 
 /// `nonce` (HTMLOrSVGElement): the element's [[CryptographicNonce]], which
 /// the IDL setter changes without touching the content attribute.
 fn nonce_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "nonce")?;
-    let slot = NONCES.with(|m| m.borrow().get(&n).cloned());
-    Ok(Value::str(&slot.or_else(|| crate::element::get_attribute(n, "nonce")).unwrap_or_default()))
+    Ok(Value::str(&nonce_slot(n).or_else(|| crate::element::get_attribute(n, "nonce")).unwrap_or_default()))
 }
 
 fn nonce_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "nonce")?;
     let v = realm.to_rust_string(arg(args, 0))?;
-    NONCES.with(|m| m.borrow_mut().insert(n, v));
+    set_nonce_slot(n, v);
     Ok(Value::Undefined)
 }
 

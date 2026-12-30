@@ -12,7 +12,7 @@ use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
 use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::{Initiator, CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{
-    CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
+    CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest, WindowPolicy,
     IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT,
 };
 
@@ -384,7 +384,7 @@ pub enum RpcCall {
     WindowSetName { source: u64, target: u64, name: String },
     WindowPostMessage { source: u64, target: u64, data: String, target_origin_key: Option<String> },
     WindowDisown { source: u64 },
-    WindowDocumentChanged { id: u64, url: Url, origin: String },
+    WindowDocumentChanged { id: u64, url: Url, origin: String, policy: WindowPolicy },
     // Registry calls of the worker
     Ready { id: u64 },
     Acknowledge { id: u64, ticket: u64 },
@@ -784,7 +784,7 @@ impl Encode for RpcCall {
                 target_origin_key.encode(w);
             }
             RpcCall::WindowDisown { source } => { w.tag(7); source.encode(w); }
-            RpcCall::WindowDocumentChanged { id, url, origin } => { w.tag(8); id.encode(w); url.encode(w); origin.encode(w); }
+            RpcCall::WindowDocumentChanged { id, url, origin, policy } => { w.tag(8); id.encode(w); url.encode(w); origin.encode(w); policy.encode(w); }
             RpcCall::Ready { id } => { w.tag(9); id.encode(w); }
             RpcCall::Acknowledge { id, ticket } => { w.tag(10); id.encode(w); ticket.encode(w); }
             RpcCall::PrepareBlank { id, ticket } => { w.tag(11); id.encode(w); ticket.encode(w); }
@@ -831,7 +831,7 @@ impl Decode for RpcCall {
                 target_origin_key: Option::<String>::decode(r)?,
             },
             7 => RpcCall::WindowDisown { source: u64::decode(r)? },
-            8 => RpcCall::WindowDocumentChanged { id: u64::decode(r)?, url: Url::decode(r)?, origin: String::decode(r)? },
+            8 => RpcCall::WindowDocumentChanged { id: u64::decode(r)?, url: Url::decode(r)?, origin: String::decode(r)?, policy: WindowPolicy::decode(r)? },
             9 => RpcCall::Ready { id: u64::decode(r)? },
             10 => RpcCall::Acknowledge { id: u64::decode(r)?, ticket: u64::decode(r)? },
             11 => RpcCall::PrepareBlank { id: u64::decode(r)?, ticket: u64::decode(r)? },
@@ -1148,11 +1148,12 @@ mod tests {
                 noopener: true,
                 noreferrer: false,
                 activated: true,
+                policy: Default::default(),
             }),
             RpcCall::WindowInfo { id: 3 },
             RpcCall::WindowNavigate { source: 1, target: 2, url: url("https://a.example.test/"), replace: true },
             RpcCall::WindowPostMessage { source: 1, target: 2, data: "{}".into(), target_origin_key: Some("k".into()) },
-            RpcCall::WindowDocumentChanged { id: 1, url: url("about:blank"), origin: "null".into() },
+            RpcCall::WindowDocumentChanged { id: 1, url: url("about:blank"), origin: "null".into(), policy: WindowPolicy { csp: vec![("img-src 'none'".into(), true)], sandboxed: true, referrer: Some(rabbithole_engine::net::ReferrerPolicy::Origin) } },
             RpcCall::PrepareBlank { id: 1, ticket: 3 },
             RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(&Initiator::Browser, &url("https://a.example.test/"), true, "GET") },
             RpcCall::CookieStoreResponse { url: url("https://a.example.test/"), ctx: CookieContext::default(), values: vec!["a=b".into(), "c=d; Secure".into()] },
@@ -1618,6 +1619,7 @@ mod tests {
             opener: Some(4),
             closed: false,
             name: "w".into(),
+            policy: WindowPolicy { csp: vec![("img-src 'none'".into(), false)], ..Default::default() },
         };
         let back: WindowInfo = from_bytes(&to_bytes(&info)).unwrap();
         assert_eq!(format!("{back:?}"), format!("{info:?}"));
