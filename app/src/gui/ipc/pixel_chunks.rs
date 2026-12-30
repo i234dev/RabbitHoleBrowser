@@ -64,9 +64,10 @@ impl ChunkElement for u32 {
             *last = u32::from_ne_bytes(word);
             bytes = &bytes[n..];
         }
-        let mut words = bytes.chunks_exact(4);
-        data.extend(words.by_ref().map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]])));
-        let tail = words.remainder();
+        // (With the size in the type this is one copy of memory wherever the
+        // compiler puts the loop; `chunks_exact` was a pixel at a time in some builds.)
+        let (words, tail) = bytes.as_chunks::<4>();
+        data.extend(words.iter().map(|word| u32::from_ne_bytes(*word)));
         if !tail.is_empty() {
             let mut word = [0; 4];
             word[..tail.len()].copy_from_slice(tail);
