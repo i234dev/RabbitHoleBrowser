@@ -108,7 +108,8 @@ apart (a margin, `inline-block`, flex items, two links in a row) are separated
 by a space although the source has none. Code spans and fenced preformatted content retain
 meaningful spaces and blank lines; code containing backticks uses a longer
 Markdown delimiter. List indentation, link ref syntax and page-content fences
-remain intact. `max_tokens` is 4000 unless given and `offset` counts characters.
+remain intact, at every level of nested lists. A switch, checkbox or radio
+button reads `[x]`, `[ ]` or, when mixed, `[-]`, with `(disabled)`. `max_tokens` is 4000 unless given and `offset` counts characters.
 
 `ref` reads one element. For a heading that is its section: the text up to the
 next heading of the same level or above. A reply that does not hold the whole

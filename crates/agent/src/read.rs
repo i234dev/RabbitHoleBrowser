@@ -435,11 +435,28 @@ impl Md<'_> {
                 continue;
             }
             let Some(el) = doc.element(c) else { continue };
+            if let Some(state) = self.toggle(c) { s.push(SOFT); s.push_str(&state); s.push(SOFT); continue; }
             if !visible(self.page, self.geo, c) || matches!(el.tag.as_str(), "script" | "style" | "noscript" | "template" | "button" | "svg") {
                 continue;
             }
             self.inline_one(c, s);
         }
+    }
+
+    /// `[x]`, `[ ]`, `[-]`: what a switch, checkbox or radio button is set to.
+    /// Its label is text of the page, which alone would read as a plain list.
+    fn toggle(&self, n: NodeId) -> Option<String> {
+        let doc = &self.page.doc;
+        let role = doc.attr(n, "role").and_then(|r| r.split_whitespace().next()).unwrap_or("");
+        let native = doc.tag(n) == Some("input") && doc.attr(n, "type").is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "checkbox" | "radio"));
+        if !native && !matches!(role, "switch" | "checkbox" | "radio") || !visible(self.page, self.geo, n) { return None; }
+        let states = crate::ax::states_of(self.page, n, if native && role != "switch" { "checkbox" } else { "switch" }, false);
+        let is = |s: &str| states.iter().any(|x| x == s);
+        let mark = if is("mixed") { '-' } else if is("checked") { 'x' } else { ' ' };
+        // A widget that contains its label shows it here.
+        let label = if native { String::new() } else { crate::ax::content_text(self.page, n) };
+        let label = if label.is_empty() { label } else { format!(" {}", esc_md(&label)) };
+        Some(format!("[{mark}]{label}{}", if is("disabled") { " (disabled)" } else { "" }))
     }
 
     /// `**bold**`, `*em*`, `[link](@e1)`: the spaces at the edges of the
@@ -519,6 +536,7 @@ impl Md<'_> {
             }
             let Some(el) = doc.element(c) else { continue };
             let tag = el.tag.clone();
+            if let Some(state) = self.toggle(c) { self.out.push(SOFT); self.out.push_str(&state); self.out.push(SOFT); continue; }
             if omitted_block(doc, c) || !visible(self.page, self.geo, c) {
                 continue;
             }

@@ -162,3 +162,13 @@ fn read_keeps_every_level_of_a_list() {
     assert!(text.contains("3. Clean\n  - Mark the gaps:\n    1. in the log\n    2. in the file\n      - with a comment\n  - Leave the rest\n4. Ask"), "{text}");
 }
 
+#[test]
+fn read_says_how_switches_and_checkboxes_are_set() {
+    let text = ok(&mut agent(r#"<!doctype html><title>Hall</title><main><h1>Hall</h1><p>Settings of the hall.</p><ul>
+        <li><span id=a>Heating</span> <button role=switch aria-checked=true aria-labelledby=a disabled></button></li>
+        <li><span id=b>Projector</span> <button role=switch aria-checked=false aria-labelledby=b></button></li>
+        <li><label><input type=checkbox checked> Lights</label></li></ul></main>
+        <style>button{width:40px;height:20px}</style>"#), "read", json!({}));
+    assert!(text.contains("- Heating [x] (disabled)\n- Projector [ ]\n- [x] Lights"), "{text}");
+}
+
