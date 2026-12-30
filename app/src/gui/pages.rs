@@ -472,7 +472,8 @@ fn overlay_section_html(o: &OverlaySection) -> String {
     }
     if o.idle > 0 { out.push_str(&format!("<p class=\"muted\">{} rule{} for sites that are not chosen: not in use.</p>", o.idle, if o.idle == 1 { "" } else { "s" })); }
     if !o.private && (o.idle > 0 || o.sites.iter().any(|s| !s.1.is_empty())) { out.push_str("<p><a class=\"toggle\" href=\"rabbithole://overlays/export\">Export rules</a></p>"); }
-    out.push_str("<form action=\"rabbithole://overlays/import\" method=\"get\"><p class=\"muted\">Import rules from a text file (<code>example.org##.selector</code>). It does not choose any site:</p><input type=\"text\" name=\"path\" style=\"width:420px\"> <input type=\"submit\" value=\"Import\"></form>");
+    let file = if cfg!(target_os = "android") { "" } else { "<input type=\"text\" name=\"path\" placeholder=\"Path of a text file\" style=\"width:420px\"><br>" };
+    out.push_str(&format!("<form action=\"rabbithole://overlays/import\" method=\"get\"><p class=\"muted\">Import rules, one in each line (<code>example.org##.selector</code>). It does not choose any site:</p>{file}<textarea name=\"rules\" rows=\"3\" placeholder=\"Paste rules here\" style=\"width:420px;max-width:100%;box-sizing:border-box\"></textarea><br><input type=\"submit\" value=\"Import\"></form>"));
     out
 }
 

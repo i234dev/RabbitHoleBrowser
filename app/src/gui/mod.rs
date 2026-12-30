@@ -2449,8 +2449,10 @@ impl App {
                 self.show_about_page_with(idx, &about_page("settings"), false, notice.as_deref());
             }
             "overlays" => {
-                let notice = self.overlay_action(&path, raw_q.as_deref(), qv("path").as_deref());
+                let notice = self.overlay_action(&path, raw_q.as_deref(), qv("path").as_deref(), qv("rules").as_deref());
                 self.show_about_page_with(idx, &about_page("settings"), false, notice.as_deref());
+                // (The page stays where it is, and its notice is at the top.)
+                if let Some(notice) = notice { self.set_status(notice); }
             }
             "settings" => {
                 let key = qv("key").unwrap_or_default();

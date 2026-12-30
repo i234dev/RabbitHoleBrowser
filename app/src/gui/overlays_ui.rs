@@ -272,7 +272,8 @@ impl App {
     }
 
     /// `rabbithole://overlays/<verb>`; returns a notice for the settings page.
-    pub(super) fn overlay_action(&mut self, verb: &str, arg: Option<&str>, path: Option<&str>) -> Option<String> {
+    /// Rules come from the file `path` or, if there is any, from `text`.
+    pub(super) fn overlay_action(&mut self, verb: &str, arg: Option<&str>, path: Option<&str>, text: Option<&str>) -> Option<String> {
         match verb {
             "remove" => {
                 let site = arg.filter(|s| self.overlay_keep.sites.sites.contains(*s))?.to_string();
@@ -285,13 +286,25 @@ impl App {
             "export" if !self.options.private => {
                 let target = super::downloads::unique_path(&self.download_dir(), "overlay-rules.txt");
                 Some(match std::fs::write(&target, self.overlay_keep.rules.serialize()) {
+                    // (The folder of the app is out of the user's reach.)
+                    #[cfg(target_os = "android")]
+                    Ok(()) => {
+                        self.publish_export(target);
+                        format!("Exporting {} rules to the Downloads folder", self.overlay_keep.rules.len())
+                    }
+                    #[cfg(not(target_os = "android"))]
                     Ok(()) => format!("Exported {} rules to {}", self.overlay_keep.rules.len(), target.display()),
                     Err(e) => format!("Export failed: {e}"),
                 })
             }
             "import" => {
                 let path = path.unwrap_or_default().trim().trim_matches('"').to_string();
-                Some(match read_rules(std::path::Path::new(&path)) {
+                let text = text.filter(|t| !t.trim().is_empty() && t.len() <= MAX_TEXT);
+                let read = match text {
+                    Some(text) => Ok(Rules::parse(text, &valid_rule)),
+                    None => read_rules(std::path::Path::new(&path)),
+                };
+                Some(match read {
                     Ok((rules, mut refused)) => {
                         let mut new = 0;
                         self.keep_overlays(|kept| for rule in rules.iter() {
@@ -304,6 +317,24 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Put a file of the browser's in the Downloads folder of the phone.
+    #[cfg(target_os = "android")]
+    fn publish_export(&mut self, file: std::path::PathBuf) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        let id = self.next_download_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // (Android 8 and 9 ask the user first; the copy waits for the answer.)
+        super::android::prepare_downloads(false);
+        std::thread::spawn(move || {
+            let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let said = match super::android::publish_download(id, &file, &name, false) {
+                Ok(p) => format!("Saved {name} to {}", p.location),
+                Err(e) => format!("Export failed: {e}"),
+            };
+            let _ = std::fs::remove_file(&file);
+            let _ = proxy.send_event(super::UserEvent::Task(Box::new(move |app: &mut App| app.set_status(said))));
+        });
     }
 
     /// `anyway`: the user was told that it cannot be looked at whole.
@@ -558,8 +589,8 @@ mod tests {
         assert_eq!(kept(&app), (vec![], rules));
         assert_eq!((app.overlay_section().sites.len(), app.overlay_section().idle), (0, 2));
         app.toggle_site_overlays();
-        assert!(app.overlay_action("remove", Some("other.test"), None).is_none());
-        app.overlay_action("remove", Some("a.test"), None).unwrap();
+        assert!(app.overlay_action("remove", Some("other.test"), None, None).is_none());
+        app.overlay_action("remove", Some("a.test"), None, None).unwrap();
         assert_eq!(kept(&app), (vec![], String::new()));
     }
 
@@ -623,7 +654,7 @@ mod tests {
         let (told, saved) = kept(&app);
         assert_eq!((told, saved.as_str()), (vec![("a.test".to_string(), "a.test##.wall\n".to_string())], ""));
         assert!(!app.profile.overlay_sites_path().exists());
-        assert!(app.overlay_action("export", None, None).is_none());
+        assert!(app.overlay_action("export", None, None, None).is_none());
     }
 
     #[test]
@@ -631,13 +662,16 @@ mod tests {
         let mut app = app("overlays-import");
         let file = app.profile.dir.join("rules of mine.txt");
         std::fs::write(&file, b"! mine\nb.test##.wall\nb.test##.wall\n||ads.test^\nb.test##.x:has-text(a)\nb.test##\xff\xfe\n##.all\nb.test##body\n").unwrap();
-        let said = app.overlay_action("import", None, Some(&format!("\"{}\"", file.display()))).unwrap();
+        let said = app.overlay_action("import", None, Some(&format!("\"{}\"", file.display())), Some("  ")).unwrap();
         assert!(said.starts_with("Imported 1 new rules; 5 "), "{said}");
         assert_eq!(kept(&app), (vec![], "b.test##.wall\n".to_string()));
-        assert!(app.overlay_action("import", None, Some("/nowhere")).unwrap().starts_with("Could not read"));
+        assert!(app.overlay_action("import", None, Some("/nowhere"), None).unwrap().starts_with("Could not read"));
+        // Or as they are pasted, which is what there is on a phone.
+        let said = app.overlay_action("import", None, Some(""), Some("c.test##.wall\r\nb.test##.wall\r\nnothing")).unwrap();
+        assert!(said.starts_with("Imported 1 new rules; 1 "), "{said}");
         app.settings.download_dir = app.profile.dir.display().to_string();
-        assert!(app.overlay_action("export", None, None).unwrap().starts_with("Exported 1 rules"));
-        assert_eq!(std::fs::read_to_string(app.profile.dir.join("overlay-rules.txt")).unwrap(), "b.test##.wall\n");
+        assert!(app.overlay_action("export", None, None, None).unwrap().starts_with("Exported 2 rules"));
+        assert_eq!(std::fs::read_to_string(app.profile.dir.join("overlay-rules.txt")).unwrap(), "b.test##.wall\nc.test##.wall\n");
     }
 
     #[test]
@@ -712,7 +746,7 @@ mod tests {
             remove(&mut app, DONE, &[".wall"]);
             press(&mut app, Button::Always);
             assert_eq!(kept(&app), (vec![("a.test".to_string(), rule.to_string())], rule.to_string()));
-            app.overlay_action("remove", Some("a.test"), None).unwrap();
+            app.overlay_action("remove", Some("a.test"), None, None).unwrap();
         }
     }
 }
