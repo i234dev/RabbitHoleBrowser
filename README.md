@@ -152,18 +152,15 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.85)
+## Status (v0.2.86)
 
-This release lets you write with the on-screen keyboard in every editable place
-of a page on Android, and adds private windows there, pull to refresh, links
-that open other apps and the 980-pixel layout of pages made for desktop. A
-public HTTPS site has to ask before it reaches your local network. The frames a
-page removes give back their memory while the page stays open. On the official
-CSS tests the named assertions passing rose from 97.76 % to 97.78 % against
-0.2.84 on the same machine (see the table below). Speedometer 3.1 against 0.2.84
-is 3.2 % faster on macOS, 0.9 % faster on Linux and 0.7 % slower on Windows, and
-some of its workloads are slower. See the
-[release notes](CHANGELOG.md#0285) for the full list and known limits.
+This release holds up phones less on long and heavy pages, and can remove the
+overlays that cover a page and block its scrolling; payments and sign-ins are
+never removed. Lists with many videos play on Android, galleries made of web
+components are laid out right, and some pages that stayed blank show their
+content. The arrow keys move the caret in every editable text, and Back on
+Android closes a dialog of the page first. See the
+[release notes](CHANGELOG.md#0286) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|

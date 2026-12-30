@@ -6,6 +6,102 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.86
+
+Long and heavy pages hold up a phone less. When a page changes one element, the
+browser restyles only what that change can reach; on some sites it did the whole
+page again, several times. Scripts that arrive together run one after another
+with room in between for your finger and for painting. A translucent frame that
+uses filters is painted with half the work, and textures and pictures reach a
+canvas or WebGL faster. On the front page of a news site from the United States,
+the time under the "Page not responding" notice went from 8.1 to 0.3 seconds on a
+Galaxy S8 (12 loads of each version) and from 10.7 to 0.2 seconds on a Galaxy A50
+(7 loads of each), medians, 30 December 2026. A shoe shop went from 2.4 to 0.7
+and from 4.3 to 2.5 seconds. Other sites gain little or nothing: one demo shop
+stayed at 2.6 seconds on the A50, and a page whose own script works for four
+seconds did not change. These figures come from test builds of this version.
+
+Remove intrusive overlays, in the menu, takes away what covers a page and stops
+you from reading it: walls that ask you to install an app, sign up or answer a
+notice. It also frees the scrolling that the page had blocked. The notice that
+follows has an Undo button, and the menu can show again what was removed.
+Payments and sign-ins are never removed, nor a box where you typed something or
+a menu you opened yourself. When something was removed you can choose Always on
+this site. The browser then hides it on each visit, and Settings lists the sites
+and rules, which you can delete, export and import. Nothing is removed until you
+ask for it.
+
+Pages with many videos in a list play them on Android. A phone has few video
+decoders, and each video kept one even when it was stopped and out of view, so
+the fifth never started. One that is out of view now lends its decoder to one
+that you can see. A video that waits for a tap shows a play button. In files
+made of fragments, moving to another place shows its picture at once.
+
+Galleries built from nested web components have the right margins and place. A
+`::slotted()` rule applies through every slot that an element is handed on to,
+and components that share style sheets keep each one's own order. A flick over a
+carousel that snaps lands ahead, in the direction of the finger, and stops at
+the areas marked `scroll-snap-stop: always`. Pictures and backgrounds in a strip
+that a transform moves load as they come into view.
+
+`childNodes` is a live list, as the DOM standard says. Some shops and other pages
+built from templates stayed blank without it. XPath finds names with capital
+letters in documents parsed as XML.
+
+@FONTS_BEGIN@
+A page keeps its text while another weight of a web font arrives. Only text whose
+own font is on its way waits for it, and the fonts of the first paint are not
+asked for twice.
+@FONTS_END@
+
+The arrows, Home, End, Page Up and Page Down move the caret in every editable
+text, also in the fields of frames, with Shift to select and the modifiers of
+each system. The caret and the selection are drawn in the right place in text
+that runs from right to left.
+
+On Android, Back closes a dialog or a pop-up of the page first and does not leave
+the page. A page cannot hold Back for ever. Coming back to the browser with many
+tabs open no longer waits for the other tabs to free memory.
+
+Bookmarks can be imported by pasting addresses or the text of a bookmarks file.
+On Android they can be exported to the Downloads folder, and the PDF of a page
+is saved there too.
+
+For agents that use the MCP server, `read` keeps the spaces of the page, so that
+a quotation can be copied exactly. The ref of a heading reads its whole section,
+and a long article takes one or two calls. Replies repeat less: a fixed set of
+56 scripted cases took 17 % fewer tokens than with 0.2.85 (30 December 2026).
+With a language model, on 14 tasks made after the work, there was no gain in
+cost or in right answers.
+
+Memory held by the canvases of frames that a page removed is given back sooner.
+Each message of a WebSocket or an `EventSource` has its own time budget, so a
+burst no longer loses the last ones. A press just after a player leaves full
+screen is kept for up to three seconds.
+
+This version also includes security repairs.
+@COORDINATOR@
+
+### Changes to be aware of
+
+- Removing overlays only hides them. It does not bring content that the site did
+  not send. A cookie notice that you remove this way stays unanswered, and is not
+  removed by itself on later visits.
+- An overlay can stay if it holds a payment or a sign-in, or if the browser cannot
+  tell what it is. Some sites may lose something useful: Show removed overlays
+  brings it back.
+- With more than four videos in view on a phone, those that find no decoder wait
+  with a play button. A video without sound can stop while it is out of view.
+- When all places for frames of other sites are taken, a frame in a tab behind can
+  close to make room for one in the page in front. Text typed in it can be lost.
+- Escape and Back can close a dialog that a page tries to keep open.
+- Adding many children to an element while a script holds its `childNodes` list
+  costs about 17 % more in a loop made to measure it.
+- Some heavy pages can still stop answering for several seconds on phones like the
+  Galaxy S8 and A50.
+- Elements that a page removes from its document can stay in memory for as long as
+  the page is open.
+
 ## 0.2.85
 
 On Android you can write with the on-screen keyboard in every editable place
