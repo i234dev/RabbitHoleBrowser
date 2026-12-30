@@ -318,7 +318,7 @@ impl Realm {
             self.gc_block -= 1;
         }
         self.native_depth -= 1;
-        if self.gc_external_due && self.native_depth == 0 {
+        if self.collection_wanted() && self.native_depth == 0 {
             // A native dropped host memory past the budget (frames went
             // away): reach a safe point at the caller's next tick.
             self.tick = 1;

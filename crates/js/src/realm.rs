@@ -484,6 +484,9 @@ pub struct Realm {
     gc_external_bytes: isize,
     /// [`Realm::gc_external_bytes`] alone exceed the budget.
     pub(crate) gc_external_due: bool,
+    /// [`Realm::request_collection`] was called and no cycle has started
+    /// since: one that runs may have marked already what is wanted back.
+    gc_requested: bool,
     /// An idle-time cycle was requested ([`Realm::request_idle_gc`]); read
     /// only by `gc_idle`.
     gc_idle_requested: bool,
@@ -1017,6 +1020,7 @@ impl Realm {
             gc_headroom_enabled: true,
             gc_external_bytes: 0,
             gc_external_due: false,
+            gc_requested: false,
             gc_idle_requested: false,
             gc_followup_enabled: false,
             gc_followup: false,
@@ -1704,6 +1708,7 @@ impl Realm {
         let t0 = std::time::Instant::now();
         self.note_gc_start();
         self.heap.finish_cycle();
+        self.gc_requested = false;
         // Nothing is allocated while this cycle runs.
         self.gcx.cycle_alloc = self.heap.allocated_total;
         self.reap_realms();
@@ -1746,7 +1751,12 @@ impl Realm {
 
     /// A collection is wanted: the next safe points run it in slices.
     pub fn request_collection(&mut self) {
-        self.gc_external_due = true;
+        self.gc_requested = true;
+    }
+
+    /// A collection is due whatever the heap grew by.
+    pub(crate) fn collection_wanted(&self) -> bool {
+        self.gc_external_due || self.gc_requested
     }
 
     /// Collect now, from within a native that is not `gc_safe`, to get back
@@ -1868,6 +1878,7 @@ impl Realm {
         let by_objects = self.heap.allocated_since_gc > objects;
         let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
         let by_bytes = grown > bytes;
+        let wanted = self.collection_wanted();
         let g = &mut self.gc_started;
         g.total += 1;
         if by_objects {
@@ -1879,10 +1890,10 @@ impl Realm {
         if by_bytes && !by_objects {
             g.by_bytes_only += 1;
         }
-        if self.gc_external_due {
+        if wanted {
             g.by_external += 1;
         }
-        if !by_objects && !by_bytes && !self.gc_external_due {
+        if !by_objects && !by_bytes && !wanted {
             g.other += 1;
         }
     }
@@ -1920,7 +1931,7 @@ impl Realm {
         // A new object reuses a free heap slot without allocating, so the
         // slots are counted separately.
         let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
-        grown * den as isize > bytes * num as isize || self.gc_external_due
+        grown * den as isize > bytes * num as isize || self.collection_wanted()
     }
 
     /// One step of the incremental collector (starting a cycle when none
@@ -1931,6 +1942,8 @@ impl Realm {
         let stats = crate::gcstats::enabled();
         if self.heap.phase() == crate::heap::GcPhase::Idle {
             self.note_gc_start();
+            // (Still due, for the pace of this cycle.)
+            self.gc_external_due |= std::mem::take(&mut self.gc_requested);
             self.reap_realms();
             let roots = self.gc_roots();
             self.prepare_weak_realms();
@@ -2061,7 +2074,7 @@ impl Realm {
         let p = &self.gcx;
         let alloc = self.heap.allocated_total - p.last_alloc;
         let bytes = crate::alloc::thread_bytes_in_use() - p.last_bytes;
-        if alloc < GC_SLICE_OBJECTS && bytes < GC_SLICE_BYTES && !self.gc_external_due {
+        if alloc < GC_SLICE_OBJECTS && bytes < GC_SLICE_BYTES && !self.collection_wanted() {
             return;
         }
         let during = (self.heap.allocated_total - p.cycle_alloc) as isize;
@@ -2860,6 +2873,32 @@ mod headroom_tests {
             assert_eq!(h, want << 20);
         }
         assert_eq!(next_headroom(0, ms(6), ms(10), 0), 0, "none where it is not allowed");
+    }
+
+    #[test]
+    fn a_requested_collection_is_not_lost() {
+        let start = |realm: &mut Realm| assert!(!realm.gc_slice(crate::heap::GcBudget::units(1), false));
+        let finish = |realm: &mut Realm| while !realm.gc_slice(crate::heap::GcBudget::units(1000), false) {};
+        let mut realm = Realm::new();
+        realm.gc();
+        assert!(!realm.collection_wanted());
+        // Host memory given back is no answer to it.
+        realm.request_collection();
+        realm.release_external_bytes(0);
+        assert!(realm.collection_wanted());
+        // The cycle that runs may have marked what is wanted back.
+        start(&mut realm);
+        realm.request_collection();
+        finish(&mut realm);
+        assert!(realm.collection_wanted());
+        start(&mut realm);
+        finish(&mut realm);
+        assert!(!realm.collection_wanted(), "one more is enough");
+        // A whole collection starts from the roots again.
+        start(&mut realm);
+        realm.request_collection();
+        realm.gc();
+        assert!(!realm.collection_wanted());
     }
 
     #[test]
