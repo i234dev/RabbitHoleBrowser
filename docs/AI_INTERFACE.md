@@ -421,7 +421,9 @@ Actions accept `until="ready"`, `until={"text":"ready"}` or
 the condition after the action and preserves one deadline through followed
 navigation. A timeout returns a normal result explaining pending work; a batch
 stops at that unmet condition. A condition that was met says `Wait satisfied.`,
-with the time when it took a second or more. Synchronous page loads/native I/O keep their
+with the time when it took a second or more. What was on the page before the
+call says `Already on the page, nothing waited for.`; `gone=true` waits until
+it goes. Synchronous page loads/native I/O keep their
 existing network limits, so this is not a hard wall-clock cap for all work.
 
 After `open` and every action the page runs until **settled**, capped by

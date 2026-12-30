@@ -172,3 +172,17 @@ fn read_says_how_switches_and_checkboxes_are_set() {
     assert!(text.contains("- Heating [x] (disabled)\n- Projector [ ]\n- [x] Lights"), "{text}");
 }
 
+#[test]
+fn a_wait_for_what_is_already_there_says_that_it_did_not_wait() {
+    let mut agent = agent(r#"<!doctype html><title>Count</title><main><h1>Count</h1><p>Provisional until declared.</p><p id=s>1 of 2 boxes</p>
+        <button onclick="setTimeout(() => { document.getElementById('s').textContent = '2 of 2 boxes' }, 900)">Go on</button></main>"#);
+    let first = ok(&mut agent, "find", json!({"text": ["declared", "elected"], "wait": 2000}));
+    assert!(first.contains("Already on the page, nothing waited for; ") && first.contains("gone=true"), "{first}");
+    let again = ok(&mut agent, "find", json!({"text": "declared", "wait": 2000}));
+    assert!(again.ends_with("\nAlready on the page, nothing waited for."), "advice once: {again}");
+    let go = reference(&ok(&mut agent, "snapshot", json!({})), "button \"Go on\"");
+    let stale = ok(&mut agent, "click", json!({"ref": go, "until": "declared", "timeout": 2000}));
+    assert!(stale.contains("Already on the page, nothing waited for."), "{stale}");
+    let changed = ok(&mut agent, "find", json!({"text": "1 of 2 boxes", "gone": true, "wait": 3000}));
+    assert!(changed.contains("Wait satisfied (gone)"), "{changed}");
+}
