@@ -150,3 +150,14 @@ fn an_inline_box_that_a_transform_brings_to_the_window_does_not_wait() {
         assert_eq!(asks(&e, &mut page, &server, "/i.svg", if seen { 5000 } else { 500 }), seen, "{moved}");
     }
 }
+
+/// Nothing is asked for until an animation, with no layout, brings it there at once.
+#[test]
+fn an_inline_box_that_an_animation_brings_to_the_window_loads_then() {
+    let server = serve("");
+    let (e, mut page) = open(&server, "<!doctype html><style>#a::before { content: url(/i.svg) }\
+        @keyframes k { to { transform: translateY(-20000px) } } #s { animation: k 1ms 1500ms forwards }</style><body>\
+        <div id=s><div style='height: 20000px'></div><p>text <span id=a>x</span></div>");
+    assert!(!asks(&e, &mut page, &server, "/i.svg", 500));
+    assert!(asks(&e, &mut page, &server, "/i.svg", 8000));
+}

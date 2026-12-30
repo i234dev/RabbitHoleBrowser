@@ -910,8 +910,9 @@ pub struct ImageState {
     last_sync_scroll: (f32, f32),
     /// Images wait to come near (`Status::Deferred`).
     waiting: bool,
-    /// So do background images.
-    waiting_css: bool,
+    /// So do background images. `None`: not looked at since the last sync, as
+    /// only what moves boxes without one asks ([`Engine::css_images_wait`]).
+    waiting_css: Option<bool>,
     /// Boxes that animations moved since the last look at the waiting images
     /// (None: nothing moved; empty: anything can have).
     moved: Option<Vec<NodeId>>,
@@ -1000,7 +1001,7 @@ impl Default for ImageState {
             bg_pending: HashMap::new(),
             last_sync_scroll: (0.0, 0.0),
             waiting: false,
-            waiting_css: false,
+            waiting_css: Some(false),
             moved: None,
             moved_look: None,
             looked: HashMap::new(),
@@ -1162,14 +1163,14 @@ const INLINE_BAND: f32 = 200.0;
 
 /// The CSS images not in `have` of the boxes that touch `view`, where layout
 /// has them or where the transforms on and around them (`moved`, outermost
-/// first) take them. Returns whether there are more of them elsewhere.
-fn collect_backgrounds<'a>(b: &'a LayoutBox, moved: &mut Vec<&'a LayoutBox>, view: &Rect, have: &HashMap<String, Arc<Image>>, sources: &Sources, out: &mut Vec<(String, ImageRequest)>) -> bool {
-    if out.len() >= 64 { return true; }
+/// first) take them. (Every layout that a script asks for ends here: a box
+/// away from `view` must cost next to nothing.)
+fn collect_backgrounds<'a>(b: &'a LayoutBox, moved: &mut Vec<&'a LayoutBox>, view: &Rect, have: &HashMap<String, Arc<Image>>, sources: &Sources, out: &mut Vec<(String, ImageRequest)>) {
+    if out.len() >= 64 { return; }
     let transformed = b.style.has_transform();
     if transformed {
         moved.push(b);
     }
-    let mut far = false;
     let mut add = |source: &ImageUrl, mask| {
         let key = layout_key(source, mask);
         if out.len() < 64 && !have.contains_key(key.as_ref()) && !out.iter().any(|(k, _)| k == key.as_ref()) {
@@ -1182,12 +1183,9 @@ fn collect_backgrounds<'a>(b: &'a LayoutBox, moved: &mut Vec<&'a LayoutBox>, vie
         || !moved.is_empty() && !moved.iter().rev().fold(b.rect, |r, m| m.transformed_bounds(r)).intersect(view).is_empty()
     {
         style_image_sources(&b.style, &mut add);
-    } else {
-        if b.rect.is_empty() && b.rect.y >= view.y && b.rect.y <= view.bottom() {
-            // A replaced element can be empty until its content image arrives.
-            b.style.content.for_each_source(&mut |url| add(url, false));
-        }
-        style_image_sources(&b.style, &mut |source, mask| far = far || !have.contains_key(layout_key(source, mask).as_ref()));
+    } else if b.rect.is_empty() && b.rect.y >= view.y && b.rect.y <= view.bottom() {
+        // A replaced element can be empty until its content image arrives.
+        b.style.content.for_each_source(&mut |url| add(url, false));
     }
     // An inline box is in the lines only, and has no width while the image
     // that is all its content is missing.
@@ -1195,26 +1193,35 @@ fn collect_backgrounds<'a>(b: &'a LayoutBox, moved: &mut Vec<&'a LayoutBox>, vie
     let near = |r: &Rect| touches(r) || !moved.is_empty() && touches(&moved.iter().rev().fold(*r, |r, m| m.transformed_bounds(r)));
     for line in &b.lines {
         // (A transform can bring any line near.)
-        let away = moved.is_empty() && (line.rect.y > view.bottom() + INLINE_BAND || line.rect.bottom() < view.y - INLINE_BAND);
-        if away && far {
+        if moved.is_empty() && (line.rect.y > view.bottom() + INLINE_BAND || line.rect.bottom() < view.y - INLINE_BAND) {
             continue;
         }
         for f in &line.fragments {
-            let FragmentKind::InlineBox { style, .. } = &f.kind else { continue };
-            if !away && near(&f.rect) {
-                style_image_sources(style, &mut add);
-            } else if !far {
-                style_image_sources(style, &mut |source, mask| far = far || !have.contains_key(layout_key(source, mask).as_ref()));
+            if let FragmentKind::InlineBox { style, .. } = &f.kind {
+                if near(&f.rect) {
+                    style_image_sources(style, &mut add);
+                }
             }
         }
     }
     for c in &b.children {
-        far |= collect_backgrounds(c, moved, view, have, sources, out);
+        collect_backgrounds(c, moved, view, have, sources, out);
     }
     if transformed {
         moved.pop();
     }
-    far
+}
+
+/// Does `test` hold for a CSS image of `b` or of what is in it?
+fn any_style_image(b: &LayoutBox, test: &mut dyn FnMut(&ImageUrl, bool) -> bool) -> bool {
+    let mut found = false;
+    style_image_sources(&b.style, &mut |source, mask| found = found || test(source, mask));
+    for f in b.lines.iter().flat_map(|line| &line.fragments) {
+        if let FragmentKind::InlineBox { style, .. } = &f.kind {
+            style_image_sources(style, &mut |source, mask| found = found || test(source, mask));
+        }
+    }
+    found || b.children.iter().any(|c| any_style_image(c, test))
 }
 
 /// The boxes of the wanted elements, and whether they can be seen away from
@@ -1382,7 +1389,7 @@ impl Page {
     /// images that wait can be near now.
     pub(crate) fn note_moved_images(&mut self, node: Option<NodeId>) {
         let state = &mut self.image_state;
-        if !state.waiting && !state.waiting_css {
+        if !state.waiting && state.waiting_css == Some(false) {
             return;
         }
         let Some(node) = node else {
@@ -1871,20 +1878,20 @@ impl Engine {
             let collect = |sources: &Sources| {
                 let mut bg = Vec::new();
                 let everywhere = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
-                let far = collect_backgrounds(&page.layout.root, &mut Vec::new(), if page.image_state.defer_off { &everywhere } else { &view }, &page.background_images, sources, &mut bg);
+                collect_backgrounds(&page.layout.root, &mut Vec::new(), if page.image_state.defer_off { &everywhere } else { &view }, &page.background_images, sources, &mut bg);
                 if let Some(region) = page.image_state.force_rect {
                     collect_backgrounds(&page.layout.root, &mut Vec::new(), &region, &page.background_images, sources, &mut bg);
                 }
-                (bg, far)
+                bg
             };
-            let (mut bg, far) = collect(&Sources::new(&[]));
+            let mut bg = collect(&Sources::new(&[]));
             // (The policies are looked at only when there is something to ask for.)
             let policies: &[Policy] = if bg.is_empty() { &[] } else { csp.get_or_insert_with(|| crate::page_csp(page)).as_slice() };
             let sources = Sources::new(policies);
             if !policies.is_empty() {
-                bg = collect(&sources).0;
+                bg = collect(&sources);
             }
-            page.image_state.waiting_css = far;
+            page.image_state.waiting_css = None;
             for (key, request) in bg {
                 if page.image_state.bg_pending.contains_key(&key) || !may_use(&request.url) {
                     continue;
@@ -2010,7 +2017,7 @@ impl Engine {
     /// (a strip of pictures, a list with a scrollbar of its own): only the
     /// images still waiting inside it are looked at.
     pub(crate) fn sync_scroller_images(&self, page: &mut Page, node: NodeId, before: (f32, f32)) {
-        if !page.image_state.waiting && !page.image_state.waiting_css || page.frame_hidden {
+        if page.frame_hidden || !page.image_state.waiting && page.image_state.waiting_css == Some(false) {
             return;
         }
         let Some(&at) = page.scroll_offsets.get(&node) else { return };
@@ -2034,12 +2041,31 @@ impl Engine {
         }
         page.image_state.moved_look = Some(now);
         let nodes = page.image_state.moved.take().unwrap_or_default();
-        if page.frame_hidden {
+        if !page.image_state.waiting && !self.css_images_wait(page) || page.frame_hidden {
             return;
         }
         // (The frame about to be painted needs it too.)
         self.relayout_only(page);
         self.sync_images_in(page, &nodes);
+    }
+
+    /// Has the page CSS images that it did not ask for yet? (Near or not: what
+    /// moved since the last sync can have brought them.)
+    fn css_images_wait(&self, page: &mut Page) -> bool {
+        if let Some(waiting) = page.image_state.waiting_css {
+            return waiting;
+        }
+        let waiting = self.loader.load_images && {
+            let loader = self.loader.bound_to_frames_of(page);
+            let (have, state) = (&page.background_images, &page.image_state);
+            any_style_image(&page.layout.root, &mut |source, mask| {
+                let key = layout_key(source, mask);
+                !have.contains_key(key.as_ref()) && !state.bg_pending.contains_key(key.as_ref())
+                    && ImageRequest::css(source, mask).is_some_and(|request| !matches!(self.loader.cached_image(&request.key(&loader)), Some(None)))
+            })
+        };
+        page.image_state.waiting_css = Some(waiting);
+        waiting
     }
 
     /// Start the images that wait inside `nodes` (none: anywhere) if one of
@@ -2058,7 +2084,7 @@ impl Engine {
                     page.layout.near_scrollports(&page.doc, n, view, auto_margin, page.page_scroll)
                 }
         });
-        let near = near || page.image_state.waiting_css && self.loader.load_images && {
+        let near = near || self.css_images_wait(page) && {
             let mut found = Vec::new();
             collect_backgrounds(&page.layout.root, &mut Vec::new(), &ahead, &page.background_images, &Sources::new(&[]), &mut found);
             let loader = self.loader.bound_to_frames_of(page);
