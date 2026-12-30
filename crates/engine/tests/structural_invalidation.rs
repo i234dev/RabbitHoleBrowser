@@ -494,6 +494,10 @@ fn a_probe_in_the_body_restyles_few_elements_with_rules_about_other_parents() {
         ":is(.grid) :nth-last-child(2) * { color: red }",
         ".edit .field :has([data-x]) > fieldset { color: red } .edit :has(> p + :last-child b) * { color: blue }",
         ".head:not(:has(.hidden)) * { color: red } .edit .field :has(.a ~ :last-child b) * { color: blue }",
+        "body .item:not(:last-child) * { color: red }",
+        "body:not(.edit) .item:not(:nth-last-child(2)) :is(div, p) { color: red }",
+        ":is(.grid, .list) > :not(:last-child) * { color: red }",
+        ":is(body .grid, body .list) :nth-last-child(2) * { color: red }",
     ] {
         let (engine, mut page) = long_page(css);
         let body = page.doc.body().unwrap();
@@ -514,7 +518,7 @@ fn a_probe_in_the_body_restyles_few_elements_with_rules_about_other_parents() {
 /// The same rules where the parent is the one they ask for, also when it gets the class with the same change.
 #[test]
 fn rules_about_a_parent_follow_the_children_of_that_parent() {
-    let css = ".grid > :not(:last-child) * { color: red } .grid :last-child > * { margin: 1px } .grid > div:first-child { padding: 1px }
+    let css = "body .k:not(:last-child) * { letter-spacing: 1px } :is(.grid, .list) > :not(:first-child) * { word-spacing: 1px } .grid > :not(:last-child) * { color: red } .grid :last-child > * { margin: 1px } .grid > div:first-child { padding: 1px }
         .grid :has(> .k) * { color: blue } .grid { > :nth-child(2) { & > * { margin: 4px } } }";
     let (engine, mut page) = load(&format!(
         "<!doctype html><html><head><style>{css}</style></head><body><main id=m><div><p><b>1</b></p></div><div><p><b>2</b></p></div></main></body></html>"

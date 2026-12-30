@@ -268,9 +268,10 @@ struct InvalidationMap {
     /// have (from its subject compound), or `None` when unknown. A dynamic
     /// state change then restyles only the related elements with it.
     subject: Option<Feature>,
-    /// While recording a compound: a feature an ancestor of its element must
-    /// have, from the compounds to its left, or `None` when unknown.
-    above: Option<Above>,
+    /// While recording a compound: features of which an ancestor of its
+    /// element must have one, from the compounds to its left; none when
+    /// unknown.
+    above: Vec<Above>,
 }
 
 /// An ancestor (`direct`: the parent) of the element has the feature.
@@ -287,8 +288,9 @@ struct Above {
 
 impl Above {
     /// What the compounds left of number `i` in `sel` ask of an ancestor of
-    /// its element. (Siblings have the same ancestors.)
-    fn of(sel: &Selector, i: usize) -> Option<Above> {
+    /// its element, by the nearest one that tells. (Siblings have the same
+    /// ancestors.)
+    fn of(sel: &Selector, i: usize) -> Vec<Above> {
         let mut direct = true;
         let mut climbed = false;
         for j in (0..i).rev() {
@@ -300,13 +302,15 @@ impl Above {
             climbed = true;
             // (These stand for elements of another tree.)
             if crosses_trees(&sel.compounds[j]) {
-                return None;
+                break;
             }
-            if let Some(feature) = Feature::of(&sel.compounds[j]).or_else(|| Feature::within(&sel.compounds[j])) {
-                return Some(Above { feature, direct });
+            let features = Feature::any_of(&sel.compounds[j]).unwrap_or_default();
+            // (Everything is below `<body>`: that tells nothing.)
+            if !features.is_empty() && (direct || !features.iter().any(|f| matches!(f, Feature::Tag(t) if t == "body" || t == "html"))) {
+                return features.into_iter().map(|feature| Above { feature, direct }).collect();
             }
         }
-        None
+        Vec::new()
     }
 
     fn holds(&self, doc: &Document, node: NodeId) -> bool {
@@ -321,6 +325,20 @@ impl Above {
             cur = doc.parent(p);
         }
         false
+    }
+}
+
+/// `c`, or when it has no id and no class, `c` with those of a compound its
+/// element must match too (`same`): in `.item:not(:first-child)` only an
+/// `.item` can be the `:first-child` that matters.
+fn named_by<'a>(c: &'a Compound, same: &[Compound]) -> std::borrow::Cow<'a, Compound> {
+    use std::borrow::Cow;
+    if c.id.is_some() || !c.classes.is_empty() || crosses_trees(c) {
+        return Cow::Borrowed(c);
+    }
+    match same.iter().rev().find(|s| s.id.is_some() || !s.classes.is_empty()) {
+        Some(s) => Cow::Owned(Compound { tag: c.tag.clone(), id: s.id.clone(), classes: s.classes.clone(), ..Default::default() }),
+        None => Cow::Borrowed(c),
     }
 }
 
@@ -362,16 +380,19 @@ impl Feature {
         })
     }
 
-    /// The feature of a compound that only names its element through
-    /// `:is(.a)` or a nested rule's `&`.
-    fn within(c: &Compound) -> Option<Feature> {
-        c.pseudos.iter().find_map(|p| {
-            let only = match p {
-                Pseudo::Is(list) | Pseudo::Where(list) => match &list[..] { [one] => one, _ => return None },
-                Pseudo::Nesting(list) => match &list[..] { [one] => one, _ => return None },
-                _ => return None,
-            };
-            only.compounds.last().filter(|c| !crosses_trees(c)).and_then(Feature::of)
+    /// Features of which an element must have one to match `c`: its own, or
+    /// those of `:is(.a, .b)` or a nested rule's `&`. `None`: unknown.
+    fn any_of(c: &Compound) -> Option<Vec<Feature>> {
+        if let Some(f) = Feature::of(c) {
+            return Some(vec![f]);
+        }
+        fn each<'a>(list: impl Iterator<Item = &'a Selector>) -> Option<Vec<Feature>> {
+            list.map(|s| s.compounds.last().filter(|c| !crosses_trees(c)).and_then(Feature::of)).collect()
+        }
+        c.pseudos.iter().find_map(|p| match p {
+            Pseudo::Is(list) | Pseudo::Where(list) => each(list.iter()),
+            Pseudo::Nesting(list) => each(list.iter()),
+            _ => None,
         })
     }
 
@@ -403,9 +424,9 @@ struct HasRule {
     /// that match the same element: where one does not match, the `:has()`
     /// result cannot matter.
     rest: Vec<Compound>,
-    /// What the compounds to its left ask of an ancestor: elsewhere the
-    /// `:has()` result cannot matter either.
-    above: Option<Above>,
+    /// What the compounds to its left ask of an ancestor (one of these; none
+    /// when unknown): elsewhere the `:has()` result cannot matter either.
+    above: Vec<Above>,
     list: Vec<(Combinator, Selector)>,
     /// Some argument starts with a descendant / child combinator, or with
     /// a sibling one.
@@ -464,7 +485,7 @@ impl HasRule {
                 return false;
             }
         }
-        self.above.as_ref().is_none_or(|a| a.holds(doc, node))
+        (self.above.is_empty() || self.above.iter().any(|a| a.holds(doc, node)))
             && self.rest.iter().all(|c| rabbithole_css::selector::match_compound_with(c, doc, node, state))
     }
 }
@@ -521,7 +542,7 @@ impl InvalidationMap {
     /// [`InvalidationMap::add_selector`] for a selector nested where the
     /// enclosing rule's subject feature does not hold.
     fn add_selector_unscoped(&mut self, sel: &Selector, outer: u8, in_has: bool, same: &[Compound]) {
-        let saved = (self.subject.take(), self.above.take());
+        let saved = (self.subject.take(), std::mem::take(&mut self.above));
         self.add_selector(sel, outer, in_has, same);
         (self.subject, self.above) = saved;
     }
@@ -561,9 +582,12 @@ impl InvalidationMap {
         let last = sel.compounds.len() - 1;
         // Of the compound this selector is nested in, if any: the element of
         // its last compound is the same.
-        let outer_above = self.above.take();
+        let outer_above = std::mem::take(&mut self.above);
         for (i, c) in sel.compounds.iter().enumerate() {
-            self.above = if crosses_trees(c) || in_has { None } else { Above::of(sel, i).or_else(|| outer_above.clone().filter(|_| i == last)) };
+            self.above = if crosses_trees(c) || in_has { Vec::new() } else { Above::of(sel, i) };
+            if self.above.is_empty() && i == last && !crosses_trees(c) && !in_has {
+                self.above.clone_from(&outer_above);
+            }
             let own = if i == last {
                 R_SELF
             } else {
@@ -588,7 +612,8 @@ impl InvalidationMap {
             if i > 0 {
                 let before = sel.combinators[i - 1];
                 if matches!(before, Combinator::NextSibling | Combinator::SubsequentSibling) {
-                    self.structural.add(Sibling::Follow, c, rel, self.subject.as_ref(), self.above.as_ref());
+                    let named = named_by(c, if i == last { same } else { &[] });
+                    self.structural.add(Sibling::Follow, &named, rel, self.subject.as_ref(), &self.above);
                     self.has_adjacent |= in_has && before == Combinator::NextSibling;
                 }
             }
@@ -606,7 +631,7 @@ impl InvalidationMap {
         // `:where()`: their subject is this compound's element.
         let nests = c.pseudos.iter().any(|p| matches!(p, Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Where(_) | Pseudo::Nesting(_)));
         let constrains = c.tag.as_deref().is_some_and(|t| t != "*") || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty();
-        let nested_same: Vec<Compound> = if !nests {
+        let nested_same: Vec<Compound> = if !nests || crosses_trees(c) {
             Vec::new()
         } else if constrains {
             let plain = Compound { namespace: c.namespace.clone(), tag: c.tag.clone(), id: c.id.clone(), classes: c.classes.clone(), attrs: c.attrs.clone(), pseudos: Box::new([]), pseudo_element: None, class_mask: Default::default() };
@@ -640,6 +665,7 @@ impl InvalidationMap {
         let subject = self.subject.clone();
         let subject = subject.as_ref();
         let above = self.above.clone();
+        let named = named_by(c, same);
         for cls in &c.classes {
             self.classes.entry(cls.to_string()).or_default().add(rel, subject);
         }
@@ -667,30 +693,30 @@ impl InvalidationMap {
                 self.form_state.add(c, rel, subject);
             }
             match p {
-                Pseudo::Hover => self.hover.add(c, rel, self.subject.as_ref()),
-                Pseudo::Active => self.active.add(c, rel, self.subject.as_ref()),
-                Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(c, rel, self.subject.as_ref()),
+                Pseudo::Hover => self.hover.add(&named, rel, subject, &above),
+                Pseudo::Active => self.active.add(&named, rel, subject, &above),
+                Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(&named, rel, subject, &above),
                 Pseudo::Target => self.target |= rel,
                 Pseudo::ScrollMarker(_) => self.scroll_marker |= rel,
-                Pseudo::FirstChild => self.structural.add(Sibling::First, c, rel, subject, above.as_ref()),
-                Pseudo::LastChild => self.structural.add(Sibling::Last, c, rel, subject, above.as_ref()),
+                Pseudo::FirstChild => self.structural.add(Sibling::First, &named, rel, subject, &above),
+                Pseudo::LastChild => self.structural.add(Sibling::Last, &named, rel, subject, &above),
                 Pseudo::OnlyChild => {
-                    self.structural.add(Sibling::First, c, rel, subject, above.as_ref());
-                    self.structural.add(Sibling::Last, c, rel, subject, above.as_ref());
+                    self.structural.add(Sibling::First, &named, rel, subject, &above);
+                    self.structural.add(Sibling::Last, &named, rel, subject, &above);
                 }
                 Pseudo::NthChildOf(_, _, list) | Pseudo::NthLastChildOf(_, _, list) => {
-                    if matches!(p, Pseudo::NthChildOf(..)) { self.structural.add(Sibling::NthFwd, c, rel, subject, above.as_ref()); } else { self.structural.add(Sibling::NthBack, c, rel, subject, above.as_ref()); }
+                    if matches!(p, Pseudo::NthChildOf(..)) { self.structural.add(Sibling::NthFwd, &named, rel, subject, &above); } else { self.structural.add(Sibling::NthBack, &named, rel, subject, &above); }
                     // A filter change can alter sibling membership, including
                     // complex selectors depending on ancestors or :has().
                     for s in list { self.add_selector_unscoped(s, R_GLOBAL, false, &[]); }
                 }
-                Pseudo::NthChild(..) => self.structural.add(Sibling::NthFwd, c, rel, subject, above.as_ref()),
-                Pseudo::NthLastChild(..) => self.structural.add(Sibling::NthBack, c, rel, subject, above.as_ref()),
-                Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.structural.add(Sibling::TypeFwd, c, rel, subject, above.as_ref()),
-                Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.structural.add(Sibling::TypeBack, c, rel, subject, above.as_ref()),
+                Pseudo::NthChild(..) => self.structural.add(Sibling::NthFwd, &named, rel, subject, &above),
+                Pseudo::NthLastChild(..) => self.structural.add(Sibling::NthBack, &named, rel, subject, &above),
+                Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.structural.add(Sibling::TypeFwd, &named, rel, subject, &above),
+                Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.structural.add(Sibling::TypeBack, &named, rel, subject, &above),
                 Pseudo::OnlyOfType => {
-                    self.structural.add(Sibling::TypeFwd, c, rel, subject, above.as_ref());
-                    self.structural.add(Sibling::TypeBack, c, rel, subject, above.as_ref());
+                    self.structural.add(Sibling::TypeFwd, &named, rel, subject, &above);
+                    self.structural.add(Sibling::TypeBack, &named, rel, subject, &above);
                 }
                 Pseudo::Empty => {
                     self.empty |= rel;
@@ -765,11 +791,16 @@ impl InvalidationMap {
                 Pseudo::Has(list) => {
                     self.has_has = true;
                     // (In `.a:not(:has(..))` the enclosing compound has it.)
-                    match (Feature::of(c).or_else(|| same.iter().find_map(Feature::of)), &above) {
-                        (Some(f), _) => add_feature(&mut self.has_subjects, &f),
-                        (None, Some(a)) if !self.has_subjects_below.contains(a) => self.has_subjects_below.push(a.clone()),
-                        (None, Some(_)) => {}
-                        (None, None) => self.has_subjects_all = true,
+                    match Feature::of(c).or_else(|| same.iter().find_map(Feature::of)) {
+                        Some(f) => add_feature(&mut self.has_subjects, &f),
+                        None if above.is_empty() => self.has_subjects_all = true,
+                        None => {
+                            for a in &above {
+                                if !self.has_subjects_below.contains(a) {
+                                    self.has_subjects_below.push(a.clone());
+                                }
+                            }
+                        }
                     }
                     self.has_outer |= rel;
                     let side = list.iter().any(|(comb, _)| matches!(comb, Combinator::NextSibling | Combinator::SubsequentSibling));
@@ -844,6 +875,9 @@ fn auto_dir_ancestor(doc: &Document, mut node: NodeId) -> Option<NodeId> {
 #[derive(Default, Debug)]
 struct StateDeps {
     deps: HashMap<(Option<std::sync::Arc<str>>, Option<Box<str>>, Box<[std::sync::Arc<str>]>), Dep>,
+    /// Those of compounds without id or class whose selector asks one of
+    /// these features of an ancestor (`.menu > :hover ~ *`).
+    below: Vec<(Vec<Above>, Option<std::sync::Arc<str>>, Dep)>,
 }
 
 /// Dependencies of compounds, found by the most selective of their id,
@@ -971,7 +1005,7 @@ struct BelowDep {
 }
 
 impl StructuralDeps {
-    fn add(&mut self, kind: Sibling, c: &Compound, rel: u8, subject: Option<&Feature>, above: Option<&Above>) {
+    fn add(&mut self, kind: Sibling, c: &Compound, rel: u8, subject: Option<&Feature>, above: &[Above]) {
         let list = match kind {
             Sibling::First => &mut self.first,
             Sibling::Last => &mut self.last,
@@ -981,25 +1015,27 @@ impl StructuralDeps {
             Sibling::TypeBack => &mut self.type_back,
             Sibling::Follow => &mut self.follow,
         };
-        let Some(above) = above.filter(|_| c.id.is_none() && c.classes.is_empty()) else {
+        if above.is_empty() || c.id.is_some() || !c.classes.is_empty() {
             list.add(c, rel, subject);
             return;
-        };
+        }
         list.rel |= rel;
         let tag = c.tag.clone().filter(|t| &**t != "*");
-        let key = match &above.feature {
-            Feature::Id(id) => format!("#{}", id.to_ascii_lowercase()),
-            Feature::Class(c) => format!(".{}", c.to_ascii_lowercase()),
-            Feature::Tag(t) => t.to_ascii_lowercase(),
-            _ => String::new(),
-        };
-        let list = self.below.entry(key).or_default();
-        match list.iter_mut().find(|k| k.kind == kind && k.tag == tag && k.above == *above) {
-            Some(k) => k.dep.add(rel, subject),
-            None => {
-                let mut dep = Dep::default();
-                dep.add(rel, subject);
-                list.push(BelowDep { above: above.clone(), kind, tag, dep });
+        for a in above {
+            let key = match &a.feature {
+                Feature::Id(id) => format!("#{}", id.to_ascii_lowercase()),
+                Feature::Class(c) => format!(".{}", c.to_ascii_lowercase()),
+                Feature::Tag(t) => t.to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            let list = self.below.entry(key).or_default();
+            match list.iter_mut().find(|k| k.kind == kind && k.tag == tag && k.above == *a) {
+                Some(k) => k.dep.add(rel, subject),
+                None => {
+                    let mut dep = Dep::default();
+                    dep.add(rel, subject);
+                    list.push(BelowDep { above: a.clone(), kind, tag: tag.clone(), dep });
+                }
             }
         }
     }
@@ -1122,13 +1158,24 @@ impl Dep {
 }
 
 impl StateDeps {
-    fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>) {
+    fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>, above: &[Above]) {
         let tag = c.tag.clone().filter(|t| &**t != "*");
+        if !above.is_empty() && c.id.is_none() && c.classes.is_empty() {
+            match self.below.iter_mut().find(|(a, t, _)| a[..] == *above && *t == tag) {
+                Some((_, _, dep)) => dep.add(rel, subject),
+                None => {
+                    let mut dep = Dep::default();
+                    dep.add(rel, subject);
+                    self.below.push((above.to_vec(), tag, dep));
+                }
+            }
+            return;
+        }
         self.deps.entry((tag, c.id.clone(), c.classes.clone())).or_default().add(rel, subject);
     }
 
     fn is_empty(&self) -> bool {
-        self.deps.is_empty()
+        self.deps.is_empty() && self.below.is_empty()
     }
 
     /// The compounds `node` may match that restyle whole subtrees (for
@@ -1153,6 +1200,11 @@ impl StateDeps {
                 continue;
             }
             if classes.iter().all(|c| el.has_class(c)) {
+                out.merge(d);
+            }
+        }
+        for (above, tag, d) in &self.below {
+            if tag.as_ref().is_none_or(|t| **t == *el.tag) && above.iter().any(|a| a.holds(doc, node)) {
                 out.merge(d);
             }
         }
@@ -1201,6 +1253,8 @@ struct Marks<'d> {
     has_subtrees: Vec<NodeId>,
     /// `:has()` results that flipped: (subject, index in `has_rules`).
     has_flips: Vec<(NodeId, usize)>,
+    /// The children that are where they are since the last pass.
+    has_come: HashSet<NodeId>,
 }
 
 impl Marks<'_> {
@@ -1543,7 +1597,9 @@ impl Marks<'_> {
             if before != Some(now) && rule.rel & (R_DESC | R_SIB) != 0 && debug_enabled() {
                 eprintln!("[incr] :has() rule {i} on <{}> {before:?} -> {now} (rel {:#x}, tag {:?} id {:?} classes {:?})", self.doc.tag(a).unwrap_or("?"), rule.rel, rule.tag, rule.id, rule.classes);
             }
-            if before != Some(now) {
+            // (Nothing around an element that came with this change was styled
+            // by an answer it had here before.)
+            if before != Some(now) && (now || before.is_some() || !self.has_come.contains(&a)) {
                 // (Restyled once marking is done, with the subject features.)
                 self.has_flips.push((a, i));
             }
@@ -2443,7 +2499,13 @@ impl StyleEngine {
             }
         }
         let forced = std::mem::take(&mut self.forced);
-        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_asked: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subjects_below: &inval.has_subjects_below, has_subtrees: Vec::new(), has_flips: Vec::new() };
+        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_asked: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subjects_below: &inval.has_subjects_below, has_subtrees: Vec::new(), has_flips: Vec::new(), has_come: HashSet::new() };
+        if inval.has_has {
+            m.has_come.extend(log.entries.iter().filter_map(|mu| match mu {
+                Mutation::Children { parent, child } if doc.parent(*child) == Some(*parent) => Some(*child),
+                _ => None,
+            }));
+        }
         for n in forced {
             if n < doc.nodes.len() && doc.is_connected(n) {
                 m.mark(n, N_SELF);
