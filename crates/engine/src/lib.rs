@@ -1996,13 +1996,14 @@ impl Loader {
         // Identical sources (the same `<style>` text twice) get distinct
         // ids: the style engine tells sheets apart by id.
         let mut occurrences: HashMap<Src, u32> = HashMap::new();
-        for (s, scope, elem) in sources {
+        for (place, (s, scope, elem)) in sources.into_iter().enumerate() {
             if elem.is_some_and(|n| unapplied.contains(&n)) {
                 continue;
             }
             if let Some(root) = scope {
                 if let Some(&i) = shadow_sheet_of.get(&s) {
                     sheets[i].shadow_scopes.push(root);
+                    sheets[i].shadow_places.push(place);
                     continue;
                 }
             }
@@ -2074,6 +2075,7 @@ impl Loader {
                 sheet.implicit_scope = elem.and_then(|e| doc.parent(e)).map(|p| if doc.is_shadow_root(p) { doc.shadow_host(p).unwrap_or(p) } else { p }).filter(|&p| p != Document::ROOT);
                 if let Some(root) = scope {
                     sheet.shadow_scopes = vec![root];
+                    sheet.shadow_places = vec![place];
                     shadow_sheet_of.insert(s, sheets.len());
                 }
                 sheets.push(sheet);
@@ -5319,7 +5321,7 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
     let vars = sheets.iter().any(|s| uses_custom_properties(&s.rules, &keep)) || (0..doc.node_count()).any(|n| {
         doc.attr(n, "style").is_some_and(|v| v.contains("var(") || (v.contains("--") && v.contains('(')))
     });
-    Some(sheets.iter().map(|s| Stylesheet { rules: Arc::new(filter(&s.rules, vars, &keep)), base_url: s.base_url.clone(), shadow_scopes: s.shadow_scopes.clone(), source_id: s.source_id, implicit_scope: s.implicit_scope }).collect())
+    Some(sheets.iter().map(|s| Stylesheet { rules: Arc::new(filter(&s.rules, vars, &keep)), base_url: s.base_url.clone(), shadow_scopes: s.shadow_scopes.clone(), shadow_places: s.shadow_places.clone(), source_id: s.source_id, implicit_scope: s.implicit_scope }).collect())
 }
 
 fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
@@ -5329,6 +5331,7 @@ fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
             base_url: sheet.base_url.clone(),
             rules: Arc::new(vec![Rule::Media { import_base: None, query: parse_media_query(m), rules: Arc::unwrap_or_clone(sheet.rules) }]),
             shadow_scopes: sheet.shadow_scopes,
+            shadow_places: sheet.shadow_places,
             source_id: sheet.source_id,
             implicit_scope: sheet.implicit_scope,
         },

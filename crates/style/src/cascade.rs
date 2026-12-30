@@ -875,10 +875,12 @@ impl ScopeIndex {
     /// Groups of sheets indexed before are reused; returns the indices of
     /// the groups that were added.
     pub(crate) fn rebuild_shadow(&mut self, author: &[Stylesheet], env: &MediaEnv) -> Vec<usize> {
-        let mut per_root: std::collections::BTreeMap<NodeId, Vec<usize>> = std::collections::BTreeMap::new();
+        // The sheets of each root, in the order of that root: components that
+        // share sheets need not have them in the same one.
+        let mut per_root: std::collections::BTreeMap<NodeId, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
         for (i, sheet) in author.iter().enumerate() {
-            for &r in &sheet.shadow_scopes {
-                per_root.entry(r).or_default().push(i);
+            for (n, &r) in sheet.shadow_scopes.iter().enumerate() {
+                per_root.entry(r).or_default().push((sheet.shadow_places.get(n).copied().unwrap_or(usize::MAX), i));
             }
         }
         let mut ua_rules = Vec::new();
@@ -892,7 +894,9 @@ impl ScopeIndex {
         self.by_root.clear();
         self.root_sources.clear();
         let mut added = Vec::new();
-        for (root, list) in per_root {
+        for (root, mut list) in per_root {
+            list.sort_unstable();
+            let list: Vec<usize> = list.into_iter().map(|(_, i)| i).collect();
             let key: Vec<u64> = list.iter().map(|&i| if unknown { i as u64 } else { author[i].source_id }).collect();
             let gi = match self.groups.get(&key) {
                 Some(&g) => g,

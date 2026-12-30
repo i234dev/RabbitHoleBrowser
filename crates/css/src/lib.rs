@@ -340,6 +340,10 @@ pub struct Stylesheet {
     /// Shadow roots this sheet is scoped to (`<style>` inside a shadow tree
     /// or adopted by a shadow root). Empty: a document stylesheet.
     pub shadow_scopes: Vec<usize>,
+    /// The place of the sheet in each of [`Self::shadow_scopes`]: only the
+    /// order counts, among the sheets of one root (each has its own). One
+    /// without a place comes after those that have it.
+    pub shadow_places: Vec<usize>,
     /// Identity of the sheet's source (text / URL, media, base) assigned by
     /// the embedder when it collects sheets; 0 = unknown. Lets the style
     /// engine tell which sheets changed between two collections.
@@ -794,6 +798,7 @@ pub fn parse_stylesheet_in(src: &str, quirks: bool) -> Stylesheet {
         rules: std::sync::Arc::new(p.parse_rules(true)),
         base_url: None,
         shadow_scopes: Vec::new(),
+        shadow_places: Vec::new(),
         source_id: 0,
         implicit_scope: None,
     }
