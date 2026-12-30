@@ -806,6 +806,32 @@ fn a_page_button_over_the_video_gets_the_click_and_may_start_the_video() {
     assert_eq!(out.trim_matches('\''), "false|page-button", "{out}");
 }
 
+/// A video the page paused after a tap had started it: it gets the button
+/// back, however long the page takes to be painted, and not under something.
+#[test]
+fn a_video_left_paused_waits_for_the_paint_to_know_if_its_button_is_seen() {
+    for covered in [false, true] {
+        let (mut env, mut host) = blocked_video_setup();
+        let video = env.doc.find_element("video").unwrap();
+        env.rects.insert(video, rabbithole_gfx::Rect::new(0.0, 0.0, 400.0, 300.0));
+        let _ = pump(&mut env, &mut host, 0.3, "false", "1");
+        host.dispatch_event(&mut env, video, "click", crate::EventInit::simple(true, true));
+        let _ = pump(&mut env, &mut host, 30.0, "!v.paused && v.readyState >= 3", "1");
+        // (Long after the press.)
+        let _ = pump(&mut env, &mut host, 0.6, "false", "1");
+        env.buttons_not_drawn = true;
+        run(&mut env, &mut host, "v.pause();");
+        let _ = pump(&mut env, &mut host, 2.0, "false", "1");
+        let waits = |env: &MockEnv| env.doc.media_ui.get(&video).is_some_and(|u| u.blocked);
+        assert!(waits(&env), "nothing is known before it is painted");
+        env.buttons_not_drawn = false;
+        if !covered { env.button_hits = vec![(video, rabbithole_gfx::Rect::new(176.0, 126.0, 48.0, 48.0))]; }
+        let _ = pump(&mut env, &mut host, 1.0, "false", "1");
+        assert_eq!(waits(&env), !covered);
+        assert_eq!(pump(&mut env, &mut host, 0.0, "true", "String(v.paused)").trim_matches('\''), "true");
+    }
+}
+
 #[test]
 fn script_load_fetches_a_preload_none_video() {
     // Pages call `load()` and wait for `canplay` before they play; only the

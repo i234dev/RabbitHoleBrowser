@@ -290,6 +290,12 @@ fn media_button_hit(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     Ok(Value::Bool(n.doc == 0 && with_env(|env| env.video_button_hit(n.node, x, y))))
 }
 
+/// `mediaButtonDrawn(el)`: that button is in what was painted last.
+fn media_button_drawn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    Ok(Value::Bool(n.doc == 0 && with_env(|env| env.video_button_drawn(n.node))))
+}
+
 /// `mediaVideoStats(id)` -> [shown, dropped]
 fn media_video_stats(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = id_arg(realm, args, 0)?;
@@ -982,6 +988,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaDebug", 1, media_debug);
     realm.define_method(o, "mediaPageHidden", 0, media_page_hidden);
     realm.define_method(o, "mediaButtonHit", 3, media_button_hit);
+    realm.define_method(o, "mediaButtonDrawn", 1, media_button_drawn);
     realm.define_method(o, "mediaAutoplayAllowed", 0, media_autoplay_allowed);
     realm.define_method(o, "mediaStatsOn", 0, media_stats_on);
     realm.define_method(o, "mediaStats", 1, media_stats);

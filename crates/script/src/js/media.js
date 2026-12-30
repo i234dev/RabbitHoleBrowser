@@ -271,9 +271,7 @@
       // Autoplay.
       // (Asking about user activation can run page code, which may load anew.)
       const gen = s.gen;
-      const wants = s.autoplaying && s.paused && hasAttr(el, 'autoplay');
-      if (wants && !autoplayPermitted(el, s)) refuse(el, s);
-      else if (wants && allowedToPlay(el, s) && s.gen === gen) {
+      if (s.autoplaying && s.paused && hasAttr(el, 'autoplay') && autoplayPermitted(el, s) && allowedToPlay(el, s) && s.gen === gen) {
         s.paused = false;
         s.autoplaying = false;
         s.autoStarted = true;
@@ -701,10 +699,12 @@
       blockedVideos.add(el);
       syncUi(el, s);
     } else if (N.mediaButtonHit(el, x, y)) return;
+    // (A busy page takes a while to be painted.)
+    else if (!N.mediaButtonDrawn(el)) tries = Math.min(tries, 1);
     // (What the page paints there says it all: a play sign that lets the
     // press through is seen once ours is under it.)
     else if (tries > 2) return withdraw(el, s);
-    if (x >= 0 && y >= 0 && x < g.innerWidth && y < g.innerHeight) s.offerTimer = setTimeout(() => { s.offerTimer = 0; offer(el, s, tries + 1); }, 50);
+    if (x >= 0 && y >= 0 && x < g.innerWidth && y < g.innerHeight) s.offerTimer = setTimeout(() => { s.offerTimer = 0; offer(el, s, tries + 1); }, tries ? 100 : 50);
   }
 
   // ------------------------------------------------------------ properties
