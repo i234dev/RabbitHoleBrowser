@@ -2451,6 +2451,9 @@ dependencies = [
 [[package]]
 name = "rabbithole-dom"
 version = "0.2.85"
+dependencies = [
+ "rabbithole-tls",
+]
 
 [[package]]
 name = "rabbithole-engine"

@@ -78,7 +78,7 @@ pub(crate) fn node_list(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
     node_list_from_values(realm, values)
 }
 
-fn node_list_from_values(realm: &mut Realm, values: Vec<Value>) -> Value {
+pub(crate) fn node_list_from_values(realm: &mut Realm, values: Vec<Value>) -> Value {
     let arr = realm.new_array(values);
     let p = proto("NodeList");
     realm.obj_mut(arr).set_proto(Some(p));
@@ -615,7 +615,6 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
         let move_roots = is_bridged_doc(from.doc) || is_bridged_doc(to.doc);
         let mut moved_handlers = Vec::new();
         let wrapper = st.wrappers.remove(&from);
-        st.child_lists.remove(&from);
         if let Some(obj) = wrapper {
             let target = host_obj(realm, &Value::Object(obj)).unwrap_or(obj);
             if let Some(h) = realm.host_data_mut::<crate::host::HeldNode>(target) {
@@ -651,6 +650,7 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
         }
     }
     drop(st);
+    if let Some((_, to)) = moves.first() { crate::child_lists::moved(moves, to.doc, &state()); }
     for (from, to, wrapper, handlers) in moved_roots {
         move_frame_roots(realm, from, to, wrapper, &handlers);
         if let Some(wrapper) = wrapper {
@@ -2135,43 +2135,15 @@ fn n_parent_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     Ok(wrap_opt(realm, n.doc, p))
 }
 
-fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "childNodes")?;
-    let epoch = with_doc(n.doc, |doc| doc.epoch());
-    let position = parser_snapshot_position(n.doc);
-    let cursor = position.map(|(cursor, _)| cursor);
-    let cached = cached_child_list(realm, n);
-    if let Some((arr, cached_epoch, cached_cursor)) = cached {
-        if cached_epoch == epoch && cached_cursor == cursor {
-            return Ok(Value::Object(arr));
+fn n_child_nodes(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    // The realm that has the wrapper has the list, whichever realm the getter is of.
+    if crate::agent::multi_realm(realm) {
+        if let Some(result) = crate::agent::in_node_realm(realm, &this, args, n_child_nodes) {
+            return result;
         }
     }
-    let kids = children_of(n);
-    let values: Vec<Value> = kids.into_iter()
-        .filter(|k| parser_node_is_visible(position, k.node))
-        .map(|k| wrap(realm, k)).collect();
-    let arr = match cached {
-        Some((arr, ..)) => {
-            // The same NodeList object, refreshed.
-            if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
-                *length = values.len() as u32;
-                *elements = values;
-            }
-            arr
-        }
-        None => {
-            let Some(arr) = node_list_from_values(realm, values).as_object() else { unreachable!() };
-            if is_bridged_doc(n.doc) {
-                root_frame_wrapper(realm, n.doc, arr);
-            } else {
-                keep_on_node(realm, n, Some(&this), arr);
-                realm.set_host_keyed(arr);
-            }
-            arr
-        }
-    };
-    state().borrow_mut().child_lists.insert(n, (arr, epoch, cursor));
-    Ok(Value::Object(arr))
+    let n = this_node(realm, &this, "childNodes")?;
+    Ok(crate::child_lists::child_nodes(realm, n, &this))
 }
 
 fn n_children(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

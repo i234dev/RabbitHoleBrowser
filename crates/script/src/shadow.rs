@@ -578,6 +578,7 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefiniti
     };
     let Some((parent, before, children, directly_construct)) = snapshot else { return false };
     let previous_cursor = host.borrow_mut().parser_snapshot_cursor.replace(n.node);
+    crate::child_lists::parser_moved(realm);
 
     let el = construct_parser_token(realm, n, def, directly_construct);
     let live_node = node_of(realm, &el).unwrap_or(n);
@@ -609,6 +610,7 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefiniti
         }
     }
     host.borrow_mut().parser_snapshot_cursor = previous_cursor;
+    crate::child_lists::parser_moved(realm);
     true
 }
 
@@ -825,6 +827,7 @@ impl Drop for ActiveCeBatch {
 
 /// Run queued custom element reactions (upgrades and callbacks).
 pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
+    crate::child_lists::follow(realm);
     for _ in 0..64 {
         let pending = ready_ce_reactions(realm);
         if pending.is_empty() {
@@ -1740,6 +1743,7 @@ pub(crate) fn schedule_microtask_work(realm: &mut Realm) {
 /// [`rabbithole_js::Realm::post_native`] hook: reactions queued by the DOM
 /// method that just returned.
 pub(crate) fn run_pending_reactions(realm: &mut Realm) {
+    crate::child_lists::follow(realm);
     if has_pending_reactions() {
         drain_ce_reactions(realm);
     }

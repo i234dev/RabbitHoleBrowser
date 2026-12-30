@@ -28,6 +28,7 @@ pub fn computed_style_value(style: &rabbithole_style::ComputedStyle, prop: &str)
 pub fn tokens_text(tokens: &[rabbithole_css::Token]) -> String {
     cssom::tokens_to_css(tokens)
 }
+mod child_lists;
 mod docparser;
 mod document;
 mod element;
@@ -122,6 +123,8 @@ mod tests_worker_nested_ports;
 mod tests_workers_loading;
 #[cfg(test)]
 mod tests_event_lifetime;
+#[cfg(test)]
+mod tests_child_lists;
 #[cfg(test)]
 mod tests_url_lifetime;
 #[cfg(test)]
@@ -915,6 +918,7 @@ impl ScriptHost {
             // [CEReactions]: reactions queued by a DOM method (setAttribute,
             // classList, reflected attributes...) run before it returns.
             realm.post_native = Some(shadow::run_pending_reactions);
+            child_lists::install(realm);
             // Prototypes and internal objects the bindings look up by name
             // must survive GC even while nothing in JS references them
             // (e.g. the NamedNodeMap prototype when no `attributes` object
@@ -987,10 +991,14 @@ impl ScriptHost {
         let task_start = std::time::Instant::now();
         let r = match rabbithole_js::panics::catch(|| {
             host::release_retired_frame_roots(realm);
+            // (The host can have changed its documents without script.)
+            child_lists::follow(realm);
             if details_toggles_pending {
                 element::queue_pending_details_toggles(realm, 0);
             }
-            f(realm)
+            let result = f(realm);
+            child_lists::check(realm);
+            result
         }) {
             Ok(r) => r,
             Err((msg, loc)) => {

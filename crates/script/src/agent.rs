@@ -645,7 +645,6 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
             let from_e = NodeRef { doc: *doc, node: from.node };
             let Ok(mut st) = state.try_borrow_mut() else { continue };
             st.render.node_adopted(from_e);
-            st.child_lists.remove(&from_e);
             if let Some(obj) = st.wrappers.remove(&from_e) {
                 wrapper = Some((*index, obj));
             }
@@ -739,6 +738,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
             st.inline_handlers.insert((dest_ref, ty), h);
         }
     }
+    crate::child_lists::moved(moves, dest_sample.doc, &destination_state);
 }
 
 /// Run `native` for `this` in the realm of `this`'s node wrapper (whose
@@ -847,7 +847,7 @@ pub(crate) fn make_weak(realm: &mut Realm, index: u16, state: &Rc<RefCell<HostSt
     let mut own: std::collections::HashSet<rabbithole_js::ObjectId> = st.own_roots.iter().copied().collect();
     own.extend(st.wrappers.values().copied());
     own.extend(st.protos.values().copied());
-    own.extend(st.child_lists.values().map(|list| list.0));
+    own.extend(st.child_lists.values().map(|list| list.array));
     own.insert(st.root_array);
     own.insert(st.document_obj);
     drop(st);

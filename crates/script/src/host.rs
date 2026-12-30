@@ -300,10 +300,8 @@ pub struct HostState {
     pub(crate) frame_roots: HashMap<u32, FrameRoots>,
     pub(crate) frame_roots_key: rabbithole_js::SymbolId,
     pub(crate) aria_references: crate::aria::ExplicitReferences,
-    /// `childNodes` lists by parent, with the document epoch they were
-    /// filled at (one NodeList per node, refreshed in place when the
-    /// document changed: `el.childNodes === el.childNodes`).
-    pub child_lists: HashMap<NodeRef, (ObjectId, u64, Option<NodeId>)>,
+    /// The `childNodes` lists of documents that others change without telling (see [`crate::child_lists`]).
+    pub child_lists: HashMap<NodeRef, crate::child_lists::Unwatched>,
     pub protos: HashMap<&'static str, ObjectId>,
     pub(crate) frame_proxies: Option<crate::frames::BridgeObjectCache>,
     pub(crate) frame_proxy_lifetime: rabbithole_js::SymbolId,
@@ -595,6 +593,12 @@ pub(crate) fn parser_snapshot_position(doc: u32) -> Option<(NodeId, NodeId)> {
 
 pub(crate) fn parser_node_is_visible(position: Option<(NodeId, NodeId)>, node: NodeId) -> bool {
     !position.is_some_and(|(cursor, end)| node > cursor && node < end)
+}
+
+/// The children of `n` that script can see now.
+pub(crate) fn children_visible(n: NodeRef) -> Vec<NodeRef> {
+    let position = parser_snapshot_position(n.doc);
+    with_doc(n.doc, |doc| doc.children(n.node).filter(|&child| parser_node_is_visible(position, child)).map(|node| NodeRef { doc: n.doc, node }).collect())
 }
 
 /// A frame node reference uses this bit. Shared-realm references may
@@ -1364,21 +1368,20 @@ pub(crate) fn unlink_listeners(realm: &mut Realm, st: &HostState) {
     }).flat_map(|(object, list)| list.iter().filter_map(move |listener| Some((object, listener.callback.as_object()?)))));
 }
 
-pub(crate) fn cached_child_list(realm: &mut Realm, n: NodeRef) -> Option<(ObjectId, u64, Option<NodeId>)> {
+pub(crate) fn unwatched_child_list(realm: &mut Realm, n: NodeRef) -> Option<crate::child_lists::Unwatched> {
     let st = state();
     let st = st.borrow();
     let cached = st.child_lists.get(&n).copied()?;
     if !is_bridged_doc(n.doc) {
-        // (That of a node of another realm goes with its wrapper, which this
-        // table does not hold: it may be dead, not yet swept or forgotten.)
-        if n.doc != 0 { realm.heap.upgrade_weak(cached.0)?; }
+        // (It goes with the wrapper, which this table does not hold: it may be dead, not yet forgotten.)
+        realm.heap.upgrade_weak(cached.array)?;
         return Some(cached);
     }
     let roots = st.frame_roots.get(&n.doc)?;
     let key = rabbithole_js::PropertyKey::Symbol(st.frame_roots_key);
     roots.marker.upgrade()?;
-    realm.heap.upgrade_weak(cached.0)?;
-    let edge = realm.get_own_property(cached.0, &key)?;
+    realm.heap.upgrade_weak(cached.array)?;
+    let edge = realm.get_own_property(cached.array, &key)?;
     (edge.value.as_object() == Some(roots.array)).then_some(cached)
 }
 
@@ -1696,6 +1699,7 @@ pub(crate) fn forget_objects(realm: &mut Realm, dead: &[ObjectId]) -> bool {
         return false;
     }
     let dead: HashSet<ObjectId> = dead.iter().copied().collect();
+    crate::child_lists::forget(&states, &dead);
     for state in states {
         let mut st = state.borrow_mut();
         for &object in &dead {
@@ -1707,7 +1711,7 @@ pub(crate) fn forget_objects(realm: &mut Realm, dead: &[ObjectId]) -> bool {
             }
         }
         st.observers.retain(|reg| !dead.contains(&reg.observer) && !dead.contains(&reg.target_object));
-        st.child_lists.retain(|_, (list, ..)| !dead.contains(list));
+        st.child_lists.retain(|_, list| !dead.contains(&list.array));
         st.element_toggle_tasks.retain(|wrapper, _| !dead.contains(wrapper));
         st.pending_selectedcontent_updates.retain(|wrapper| !dead.contains(wrapper));
         st.aria_references.retain(|owner, _| !dead.contains(owner));

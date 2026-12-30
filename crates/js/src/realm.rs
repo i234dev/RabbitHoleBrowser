@@ -608,6 +608,9 @@ pub struct Realm {
     /// with [`request_post_native`] (custom element reactions of DOM
     /// methods: `[CEReactions]`).
     pub post_native: Option<fn(&mut Realm)>,
+    /// The same, before it, for what is asked for often ([`request_follow_native`]):
+    /// objects of the host that show what the function changed.
+    pub follow_native: Option<fn(&mut Realm)>,
     /// Host cleanup that runs after a complete microtask checkpoint.
     pub after_job_checkpoint: Option<fn(&mut Realm)>,
     /// Run after the running realm changed (see [`Realm::switch_realm`]):
@@ -863,18 +866,43 @@ impl StopSignal {
 }
 
 rabbithole_tls::thread_local! {
-    static POST_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static POST_NATIVE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Ask for [`Realm::post_native`] to run when the native function now
 /// running returns.
 pub fn request_post_native() {
-    POST_NATIVE.with(|p| p.set(true));
+    POST_NATIVE.with(|p| p.set(p.get() | POST_NATIVE_ALL));
 }
 
+/// Ask for [`Realm::follow_native`] in the same way.
+pub fn request_follow_native() {
+    POST_NATIVE.with(|p| p.set(p.get() | POST_NATIVE_FOLLOW));
+}
+
+const POST_NATIVE_ALL: u8 = 1;
+const POST_NATIVE_FOLLOW: u8 = 2;
+
 #[inline]
-pub(crate) fn take_post_native() -> bool {
-    POST_NATIVE.with(|p| p.replace(false))
+pub(crate) fn take_post_native() -> u8 {
+    POST_NATIVE.with(|p| p.replace(0))
+}
+
+impl Realm {
+    /// What was asked for while the native function that just returned ran.
+    #[inline(never)]
+    pub(crate) fn run_post_native(&mut self, asked: u8) {
+        if asked & POST_NATIVE_FOLLOW != 0 {
+            if let Some(h) = self.follow_native { h(self); }
+        }
+        if asked & POST_NATIVE_ALL != 0 {
+            if let Some(h) = self.post_native { h(self); }
+            if StopSignal::due_here() {
+                self.tick = 1;
+                self.entry_ticks = 1;
+            }
+        }
+    }
 }
 
 /// How much the calling thread gives way to others, for work that takes every
@@ -1065,6 +1093,7 @@ impl Realm {
             regexp_pristine: None,
             regexp_last: None,
             post_native: None,
+            follow_native: None,
             after_job_checkpoint: None,
             on_realm_switch: None,
             foreign_native: None,

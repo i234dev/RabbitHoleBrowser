@@ -1994,6 +1994,8 @@ fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, 
 /// Run the listeners of one target for the event type in the given phase.
 /// Returns whether any ran.
 fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, capture: bool, checkpoint: bool) -> bool {
+    // (A native function can change children and then tell of it.)
+    crate::child_lists::follow(realm);
     let key = entry.key;
     let mut ran = false;
     let ev = Value::Object(eid);

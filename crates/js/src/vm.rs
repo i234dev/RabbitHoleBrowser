@@ -299,15 +299,8 @@ impl Realm {
             Ok(r) => r,
             Err(payload) => Err(self.recover_from_panic(&*payload, &mark, id)),
         };
-        if crate::realm::take_post_native() {
-            if let Some(h) = self.post_native {
-                h(self);
-            }
-            if crate::StopSignal::due_here() {
-                self.tick = 1;
-                self.entry_ticks = 1;
-            }
-        }
+        let asked = crate::realm::take_post_native();
+        if asked != 0 { self.run_post_native(asked); }
         if !construct {
             self.new_target_stack.pop();
         }
