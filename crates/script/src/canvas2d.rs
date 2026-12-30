@@ -879,6 +879,18 @@ fn composite_over(d: &mut [u8], s: [f32; 4], cov: f32) {
     d[3] = (oa * 255.0 + 0.5) as u8;
 }
 
+/// [`composite_over`] of a pixel of a picture drawn as it is, all of it
+/// covered. `false`: the two mix, which is for the general way.
+fn copy_over(d: &mut [u8], s: [u8; 4]) -> bool {
+    match (s[3], d[3]) {
+        (0, 0) => d.fill(0),
+        (0, _) => {}
+        (255, _) | (_, 0) => d.copy_from_slice(&s),
+        _ => return false,
+    }
+    true
+}
+
 /// Composite one pixel: source colour `s` (straight) with coverage-scaled
 /// alpha onto destination `d` (straight u8).
 fn composite(d: &mut [u8], s: [f32; 4], cov: f32, op: &str) {
@@ -1278,9 +1290,18 @@ fn draw(s: &mut Surface, op: Op) {
             }
             let w = s.width as i32;
             let (x0, y0, x1, y1) = if ub { (0, 0, w, s.height as i32) } else { (mask.x0.max(0), mask.y0.max(0), (mask.x0 + mask.width as i32).min(w), (mask.y0 + mask.height as i32).min(s.height as i32)) };
+            let over = p.op == SOURCE_OVER;
+            let shift = if over && p.alpha == 1.0 { src.whole_shift() } else { None };
             for y in y0..y1 {
                 for x in x0..x1 {
                     let i = (y * w + x) as usize;
+                    if let Some((dx, dy)) = shift {
+                        if mask.get(x, y) == 255 && p.clip.as_ref().is_none_or(|c| c[i] == 255)
+                            && copy_over(&mut s.rgba[i * 4..i * 4 + 4], src.bytes(x as i64 + dx, y as i64 + dy))
+                        {
+                            continue;
+                        }
+                    }
                     let mut cov = mask.get(x, y) as f32 / 255.0;
                     if let Some(c) = &p.clip {
                         if c[i] == 0 {
@@ -1294,7 +1315,8 @@ fn draw(s: &mut Surface, op: Op) {
                     // (Unbounded operators clear what the image does not cover.)
                     let mut c = if cov > 0.0 { src.at(x, y) } else { [0.0; 4] };
                     c[3] *= p.alpha;
-                    composite(&mut s.rgba[i * 4..i * 4 + 4], c, cov, p.op);
+                    let d = &mut s.rgba[i * 4..i * 4 + 4];
+                    if over { composite_over(d, c, cov) } else { composite(d, c, cov, p.op) }
                 }
             }
         }
@@ -1483,13 +1505,22 @@ struct ImageSrc {
 }
 
 impl ImageSrc {
+    /// Where the picture is only moved, by whole pixels: by how many.
+    fn whole_shift(&self) -> Option<(i64, i64)> {
+        let [a, b, c, d, e, f] = self.inv;
+        let whole = |v: f64| v.fract() == 0.0 && v.abs() < 1e9;
+        ((a, b, c, d) == (1.0, 0.0, 0.0, 1.0) && whole(e) && whole(f)).then_some((e as i64, f as i64))
+    }
     fn texel(&self, x: i64, y: i64) -> [f32; 4] {
+        self.bytes(x, y).map(|c| c as f32 / 255.0)
+    }
+    fn bytes(&self, x: i64, y: i64) -> [u8; 4] {
         let (x0, y0, x1, y1) = self.bounds;
         let x = x.clamp((x0.floor() as i64).max(0), (x1.ceil() as i64 - 1).min(self.w - 1));
         let y = y.clamp((y0.floor() as i64).max(0), (y1.ceil() as i64 - 1).min(self.h - 1));
         let i = ((y * self.w + x) * 4) as usize;
         let r = &self.rgba;
-        [r[i] as f32 / 255.0, r[i + 1] as f32 / 255.0, r[i + 2] as f32 / 255.0, r[i + 3] as f32 / 255.0]
+        [r[i], r[i + 1], r[i + 2], r[i + 3]]
     }
     fn at(&self, x: i32, y: i32) -> [f32; 4] {
         let (u, v) = apply(&self.inv, x as f64 + 0.5, y as f64 + 0.5);
@@ -1932,5 +1963,43 @@ mod compositing_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_drawn_as_it_is_gives_what_the_general_way_does() {
+        let colors = [0u8, 1, 77, 128, 254, 255];
+        let mut mixed = 0;
+        for sa in 0..=255u8 {
+            for smooth in [false, true] {
+                let rgba: Vec<u8> = colors.iter().flat_map(|&c| [c, 255 - c, c / 2, sa]).collect();
+                let src = ImageSrc { inv: [1.0, 0.0, 0.0, 1.0, -3.0, 0.0], w: 6, h: 1, rgba: std::rc::Rc::new(rgba), smooth, bounds: (0.0, 0.0, 6.0, 1.0) };
+                assert_eq!(src.whole_shift(), Some((-3, 0)));
+                for da in 0..=255u8 {
+                    for x in 0..12 {
+                        let before = [colors[x as usize % 6], 9, 200, da];
+                        let (mut fast, mut slow, mut over) = (before, before, before);
+                        composite(&mut slow, src.at(x, 0), 1.0, SOURCE_OVER);
+                        composite_over(&mut over, src.at(x, 0), 1.0);
+                        assert_eq!(over, slow, "{sa} over {da}");
+                        if copy_over(&mut fast, src.bytes(x as i64 - 3, 0)) {
+                            assert_eq!(fast, slow, "{sa} over {da}, smooth {smooth}");
+                        } else {
+                            assert_eq!(fast, before);
+                            mixed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(mixed, 254 * 255 * 12 * 2);
+        let moved = |inv| ImageSrc { inv, w: 1, h: 1, rgba: std::rc::Rc::new(vec![0; 4]), smooth: true, bounds: (0.0, 0.0, 1.0, 1.0) }.whole_shift();
+        assert_eq!(moved([1.0, 0.0, 0.0, 1.0, 0.5, 0.0]), None);
+        assert_eq!(moved([0.5, 0.0, 0.0, 1.0, 0.0, 0.0]), None);
+        assert_eq!(moved([1.0, 0.0, 0.0, 1.0, f64::NAN, 0.0]), None);
     }
 }
