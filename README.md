@@ -152,7 +152,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.85)
+## Status (v0.2.86)
 
 This release lets you write with the on-screen keyboard in every editable place
 of a page on Android, and adds private windows there, pull to refresh, links
