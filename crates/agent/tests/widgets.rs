@@ -154,3 +154,11 @@ fn read_keeps_the_caption_of_a_table() {
     assert!(text.contains("Long sessions fill two hours\n\n| Hour |"), "{text}");
 }
 
+#[test]
+fn read_keeps_every_level_of_a_list() {
+    let text = ok(&mut agent(r#"<!doctype html><title>Steps</title><main><h1>Steps</h1><ol start=3><li>Clean
+        <ul><li>Mark the gaps: <ol><li>in the log</li><li>in the file <ul><li>with a comment</li></ul></li></ol></li><li>Leave the rest</li></ul></li>
+        <li>Ask</li></ol></main>"#), "read", json!({}));
+    assert!(text.contains("3. Clean\n  - Mark the gaps:\n    1. in the log\n    2. in the file\n      - with a comment\n  - Leave the rest\n4. Ask"), "{text}");
+}
+

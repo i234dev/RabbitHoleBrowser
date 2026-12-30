@@ -542,45 +542,7 @@ impl Md<'_> {
                 }
                 "ul" | "ol" | "dl" => {
                     self.block_sep();
-                    let ordered = tag == "ol";
-                    let mut i = 0;
-                    for li in doc.child_elements(c).collect::<Vec<_>>() {
-                        if !visible(self.page, self.geo, li) {
-                            continue;
-                        }
-                        i += 1;
-                        let marker = if ordered { format!("{i}.") } else { "-".to_string() };
-                        let indent = "  ".repeat(list_depth);
-                        if self.has_block_child(li) {
-                            // Inline part first, nested lists after.
-                            let mut head = String::new();
-                            for cc in doc.flat_children(li) {
-                                if matches!(doc.tag(cc), Some("ul" | "ol")) {
-                                    continue;
-                                }
-                                if let Some(t) = doc.text(cc) {
-                                    head.push_str(&esc_md(t));
-                                } else if doc.element(cc).is_some() && visible(self.page, self.geo, cc) {
-                                    self.inline_one(cc, &mut head);
-                                }
-                            }
-                            let head = clean_inline(&head);
-                            self.out.push_str(&format!("{indent}{marker} {head}\n"));
-                            for cc in doc.child_elements(li).collect::<Vec<_>>() {
-                                if matches!(doc.tag(cc), Some("ul" | "ol")) {
-                                    let save = std::mem::take(&mut self.out);
-                                    self.block_list(cc, list_depth + 1);
-                                    let nested = std::mem::replace(&mut self.out, save);
-                                    self.out.push_str(&nested);
-                                }
-                            }
-                        } else {
-                            let t = self.inline(li);
-                            if !t.is_empty() {
-                                self.out.push_str(&format!("{indent}{marker} {t}\n"));
-                            }
-                        }
-                    }
+                    self.block_list(c, list_depth);
                     self.block_sep();
                 }
                 "pre" => {
@@ -678,19 +640,43 @@ impl Md<'_> {
         }
     }
 
+    /// A list and the lists in its items, at any depth.
     fn block_list(&mut self, list: NodeId, depth: usize) {
         let doc = &self.page.doc;
         let ordered = doc.is_element(list, "ol");
-        let mut i = 0;
+        let number = |n: NodeId, name: &str| doc.attr(n, name).and_then(|v| v.trim().parse::<i64>().ok());
+        let mut i = number(list, "start").filter(|_| ordered).unwrap_or(1).saturating_sub(1);
+        let nested = |n: NodeId| matches!(doc.tag(n), Some("ul" | "ol"));
         for li in doc.child_elements(list).collect::<Vec<_>>() {
             if !visible(self.page, self.geo, li) {
                 continue;
             }
-            i += 1;
+            // Old markup puts the inner list between the items.
+            if nested(li) { self.block_list(li, depth + 1); continue; }
+            i = number(li, "value").filter(|_| ordered).unwrap_or(i.saturating_add(1));
             let marker = if ordered { format!("{i}.") } else { "-".to_string() };
-            let t = self.inline(li);
-            if !t.is_empty() {
-                self.out.push_str(&format!("{}{marker} {t}\n", "  ".repeat(depth)));
+            let indent = "  ".repeat(depth);
+            if !self.has_block_child(li) {
+                let t = self.inline(li);
+                if !t.is_empty() {
+                    self.out.push_str(&format!("{indent}{marker} {t}\n"));
+                }
+                continue;
+            }
+            // Inline part first, nested lists after.
+            let mut head = String::new();
+            for c in doc.flat_children(li) {
+                if nested(c) { continue; }
+                if let Some(t) = doc.text(c) {
+                    head.push_str(&esc_md(t));
+                } else if doc.element(c).is_some() && visible(self.page, self.geo, c) {
+                    self.inline_one(c, &mut head);
+                }
+            }
+            let head = clean_inline(&head);
+            self.out.push_str(&format!("{indent}{marker} {head}\n"));
+            for c in doc.child_elements(li).filter(|&c| nested(c)).collect::<Vec<_>>() {
+                if visible(self.page, self.geo, c) { self.block_list(c, depth + 1); }
             }
         }
     }
