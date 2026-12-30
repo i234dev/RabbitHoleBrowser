@@ -774,7 +774,7 @@ fn open_can_find_a_fact_in_one_short_call_with_optional_overview_and_overlay_war
     assert!(both.contains("landmarks:") && both.contains("outline:") && both.contains("forms:") && both.contains("December 1989"), "{both}");
     assert_eq!(both.matches("⟦page ").count(), 1, "{both}");
     let default = ok(&mut a, "open", json!({"url":srv.url("/")}));
-    assert!(default.contains("outline:") && default.contains("open … find=") && default.contains("read without ref starts at the article beginning"), "{default}");
+    assert!(default.contains("outline:") && default.ends_with("\nSummary only."), "{default}");
     let overlay = ok(&mut a, "open", json!({"url":srv.url("/overlay"),"find":"December 1989"}));
     assert!(overlay.contains("⚠ [dialog") && overlay.contains("Reject all") && overlay.contains("December 1989"), "{overlay}");
     assert_eq!(overlay.matches("⟦page ").count(), 1, "{overlay}");
@@ -1214,4 +1214,15 @@ fn snapshot_reads_skipped_contents_far_down_the_page() {
     ok(&mut a, "open", json!({ "url": srv.url("/") }));
     let text = ok(&mut a, "snapshot", json!({ "full": true }));
     assert!(text.contains("far needle paragraph"), "{text}");
+}
+
+/// Every reply stays in the context of the model: advice is given once.
+#[test]
+fn the_advice_of_a_summary_is_given_once_per_session() {
+    let srv = serve(Box::new(|_| html("<title>T</title><main><h1>T</h1></main>")));
+    let mut a = agent();
+    let first = ok(&mut a, "open", json!({"url": srv.url("/")}));
+    assert!(first.contains("Summary only: find locates facts") && !first.contains("open …"), "{first}");
+    let second = ok(&mut a, "open", json!({"url": srv.url("/2")}));
+    assert!(second.ends_with("\nSummary only."), "{second}");
 }

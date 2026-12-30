@@ -266,6 +266,8 @@ pub struct Agent {
     fonts_loaded: bool,
     /// An explicit action condition owns the subsequent event-loop wait.
     pub(crate) defer_settle: bool,
+    /// The first summary of the session said how to go on from one.
+    advised: bool,
 }
 
 /// Short form of a URL for messages.
@@ -305,6 +307,7 @@ impl Agent {
             live: None,
             fonts_loaded,
             defer_settle: false,
+            advised: false,
         };
         a.activate_ctx(0);
         a
@@ -836,7 +839,9 @@ impl Agent {
         }
         notes.extend(self.page_notes(ti));
         if summary {
-            notes.push("Summary only: open … find= or find text= locates facts with context; read without ref starts at the article beginning; snapshot shows the full tree.".into());
+            // The tool descriptions say it too: once per session is enough.
+            let advice = if std::mem::replace(&mut self.advised, true) { "" } else { ": find locates facts on it with context; read gives its text from the beginning, or the section of a heading ref; snapshot shows the full tree" };
+            notes.push(format!("Summary only{advice}."));
         }
         if !notes.is_empty() {
             out.push('\n');

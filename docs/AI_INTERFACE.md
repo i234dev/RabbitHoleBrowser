@@ -141,8 +141,11 @@ forms:
 main @e9: 120 links, 8 buttons, 1 inputs; whole page: 310 links, 14 buttons, 2 inputs
 ⟦/page 3f9a1c2b⟧
 An overlay @e200 covers the page: deal with it first (click ref="cookies" rejects cookies).
-Summary only: open … find= or find text= locates facts with context; read without ref starts at the article beginning; snapshot shows the full tree.
+Summary only: find locates facts on it with context; read gives its text from the beginning, or the section of a heading ref; snapshot shows the full tree.
 ```
+
+The advice after `Summary only` comes with the first summary of a session; the
+next ones end with `Summary only.`
 
 * Overlays and dialogs come first (`⚠`), with their buttons.
 * `landmarks`: up to 10 groups with refs; `main` and `search` have priority.
