@@ -3365,6 +3365,8 @@ pub struct Page {
     pub(crate) overlays: overlays::State,
     /// What of that goes on by itself: none in most pages.
     pub(crate) standing: Option<Box<overlays::standing::Standing>>,
+    /// The host whose rules of the user's hold here, on a site the user chose.
+    pub(crate) overlay_host: Option<String>,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
     /// `history.scrollRestoration` is `manual`.
@@ -4018,6 +4020,7 @@ impl Engine {
             cosmetic_sheet: None,
             overlays: Default::default(),
             standing: None,
+            overlay_host: frame.as_ref().and_then(|f| f.overlay_host.clone()),
             image_state: images::ImageState::default(),
             resources: Default::default(),
             svg_filters: Default::default(),

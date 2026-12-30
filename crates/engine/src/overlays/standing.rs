@@ -39,14 +39,15 @@ impl Sites {
         Sites(sites.into_iter().map(|(site, text)| (site.clone(), super::rules::Rules::parse(text, &super::valid_rule).0)).collect())
     }
 
-    fn of(&self, page: &rabbithole_net::Url) -> Option<Arc<Site>> {
-        if self.0.is_empty() || !page.is_http() { return None; }
-        let site = rabbithole_net::site_of(&page.host);
-        let on = self.0.get(&site)?.for_site(&site).on_host(&page.host);
+    fn of(&self, host: &str) -> Option<Arc<Site>> {
+        let site = rabbithole_net::site_of(host);
+        let on = self.0.get(&site)?.for_site(&site).on_host(host);
         Some(Arc::new(Site { hide: on.hide, unlock_scroll: on.unlock_scroll, ignore_touch: on.ignore_touch }))
     }
 }
 
+/// Boxes remembered because they no longer scroll.
+const STOPPED: usize = 8;
 /// Rules added in a document for what came back to it.
 const SESSION_RULES: usize = 16;
 /// A press of the user explains what comes over the page for this long.
@@ -131,12 +132,14 @@ pub(crate) struct Standing {
     pressed_on: Option<NodeId>,
     /// The listeners there were when it was last seen that the page is free.
     listeners: Option<(u64, u64)>,
+    /// Boxes that scrolled and were kept from it since.
+    stopped: Vec<NodeId>,
 }
 
 impl Standing {
     fn new(site: Option<Arc<Site>>) -> Standing {
         let changed = site.is_some();
-        Standing { site, paused: false, session: Vec::new(), changed, sheet: None, watch: Watch::default(), ruled: HashMap::new(), pressed: None, pressed_on: None, listeners: None }
+        Standing { site, paused: false, session: Vec::new(), changed, sheet: None, watch: Watch::default(), ruled: HashMap::new(), pressed: None, pressed_on: None, listeners: None, stopped: Vec::new() }
     }
 
     fn selectors(&self) -> Vec<String> {
@@ -198,9 +201,17 @@ impl Page {
     /// The styles of these elements are new.
     pub(crate) fn overlays_restyled<'a>(&mut self, changes: impl Iterator<Item = (NodeId, Option<&'a ComputedStyle>, Option<&'a ComputedStyle>)>) {
         let mut hit = None;
+        let mut stopped = Vec::new();
         for (n, old, new) in changes {
-            hit = hit.max(style_hit(&self.doc, n, old, new));
-            if hit == Some(Hit::Fast) { break; }
+            if hit != Some(Hit::Fast) { hit = hit.max(style_hit(&self.doc, n, old, new)); }
+            if old.is_some_and(|s| matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll))
+                && new.is_some_and(|s| matches!(s.overflow_y, Overflow::Hidden | Overflow::Clip)) { stopped.push(n); }
+        }
+        if let Some(s) = self.standing.as_mut().filter(|_| !stopped.is_empty()) {
+            s.stopped.retain(|n| !stopped.contains(n) && self.doc.is_connected(*n));
+            s.stopped.extend(stopped);
+            let over = s.stopped.len().saturating_sub(STOPPED);
+            s.stopped.drain(..over);
         }
         if let Some(hit) = hit { self.overlay_hit(hit); }
     }
@@ -225,9 +236,29 @@ impl Page {
         if s.listeners.replace(now) != Some(now) { s.watch.hit(Hit::Slow, Instant::now()); }
     }
 
-    /// The user pressed something: what opens now may be what was asked for.
+    /// The user pressed something: what opens now may be what was asked for,
+    /// here or in a frame.
     pub(crate) fn overlays_pressed(&mut self, on: NodeId) {
-        if let Some(s) = self.standing.as_mut() { (s.pressed, s.pressed_on) = (Some(Instant::now()), Some(on)); }
+        fn note(page: &mut Page, on: Option<NodeId>, now: Instant) {
+            if let Some(s) = page.standing.as_mut() { (s.pressed, s.pressed_on) = (Some(now), on); }
+            for child in page.frames.children.iter_mut().filter_map(|c| c.page.as_deref_mut()) { note(child, None, now); }
+        }
+        if self.standing.is_some() || self.overlay_host.is_some() { note(self, Some(on), Instant::now()); }
+    }
+
+    /// Did this box scroll until the page kept it from that?
+    pub(super) fn scrolled_before(&self, n: NodeId) -> bool {
+        self.standing.as_ref().is_some_and(|s| s.stopped.contains(&n))
+    }
+
+    /// Do rules hide something in a frame here?
+    pub(super) fn ruled_in_frames(&self) -> bool {
+        self.overlay_host.is_some() && self.frames.children.iter().filter_map(|c| c.page.as_deref()).any(|p| p.ruled() || p.ruled_in_frames())
+    }
+
+    /// The host whose rules reach the frames of this document.
+    pub(crate) fn overlay_host_for_frames(&self) -> Option<String> {
+        self.overlay_host.clone().filter(|_| !self.standing.as_ref().is_some_and(|s| s.paused))
     }
 
     pub(super) fn overlays_pressed_on(&self) -> Option<NodeId> {
@@ -271,27 +302,81 @@ impl Page {
 }
 
 impl Engine {
+    /// What the user keeps for a document, and the host it is kept for. In a
+    /// frame only what is hidden by rules, and only while every document from
+    /// it to the top is of the same site: `parent` is the host of the one it
+    /// is in. One with an opaque origin has none.
+    fn overlay_site_of(&self, page: &Page, parent: Option<String>) -> (Option<String>, Option<Arc<Site>>) {
+        let sites = &self.loader.overlay_sites;
+        if sites.0.is_empty() || self.embedded || self.has_remote_parent() { return (None, None); }
+        if page.frame_depth == 0 {
+            let site = page.url.is_http().then(|| sites.of(&page.url.host)).flatten();
+            return (site.is_some().then(|| page.url.host.clone()), site);
+        }
+        let Some(parent) = parent else { return (None, None) };
+        let host = rabbithole_net::Url::parse(&crate::frames::page_origin(page)).filter(|u| u.is_http()).map(|u| u.host)
+            .filter(|h| rabbithole_net::site_of(h) == rabbithole_net::site_of(&parent));
+        let site = host.as_ref().and_then(|h| sites.of(h)).filter(|s| !s.hide.is_empty())
+            .map(|s| Arc::new(Site { hide: s.hide.clone(), ..Site::default() }));
+        (host, site)
+    }
+
     /// The sites the user chose are others: this page follows.
     pub fn overlay_sites_changed(&self, page: &mut Page) {
-        let site = self.loader.overlay_sites.of(&page.url);
-        if page.frame_depth > 0 || self.embedded || self.has_remote_parent() { return; }
-        if page.standing.as_ref().and_then(|s| s.site.as_ref()) == site.as_ref() { return; }
-        match page.standing.as_mut() {
-            Some(s) => {
-                s.changed = true;
-                s.paused &= site.is_none();
-                s.site = site;
+        if page.frame_depth > 0 { return; }
+        let (host, site) = self.overlay_site_of(page, None);
+        page.overlay_host = host;
+        if page.standing.as_ref().and_then(|s| s.site.as_ref()) != site.as_ref() {
+            match page.standing.as_mut() {
+                Some(s) => {
+                    s.changed = true;
+                    s.paused &= site.is_none();
+                    s.site = site;
+                }
+                None => page.standing = Some(Box::new(Standing::new(site))),
             }
-            None => page.standing = Some(Box::new(Standing::new(site))),
+            page.overlay_hit(Hit::Fast);
+            self.restyle(page);
         }
-        page.overlay_hit(Hit::Fast);
-        self.restyle(page);
+        self.overlay_frames_follow(page);
+    }
+
+    /// The frames of a page get the rules that hold in them now. True: one is
+    /// to be painted again.
+    pub(super) fn overlay_frames_follow(&self, page: &mut Page) -> bool {
+        let parent = page.overlay_host_for_frames();
+        let mut any = false;
+        for c in page.frames.children.iter_mut().filter(|c| !c.popup) {
+            let Some(child) = c.page.as_deref_mut() else { continue };
+            let (host, site) = self.overlay_site_of(child, parent.clone());
+            // (Neither had it any, as in most pages.)
+            if host.is_none() && child.overlay_host.is_none() { continue; }
+            child.overlay_host = host;
+            let mut new = child.standing.as_ref().and_then(|s| s.site.as_ref()) != site.as_ref();
+            if new {
+                if site.is_none() {
+                    for mark in [BrowserMark::Keep, BrowserMark::Hide] {
+                        for n in child.doc.browser_marked(mark) { child.doc.set_browser_mark(n, None); }
+                    }
+                }
+                let s = child.standing.get_or_insert_with(|| Box::new(Standing::new(None)));
+                (s.changed, s.site) = (true, site);
+                s.ruled.clear();
+                self.overlays_changed(child);
+            }
+            new |= self.overlay_frames_follow(child);
+            c.dirty |= new;
+            any |= new;
+        }
+        any
     }
 
     /// The same for a page that has no styles yet.
     pub(crate) fn set_overlay_site_of_new(&self, page: &mut Page) {
-        if page.frame_depth > 0 || self.embedded || self.has_remote_parent() { return; }
-        let Some(site) = self.loader.overlay_sites.of(&page.url) else { return };
+        let parent = page.overlay_host.take();
+        let (host, site) = self.overlay_site_of(page, parent);
+        page.overlay_host = host;
+        let Some(site) = site else { return };
         page.standing = Some(Box::new(Standing::new(Some(site))));
         page.overlay_rules_changed();
         page.push_overlay_sheets();

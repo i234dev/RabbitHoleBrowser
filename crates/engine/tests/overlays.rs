@@ -434,3 +434,59 @@ fn listeners_alone_are_no_wall() {
     untouched(&e, &mut page, None, "a page that listens");
     assert!(e.touch_listeners(&page).0 && e.wheel_listeners(&page).1);
 }
+
+/// How far the box `id` can be scrolled down by the user.
+fn range(e: &Engine, page: &mut Page, id: &str) -> f32 {
+    let n = page.doc.element_by_id(id).unwrap();
+    if !matches!(eval(e, page, &format!("getComputedStyle(document.getElementById('{id}')).overflowY")).as_str(), "auto" | "scroll") { return 0.0; }
+    let r = page.layout_rect_of(n).unwrap();
+    e.element_scroll(page, n).map_or(0.0, |s| s.1 .1 - r.h)
+}
+
+#[test]
+fn a_page_that_scrolls_in_a_box_scrolls_there_again() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("inner"));
+    assert!(range(&e, &mut page, "app") == 0.0 && !reachable(&page));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 2, freed: true, ..Default::default() });
+    assert!(range(&e, &mut page, "app") > 500.0 && reachable(&page) && page.viewport_scroll_end().1 < 1.0);
+    // The page says again what it said, and Undo gives it back.
+    eval(&e, &mut page, "app.className = ''; app.className = 'held'");
+    e.tick(&mut page);
+    assert!(range(&e, &mut page, "app") > 500.0);
+    e.show_overlays(&mut page).unwrap();
+    assert!(range(&e, &mut page, "app") == 0.0 && !reachable(&page));
+}
+
+/// What a page cuts by design stays cut: with nothing over it, and when the
+/// box is not where the page scrolls.
+#[test]
+fn a_box_that_only_cuts_is_left_alone() {
+    let mut e = engine();
+    let mut page = load(&mut e, &page!("inner").replace("hold(true)", "app.classList.add('held')"));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed::default());
+    assert_eq!(range(&e, &mut page, "app"), 0.0);
+    for (what, js) in [
+        ("sections moved by script", "document.getElementById('list').style.transform = 'translateY(0px)'"),
+        ("half of the viewport", "app.style.height = '50%'; app.style.marginTop = '20%'"),
+        ("nothing more to show", "document.querySelectorAll('main p').forEach((p, i) => { if (i > 8) p.remove() })"),
+        ("the page is elsewhere", "app.insertAdjacentHTML('beforebegin', '<div style=height:0;overflow:visible>' + '<p>Some other text of this page, and a lot of it.</p>'.repeat(200) + '</div>'); document.getElementById('list').outerHTML = '<section id=list style=height:3000px>Picture</section>'"),
+    ] {
+        let mut page = load(&mut e, page!("inner"));
+        eval(&e, &mut page, js);
+        e.tick(&mut page);
+        e.remove_overlays(&mut page, false);
+        assert_eq!(range(&e, &mut page, "app"), 0.0, "{what}");
+    }
+}
+
+/// The document stops the finger, and what would scroll is a box in it.
+#[test]
+fn a_page_that_cancels_touches_over_its_own_scroller_no_longer_can() {
+    let mut e = engine();
+    let html = format!("{}<script>app.classList.remove('held'); document.addEventListener('touchmove', e => e.preventDefault(), {{ passive: false }})</script>", page!("inner"));
+    let mut page = load(&mut e, &html);
+    assert!(drag(&e, &mut page, 500.0));
+    assert!(e.remove_overlays(&mut page, false).freed);
+    assert!(!drag(&e, &mut page, 500.0));
+}

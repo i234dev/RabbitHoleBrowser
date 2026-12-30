@@ -491,6 +491,35 @@ fn has_own_scroller(page: &Page) -> bool {
     }))
 }
 
+/// The box the page scrolls in when that is not the viewport, and something
+/// keeps it from scrolling: it is under the middle of the viewport, takes most
+/// of it, has most of the page in it and more than it shows.
+fn locked_scroller(page: &Page, look: &mut Look) -> Option<NodeId> {
+    let (w, h) = (page.viewport.width, page.viewport.height);
+    let doc = &page.doc;
+    let locked = |n: NodeId| {
+        if html_or_body(doc, n) || !page.styles.get(n).is_some_and(|s| matches!(s.overflow_y, Overflow::Hidden | Overflow::Clip)) { return false; }
+        let Some(r) = viewport_rect(page, n) else { return false };
+        let seen = ((r.x + r.w).min(w) - r.x.max(0.0)).max(0.0) * ((r.y + r.h).min(h) - r.y.max(0.0)).max(0.0);
+        // (Pages that slide their sections by script move them in such a box.)
+        seen >= w * h * 0.6 && hidden_below(page, n) >= h * 0.2
+            && !doc.flat_children(n).into_iter().any(|c| page.styles.get(c).is_some_and(|s| s.has_transform()))
+    };
+    for hit in page.nodes_at_viewport(w / 2.0, h / 2.0) {
+        if let Some(n) = ancestors(doc, hit).find(|&n| locked(n)) {
+            if look.is_page(page, n) { return Some(n); }
+        }
+    }
+    None
+}
+
+/// How much more there is in `n` than it shows, up and down.
+fn hidden_below(page: &Page, n: NodeId) -> f32 {
+    let Some((b, port, axes)) = page.layout.scrollport(&page.doc, n) else { return 0.0 };
+    let area = crate::scrolling_area(b);
+    axes.pair((area.0.max(b.scroll_width), area.1.max(b.scroll_height))).1 - port.h
+}
+
 impl Engine {
     /// The innermost box over the page at three points of it. Asked before
     /// and after a click of the user, for [`Engine::note_opened`].
@@ -519,7 +548,10 @@ impl Engine {
     /// [`Engine::look_for_overlays`]).
     pub fn remove_overlays(&self, page: &mut Page, anyway: bool) -> Removed {
         let done = self.clear_page(page, By::User { anyway });
-        if done.hidden > 0 || done.freed { page.watch_overlays(); }
+        if done.hidden > 0 || done.freed {
+            page.watch_overlays();
+            self.overlay_frames_follow(page);
+        }
         done
     }
 
@@ -536,11 +568,15 @@ impl Engine {
         let site = page.standing_site();
         let (unlock, ignore) = (site.is_some_and(|s| s.unlock_scroll), site.is_some_and(|s| s.ignore_touch));
         if !by.user() && !gone && !unlock && !ignore && look.layers(page).iter().all(|l| bar(page, l.root).is_some()) { return done; }
-        let (freeing, styles, needs_overlay) = self.free_page(page, &mut done);
+        // A box of the page scrolls in its place, and not now. (That it did
+        // before is what tells a lock from a design.)
+        let inner = if page.viewport_scroll_end().1 < 1.0 && !has_own_scroller(page) { locked_scroller(page, &mut look) } else { None };
+        let held = inner.is_some_and(|n| page.scrolled_before(n) || self.element_scroll(page, n).is_some_and(|s| s.0 .1 > 0.0));
+        let (freeing, styles, needs_overlay) = if inner.is_some() { (Vec::new(), held, true) } else { self.free_page(page, &mut done) };
         let roots: Vec<NodeId> = [Some(Document::ROOT), page.doc.html_element(), page.doc.body()].into_iter().flatten().collect();
         // (A page can stop the finger and the wheel instead. So does one with
         // a map or a carousel: alone it says nothing.)
-        let stops = page.viewport_scroll_end().1 >= 1.0 && page.script.host.as_ref().is_some_and(|h| h.root_stops_scroll(&roots));
+        let stops = page.script.host.as_ref().is_some_and(|h| h.root_stops_scroll(&roots)) && (page.viewport_scroll_end().1 >= 1.0 || has_own_scroller(page));
         // (Nor does it when nobody asked.)
         let lock = Lock { styles, any: styles || by != By::Site && (already || stops), already };
         let find_consent = |page: &Page| crate::consent::detect(page).map(|d| d.frames.first().copied().unwrap_or(d.root));
@@ -581,8 +617,9 @@ impl Engine {
         // (Freed before, a page can be fixed in place again.)
         // Or it can have got listeners since that stop it: the others no longer do.
         let again = already && stops;
-        let newly = !already || !freeing.is_empty() || again;
-        let loose = lock.styles || again || ignore && stops && !already;
+        let inside = inner.filter(|_| !hidden.is_empty() || gone || unlock);
+        let newly = !already || !freeing.is_empty() || again || inside.is_some();
+        let loose = lock.styles || again || ignore && stops && !already || inside.is_some();
         // (Nobody asked: a lock goes with what it was for, or by a rule.)
         let asked = by.user() || gone || unlock || ignore;
         // What stays has the page locked with reason.
@@ -600,6 +637,10 @@ impl Engine {
             page.add_session_rules(rules);
         }
         let mut marks: Vec<NodeId> = freeing.into_iter().map(|(n, _)| n).collect();
+        if let Some(n) = inside {
+            page.doc.set_browser_mark(n, Some(BrowserMark::Scroll));
+            marks.push(n);
+        }
         if !hidden.is_empty() { marks.extend(self.reach_page(page, &mut look)); }
         marks.extend(hidden);
         let unpressed: Vec<NodeId> = [page.doc.html_element(), page.doc.body()].into_iter().flatten()
@@ -661,7 +702,7 @@ impl Engine {
 
     /// Is something hidden or freed in this page?
     pub fn overlays_removed(&self, page: &Page) -> bool {
-        page.ruled() || page.overlays_are_current() && (page.overlays.freed || !page.overlays.marked.is_empty())
+        page.ruled() || page.ruled_in_frames() || page.overlays_are_current() && (page.overlays.freed || !page.overlays.marked.is_empty())
     }
 
     /// Undo what [`Engine::remove_overlays`] did, every time it was asked.
@@ -672,6 +713,7 @@ impl Engine {
         page.overlays.known.clear();
         for n in page.doc.browser_marked(BrowserMark::Keep) { page.doc.set_browser_mark(n, None); }
         page.pause_overlays();
+        self.overlay_frames_follow(page);
         if let Some(host) = page.script.host.as_mut() { host.set_yielding(&[]); }
         self.overlays_changed(page);
         page.overlays.was.take()

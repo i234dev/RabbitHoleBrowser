@@ -11,6 +11,9 @@ pub enum BrowserMark {
     /// The root or the body: what it does to keep the page from scrolling
     /// does not count.
     Free,
+    /// The box the page scrolls in, when that is not the viewport: it
+    /// scrolls up and down again.
+    Scroll,
     /// The root or the body: its `pointer-events: none` does not count.
     Press,
     /// Its `inert` attribute does not count.

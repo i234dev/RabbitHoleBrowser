@@ -1430,6 +1430,13 @@ fn apply_browser_mark(out: &mut ElementOut, mark: rabbithole_dom::BrowserMark) {
             (style.height, style.max_height) = (Length::Auto, Length::Auto);
             if style.pointer_events == PointerEvents::None { style.pointer_events = PointerEvents::Auto; }
         }
+        BrowserMark::Scroll => {
+            let style = Rc::make_mut(&mut out.style);
+            if matches!(style.overflow_y, Overflow::Hidden | Overflow::Clip) { style.overflow_y = Overflow::Auto; }
+            // (One axis cannot scroll and the other show what is outside.)
+            if style.overflow_x == Overflow::Clip { style.overflow_x = Overflow::Hidden; }
+            if style.pointer_events == PointerEvents::None { style.pointer_events = PointerEvents::Auto; }
+        }
         BrowserMark::Press => Rc::make_mut(&mut out.style).pointer_events = PointerEvents::Auto,
         BrowserMark::Reach | BrowserMark::Keep => {}
     }

@@ -2450,7 +2450,7 @@ impl Engine {
         let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page), overlay_host: page.overlay_host_for_frames().filter(|_| !popup) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -3200,7 +3200,7 @@ impl Engine {
         let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page), overlay_host: page.overlay_host_for_frames().filter(|_| !popup) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -3592,6 +3592,8 @@ impl Engine {
         let mut out = ScriptOutcome::default();
         let i = Self::child_index(page, node)?;
         let id = page.frames.children[i].id;
+        // (What is pressed in a frame can open something in any of them.)
+        page.overlays_pressed(node);
         let mut up = self.with_child(page, i, |child| self.finish_pointer_up(child, cx, cy, button, m, count, dispatch_double_click))?;
         let o = std::mem::take(&mut up.outcome);
         let Some(index) = page.frames.index_after_callback(i, id) else {
@@ -3952,6 +3954,8 @@ pub(crate) struct FrameContext {
     /// The creator's Content Security Policy list, which a document with a
     /// local scheme (about:blank, about:srcdoc, blob:, data:) inherits.
     pub inherited_csp: Vec<(String, bool)>,
+    /// See [`Page::overlay_host`]: the creator's.
+    pub overlay_host: Option<String>,
 }
 
 /// The policies of `page` as `(serialized policy, report-only)` pairs: what

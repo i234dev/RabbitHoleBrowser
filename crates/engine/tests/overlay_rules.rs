@@ -373,7 +373,7 @@ fn a_site_is_chosen_and_left_while_its_page_is_open() {
     let mut e = engine();
     let mut page = load(&mut e, &plain(WALL));
     let site = sites(&[".app-wall", "+js(rh-unlock-scroll)"]);
-    e.loader.overlay_sites = site.clone();
+    e.loader.overlay_sites = site;
     e.overlay_sites_changed(&mut page);
     wait(&e, &mut page);
     assert!(reachable(&page) && !locked(&e, &page));
@@ -381,13 +381,163 @@ fn a_site_is_chosen_and_left_while_its_page_is_open() {
     e.overlay_sites_changed(&mut page);
     e.show_overlays(&mut page);
     assert!(!reachable(&page) && locked(&e, &page));
-    // Not in a frame of it, nor in one of another site in it.
-    let mut e = engine();
+}
+
+// ------------------------------------------------------- a box that scrolls
+
+/// Nobody asked: only a box that was seen to scroll counts as a page that
+/// is kept from it.
+#[test]
+fn a_box_kept_from_scrolling_is_a_lock_when_it_scrolled_before() {
+    let html = page!("inner").replace("<script>hold(true)</script>", "");
+    let mut e = on(&[]);
+    let mut page = load(&mut e, &html);
+    wait(&e, &mut page);
+    eval(&e, &mut page, "hold(true)");
+    assert_eq!(wait(&e, &mut page).iter().map(|r| (r.hidden, r.freed)).collect::<Vec<_>>(), [(2, true)]);
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(app).overflowY"), "auto");
+    // It was so from the beginning: it may be how the page is made.
+    let mut page = load(&mut e, &format!("{}<script>hold(true)</script>", html.replace("id=\"app\"", "id=\"app\" class=\"held\"")));
+    assert!(wait(&e, &mut page).is_empty());
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(app).overflowY"), "hidden");
+}
+
+/// The rules hide the sheet: its box can be scrolled.
+#[test]
+fn a_box_is_freed_with_what_a_rule_hides() {
+    let mut e = on(&[".sheet", ".dim"]);
+    let mut page = load(&mut e, page!("inner"));
+    assert!(wait(&e, &mut page).iter().any(|r| r.freed) && reachable(&page));
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(app).overflowY"), "auto");
+}
+
+// ------------------------------------------------------------------ frames
+
+/// Is the paragraph in this frame on screen?
+fn wall(page: &Page) -> bool {
+    let p = page.doc.find_element("p").expect("a paragraph");
+    page.layout_rect_of(p).is_some_and(|r| r.h > 0.0)
+}
+
+fn frame(page: &Page, i: usize) -> &Page {
+    page.frames.children[i].page.as_deref().expect("a frame of this process")
+}
+
+fn eval_in(e: &Engine, page: &mut Page, js: &str) {
+    e.eval_in_page(page, &format!("{{ const d = document.querySelector('iframe').contentDocument; {js} }}"));
+    e.tick(page);
+    e.restyle(page);
+}
+
+const IN_FRAME: &str = "<iframe id=f srcdoc='<p class=app-wall>in a frame</p>'></iframe>";
+
+#[test]
+fn rules_hold_in_the_frames_of_the_same_site() {
+    let mut e = on(&[".app-wall"]);
+    let mut page = load(&mut e, &plain(IN_FRAME));
+    assert!(!wall(frame(&page, 0)) && e.overlays_removed(&page));
+    // As the page is, when the user wants to see it, and what loads then.
+    e.show_overlays(&mut page);
+    assert!(wall(frame(&page, 0)) && !e.overlays_removed(&page));
+    eval(&e, &mut page, "document.body.insertAdjacentHTML('beforeend', `<iframe srcdoc='<p class=app-wall>another</p>'></iframe>`)");
+    let end = Instant::now() + Duration::from_secs(20);
+    while !page.frames.children.get(1).is_some_and(|c| c.page.as_ref().is_some_and(|p| p.doc.find_element("p").is_some())) && Instant::now() < end {
+        e.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    e.restyle(&mut page);
+    assert!(wall(frame(&page, 1)));
+    // Left and chosen again.
+    let site = std::mem::take(&mut e.loader.overlay_sites);
+    e.overlay_sites_changed(&mut page);
     e.loader.overlay_sites = site;
-    let page = load(&mut e, &plain("<iframe id=f srcdoc='<p class=app-wall>in a frame</p>'></iframe>"));
-    let frame = page.frames.children[0].page.as_deref().unwrap();
-    let p = frame.doc.find_element("p").unwrap();
-    assert!(frame.layout_rect_of(p).is_some_and(|r| r.h > 0.0));
+    e.overlay_sites_changed(&mut page);
+    assert!(!wall(frame(&page, 0)) && !wall(frame(&page, 1)));
+    e.loader.overlay_sites = Default::default();
+    e.overlay_sites_changed(&mut page);
+    assert!(wall(frame(&page, 0)) && !e.overlays_removed(&page));
+}
+
+/// A site the user did not choose has nothing in its frames, and what
+/// unlocks a page is not for them.
+#[test]
+fn nothing_is_looked_for_in_a_frame() {
+    let mut e = on(&["+js(rh-unlock-scroll)"]);
+    let page = load(&mut e, &plain("<iframe srcdoc='<style>body{overflow:hidden}</style><p>text</p><div style=position:fixed;inset:0>Get the app to go on, it is better there</div>'></iframe>"));
+    let f = frame(&page, 0);
+    assert!(f.overlay_look_due().is_none() && locked(&e, f) && wall(f));
+}
+
+#[test]
+fn what_the_user_needs_in_a_frame_stays() {
+    for inside in ["<input type=password>", "<input autocomplete=cc-number>"] {
+        let mut e = on(&[".app-wall"]);
+        let page = load(&mut e, &plain(&IN_FRAME.replace("in a frame", &format!("in a frame{inside}"))));
+        assert!(wall(frame(&page, 0)), "{inside}");
+    }
+    // A field that comes later, too.
+    let mut e = on(&[".app-wall"]);
+    let mut page = load(&mut e, &plain(IN_FRAME));
+    eval_in(&e, &mut page, "d.querySelector('p').innerHTML = '<input type=password>'");
+    assert!(wall(frame(&page, 0)));
+}
+
+/// A press in the page can open something in a frame of it.
+#[test]
+fn what_a_press_opens_in_a_frame_stays() {
+    let opens = "<script>document.getElementById('open').addEventListener('click', () => document.querySelector('iframe').contentDocument.querySelector('p').className = 'app-wall')</script>";
+    let html = plain(&format!("{}{opens}", IN_FRAME.replace("class=app-wall", "")));
+    let mut e = on(&[".app-wall"]);
+    let mut page = load(&mut e, &html);
+    assert!(wall(frame(&page, 0)));
+    e.click_at(&mut page, 20.0, 20.0, M);
+    e.tick(&mut page);
+    assert!(eval(&e, &mut page, "document.querySelector('iframe').contentDocument.querySelector('p').className") == "app-wall" && wall(frame(&page, 0)));
+    let mut page = load(&mut e, &html);
+    eval_in(&e, &mut page, "d.querySelector('p').className = 'app-wall'");
+    assert!(!wall(frame(&page, 0)), "nobody pressed");
+}
+
+/// Not in a frame of another site, nor in one of this site in that one, nor
+/// where the document has an origin of its own.
+#[test]
+fn rules_do_not_reach_frames_of_others() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || for mut s in listener.incoming().flatten() {
+        let mut buf = [0; 4096];
+        let n = s.read(&mut buf).unwrap_or(0);
+        let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+        let wall = "<!doctype html><p class=app-wall>text</p>";
+        let body = match path.as_str() {
+            "/" => format!("<!doctype html><p>top</p><iframe src=/wall></iframe><iframe src=http://127.0.0.1:{port}/nested></iframe><iframe sandbox=allow-scripts src=/wall></iframe><iframe src=/same></iframe>"),
+            "/nested" => format!("{wall}<iframe src=http://localhost:{port}/wall></iframe>"),
+            "/same" => format!("{wall}<iframe src=/wall></iframe>"),
+            _ => wall.to_string(),
+        };
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    });
+    let mut e = engine();
+    let rule = |site: &str| (site.to_string(), format!("{site}##.app-wall\n"));
+    let (a, b) = (rule("localhost"), rule("127.0.0.1"));
+    e.loader.overlay_sites = Arc::new(Sites::new([(&a.0, &a.1), (&b.0, &b.1)]));
+    let loaded = e.loader.load(&format!("http://localhost:{port}/"), Viewport { width: 800.0, height: 700.0 }).unwrap();
+    let mut page = e.build_page(loaded, Viewport { width: 800.0, height: 700.0 });
+    let end = Instant::now() + Duration::from_secs(20);
+    let ready = |page: &Page| {
+        let mut n = 0;
+        page.for_each_frame_page(&mut |p| n += usize::from(p.doc.find_element("p").is_some()));
+        n == 7
+    };
+    while !ready(&page) && Instant::now() < end {
+        e.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready(&page));
+    e.restyle(&mut page);
+    let seen = [frame(&page, 0), frame(&page, 1), frame(frame(&page, 1), 0), frame(&page, 2), frame(&page, 3), frame(frame(&page, 3), 0)].map(wall);
+    assert_eq!(seen, [false, true, true, true, false, false]);
 }
 
 // ------------------------------------------------- the rules offered
