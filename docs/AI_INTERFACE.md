@@ -108,7 +108,8 @@ apart (a margin, `inline-block`, flex items, two links in a row) are separated
 by a space although the source has none. Code spans and fenced preformatted content retain
 meaningful spaces and blank lines; code containing backticks uses a longer
 Markdown delimiter. List indentation, link ref syntax and page-content fences
-remain intact. `max_tokens` is 4000 unless given and `offset` counts characters.
+remain intact, at every level of nested lists. A switch, checkbox or radio
+button reads `[x]`, `[ ]` or, when mixed, `[-]`, with `(disabled)`. `max_tokens` is 4000 unless given and `offset` counts characters.
 
 `ref` reads one element. For a heading that is its section: the text up to the
 next heading of the same level or above. A reply that does not hold the whole
@@ -297,7 +298,7 @@ more       := "… +" INT " more items" [ " (" INT " below the viewport)" ] ", e
 REF        := "@e" INT                      ; forms: "@f" INT (in fill output)
 QUOTED     := '"' escaped-text '"'
 state      := "checked" | "unchecked" | "mixed" | "disabled" | "expanded" | "collapsed"
-            | "selected" | "pressed" | "current" | "required" | "readonly" | "invalid"
+            | "selected" | "active" | "pressed" | "current" | "required" | "readonly" | "invalid"
             | "focused" | "password" | "type=" WORD | 'value="' text '"'
             | "value=(" INT " chars hidden)" | "options=[" a "|" b … "]" | INT " options"
             | "selected=[" … "]"
@@ -347,6 +348,14 @@ earlier, had this URL and title and status 200.
   `… +N more items (M below the viewport), expand @eX`; `snapshot ref=@eX`
   shows the rest. When the page is scrolled past the first items and the last
   one is on screen, that one is shown too, after `; the last one:`.
+* **Composite widgets** (custom list boxes, trees, menus, drop-downs) list
+  their parts with refs, also when a script draws the list elsewhere in the
+  page (it takes the name of the control whose `aria-controls` or `aria-owns`
+  names it) and when an option is scrolled out of the box of its list.
+  `active` marks the part that `aria-activedescendant` points at.
+* **Table rows** have a text per column. In a row below a cell with `rowspan`
+  that cell stands again as `"↑ text"`; `"←"` is a column that belongs to the
+  cell on its left. `read` marks them the same way.
 * **iframes** (same- and cross-origin, `srcdoc`, up to depth 3) are loaded,
   run, and inlined under `[iframe "title"]` with normal refs; clicks inside
   them work. **Shadow DOM** content (script `attachShadow` and declarative
@@ -412,7 +421,9 @@ Actions accept `until="ready"`, `until={"text":"ready"}` or
 the condition after the action and preserves one deadline through followed
 navigation. A timeout returns a normal result explaining pending work; a batch
 stops at that unmet condition. A condition that was met says `Wait satisfied.`,
-with the time when it took a second or more. Synchronous page loads/native I/O keep their
+with the time when it took a second or more. What was on the page before the
+call says `Already on the page, nothing waited for.`; `gone=true` waits until
+it goes. Synchronous page loads/native I/O keep their
 existing network limits, so this is not a hard wall-clock cap for all work.
 
 After `open` and every action the page runs until **settled**, capped by

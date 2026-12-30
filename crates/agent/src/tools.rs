@@ -273,8 +273,13 @@ fn action_wait(name: &str, a: &Value, default: Duration) -> Result<Option<Action
     Ok(Some(ActionWait { query, timeout }))
 }
 
-fn wait_status(observation: &crate::wait::Observation, absent: bool) -> String {
-    let status = if observation.matched {
+/// What came of a wait. `there` says that the text was on the page before the
+/// call: then nothing new was seen, which "satisfied" would hide.
+fn wait_status(agent: &mut Agent, observation: &crate::wait::Observation, absent: bool, there: bool) -> String {
+    let status = if there {
+        let hint = if std::mem::replace(&mut agent.waited, true) { "" } else { "; name a text that is still missing, or use gone=true to wait until this one goes" };
+        format!("Already on the page, nothing waited for{hint}.")
+    } else if observation.matched {
         // A wait that took a while is worth knowing; "after 0 ms" is not.
         let ms = observation.elapsed.as_millis();
         format!("Wait satisfied{}{}.", if absent { " (gone)" } else { "" }, if ms >= 1000 { format!(" after {ms} ms") } else { String::new() })
@@ -294,13 +299,18 @@ fn dispatch_with_wait(agent: &mut Agent, name: &str, a: &Value, explicit: Option
     let ti = agent.tab_index()?;
     agent.ensure_loaded(ti)?;
     let before = agent.items(ti);
+    let there = explicit.query.present(agent, ti);
+    let document = agent.tabs[ti].frames.document(0);
     agent.without_auto_settle(|agent| {
         let mut out = dispatch(agent, name, a)?;
         if out.failed { return Ok(out); }
         let observation = crate::wait::until(agent, ti, explicit.timeout, |agent| explicit.query.present(agent, ti));
         out.failed = !observation.matched;
         out.text.push('\n');
-        out.text.push_str(&wait_status(&observation, false));
+        // An action that opens another page starts from nothing.
+        let same = document.is_some_and(|d| agent.tabs[ti].frames.document(0).is_some() && d.is_for(&agent.tabs[ti].frames[0].doc));
+        let there = there && observation.at_once && same;
+        out.text.push_str(&wait_status(agent, &observation, false, there));
         let after = agent.items(ti);
         let mut delta = crate::snapshot::diff_touched(&before, &after, &agent.touched);
         delta.cap(40);
@@ -1123,7 +1133,8 @@ fn find(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     let observation = crate::wait::until(agent, ti, timeout, |agent| query.present(agent, ti) != gone);
     let mut out = find_now(agent, a)?;
     out.text.push('\n');
-    out.text.push_str(&wait_status(&observation, gone));
+    let there = observation.at_once && !gone && !timeout.is_zero();
+    out.text.push_str(&wait_status(agent, &observation, gone, there));
     out.failed = !observation.matched;
     Ok(out)
 }

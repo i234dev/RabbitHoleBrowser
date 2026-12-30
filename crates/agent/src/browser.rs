@@ -13,7 +13,7 @@ use rabbithole_engine::dom::{Document, DocumentWeak, NodeId};
 use rabbithole_engine::net::{AccessPolicy, CookieJar, HeaderProfile, NetContext, NetLog, Request, Url};
 use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry, ServiceWorkerRegistry};
 use rabbithole_engine::scripting::ScriptOutcome;
-use rabbithole_engine::style::{Display, Visibility};
+use rabbithole_engine::style::{Display, Overflow, Visibility};
 use rabbithole_engine::{DialogPolicy, Engine, Loaded, LocalStorage, Modifiers, Page, Viewport};
 use serde_json::Value;
 
@@ -274,6 +274,8 @@ pub struct Agent {
     pub(crate) defer_settle: bool,
     /// The first summary of the session said how to go on from one.
     advised: bool,
+    /// Said once what to do about a wait for something already there.
+    pub(crate) waited: bool,
     /// The client knows `load_more`: it was told, or it used it.
     pub(crate) feed_known: bool,
     /// The client asked for the added texts of this action to be shortened.
@@ -326,6 +328,7 @@ impl Agent {
             fonts_loaded,
             defer_settle: false,
             advised: false,
+            waited: false,
             feed_known: false,
             brief: false,
             touched: Vec::new(),
@@ -1219,7 +1222,9 @@ impl Agent {
             if node != requested && !hover_only && crate::ax::states_of(page, node, "", false).iter().any(|s| s == "disabled") {
                 return Err(format!("@{rr} {label} is disabled."));
             }
-            // Scroll into view (main frame) and find a point that hits it.
+            // Scroll into view (main frame) and find a point that hits it:
+            // first the boxes around it that scroll, then the page.
+            let geo = if frame == 0 && scroll_boxes_to(engine, page, &geo, node) { GeoMap::build(page) } else { geo };
             if frame == 0 {
                 if let Some(g) = geo.get(node) {
                     if !g.fixed {
@@ -1450,6 +1455,24 @@ impl Agent {
 
 /// Only missing/zero geometry may borrow an ancestor's pointer area. Hidden
 /// controls and clipped boxes keep the ordinary invisible/covered failure.
+/// Scroll the boxes around an element that is out of them (an option of a
+/// long list) so that it shows. Is anything moved?
+fn scroll_boxes_to(engine: &Engine, page: &mut Page, geo: &GeoMap, node: NodeId) -> bool {
+    if !geo.get(node).is_some_and(|g| g.raw.h > 0.0 && g.rect.h < g.raw.h.min(1.0)) { return false; }
+    let scrolls = |a: &NodeId| page.styles.get(*a).is_some_and(|s| matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll));
+    let around: Vec<NodeId> = std::iter::successors(page.doc.box_parent(node), |&a| page.doc.box_parent(a)).filter(scrolls).collect();
+    let mut moved = false;
+    for scroller in around {
+        let now = GeoMap::build(page);
+        let (Some(target), Some(view)) = (now.get(node).map(|g| g.raw), now.get(scroller).map(|g| g.raw)) else { continue };
+        if target.y >= view.y && target.bottom() <= view.bottom() { continue; }
+        let Some(((x, y), _)) = engine.element_scroll(page, scroller) else { continue };
+        let to = y + (target.y + target.h / 2.0) - (view.y + view.h / 2.0);
+        moved |= engine.set_element_scroll(page, scroller, x, to.max(0.0));
+    }
+    moved
+}
+
 fn boxless_pointer_ancestor(page: &Page, geo: &GeoMap, node: NodeId) -> Option<NodeId> {
     let doc = &page.doc;
     if matches!(doc.tag(node), Some("input" | "button" | "select" | "textarea" | "option" | "optgroup")) {

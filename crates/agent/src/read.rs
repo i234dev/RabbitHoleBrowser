@@ -10,6 +10,7 @@ use rabbithole_engine::Page;
 
 use crate::ax::{clip_text, GeoMap};
 use crate::refs::RefMap;
+use crate::table::{self, Slot};
 
 const POSITIVE: &[&str] = &["article", "body", "content", "entry", "hentry", "main", "page", "post", "text", "blog", "story", "prose", "markdown"];
 const NEGATIVE: &[&str] = &[
@@ -434,11 +435,28 @@ impl Md<'_> {
                 continue;
             }
             let Some(el) = doc.element(c) else { continue };
+            if let Some(state) = self.toggle(c) { s.push(SOFT); s.push_str(&state); s.push(SOFT); continue; }
             if !visible(self.page, self.geo, c) || matches!(el.tag.as_str(), "script" | "style" | "noscript" | "template" | "button" | "svg") {
                 continue;
             }
             self.inline_one(c, s);
         }
+    }
+
+    /// `[x]`, `[ ]`, `[-]`: what a switch, checkbox or radio button is set to.
+    /// Its label is text of the page, which alone would read as a plain list.
+    fn toggle(&self, n: NodeId) -> Option<String> {
+        let doc = &self.page.doc;
+        let role = doc.attr(n, "role").and_then(|r| r.split_whitespace().next()).unwrap_or("");
+        let native = doc.tag(n) == Some("input") && doc.attr(n, "type").is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "checkbox" | "radio"));
+        if !native && !matches!(role, "switch" | "checkbox" | "radio") || !visible(self.page, self.geo, n) { return None; }
+        let states = crate::ax::states_of(self.page, n, if native && role != "switch" { "checkbox" } else { "switch" }, false);
+        let is = |s: &str| states.iter().any(|x| x == s);
+        let mark = if is("mixed") { '-' } else if is("checked") { 'x' } else { ' ' };
+        // A widget that contains its label shows it here.
+        let label = if native { String::new() } else { crate::ax::content_text(self.page, n) };
+        let label = if label.is_empty() { label } else { format!(" {}", esc_md(&label)) };
+        Some(format!("[{mark}]{label}{}", if is("disabled") { " (disabled)" } else { "" }))
     }
 
     /// `**bold**`, `*em*`, `[link](@e1)`: the spaces at the edges of the
@@ -518,6 +536,7 @@ impl Md<'_> {
             }
             let Some(el) = doc.element(c) else { continue };
             let tag = el.tag.clone();
+            if let Some(state) = self.toggle(c) { self.out.push(SOFT); self.out.push_str(&state); self.out.push(SOFT); continue; }
             if omitted_block(doc, c) || !visible(self.page, self.geo, c) {
                 continue;
             }
@@ -541,45 +560,7 @@ impl Md<'_> {
                 }
                 "ul" | "ol" | "dl" => {
                     self.block_sep();
-                    let ordered = tag == "ol";
-                    let mut i = 0;
-                    for li in doc.child_elements(c).collect::<Vec<_>>() {
-                        if !visible(self.page, self.geo, li) {
-                            continue;
-                        }
-                        i += 1;
-                        let marker = if ordered { format!("{i}.") } else { "-".to_string() };
-                        let indent = "  ".repeat(list_depth);
-                        if self.has_block_child(li) {
-                            // Inline part first, nested lists after.
-                            let mut head = String::new();
-                            for cc in doc.flat_children(li) {
-                                if matches!(doc.tag(cc), Some("ul" | "ol")) {
-                                    continue;
-                                }
-                                if let Some(t) = doc.text(cc) {
-                                    head.push_str(&esc_md(t));
-                                } else if doc.element(cc).is_some() && visible(self.page, self.geo, cc) {
-                                    self.inline_one(cc, &mut head);
-                                }
-                            }
-                            let head = clean_inline(&head);
-                            self.out.push_str(&format!("{indent}{marker} {head}\n"));
-                            for cc in doc.child_elements(li).collect::<Vec<_>>() {
-                                if matches!(doc.tag(cc), Some("ul" | "ol")) {
-                                    let save = std::mem::take(&mut self.out);
-                                    self.block_list(cc, list_depth + 1);
-                                    let nested = std::mem::replace(&mut self.out, save);
-                                    self.out.push_str(&nested);
-                                }
-                            }
-                        } else {
-                            let t = self.inline(li);
-                            if !t.is_empty() {
-                                self.out.push_str(&format!("{indent}{marker} {t}\n"));
-                            }
-                        }
-                    }
+                    self.block_list(c, list_depth);
                     self.block_sep();
                 }
                 "pre" => {
@@ -607,13 +588,21 @@ impl Md<'_> {
                 }
                 "table" => {
                     self.block_sep();
-                    let rows: Vec<NodeId> = doc.descendants(c).filter(|&r| doc.is_element(r, "tr")).collect();
-                    for (i, r) in rows.iter().enumerate() {
-                        let cells: Vec<String> = doc
-                            .child_elements(*r)
-                            .filter(|&x| matches!(doc.tag(x), Some("td" | "th")))
-                            .map(|x| clip_text(&self.inline(x).replace('|', "/"), 240))
-                            .collect();
+                    if let Some(caption) = doc.child_elements(c).find(|&x| doc.is_element(x, "caption") && visible(self.page, self.geo, x)) {
+                        let t = self.inline(caption);
+                        if !t.is_empty() { self.out.push_str(&t); self.block_sep(); }
+                    }
+                    for (i, (_, slots)) in table::rows(doc, c).into_iter().enumerate() {
+                        let cells: Vec<String> = slots.into_iter().map(|slot| match slot {
+                            Slot::Cell(x) => clip_text(&self.inline(x).replace('|', "/"), 240),
+                            // Its text only: a second ref would be a second link.
+                            Slot::Above(x) => {
+                                let text = crate::ax::content_text(self.page, x);
+                                if text.is_empty() { text } else { format!("{} {}", table::ABOVE, esc_md(&clip_text(&text, 60).replace('|', "/"))) }
+                            }
+                            Slot::Left => table::LEFT.to_string(),
+                            Slot::Empty => String::new(),
+                        }).collect();
                         if cells.is_empty() {
                             continue;
                         }
@@ -669,19 +658,43 @@ impl Md<'_> {
         }
     }
 
+    /// A list and the lists in its items, at any depth.
     fn block_list(&mut self, list: NodeId, depth: usize) {
         let doc = &self.page.doc;
         let ordered = doc.is_element(list, "ol");
-        let mut i = 0;
+        let number = |n: NodeId, name: &str| doc.attr(n, name).and_then(|v| v.trim().parse::<i64>().ok());
+        let mut i = number(list, "start").filter(|_| ordered).unwrap_or(1).saturating_sub(1);
+        let nested = |n: NodeId| matches!(doc.tag(n), Some("ul" | "ol"));
         for li in doc.child_elements(list).collect::<Vec<_>>() {
             if !visible(self.page, self.geo, li) {
                 continue;
             }
-            i += 1;
+            // Old markup puts the inner list between the items.
+            if nested(li) { self.block_list(li, depth + 1); continue; }
+            i = number(li, "value").filter(|_| ordered).unwrap_or(i.saturating_add(1));
             let marker = if ordered { format!("{i}.") } else { "-".to_string() };
-            let t = self.inline(li);
-            if !t.is_empty() {
-                self.out.push_str(&format!("{}{marker} {t}\n", "  ".repeat(depth)));
+            let indent = "  ".repeat(depth);
+            if !self.has_block_child(li) {
+                let t = self.inline(li);
+                if !t.is_empty() {
+                    self.out.push_str(&format!("{indent}{marker} {t}\n"));
+                }
+                continue;
+            }
+            // Inline part first, nested lists after.
+            let mut head = String::new();
+            for c in doc.flat_children(li) {
+                if nested(c) { continue; }
+                if let Some(t) = doc.text(c) {
+                    head.push_str(&esc_md(t));
+                } else if doc.element(c).is_some() && visible(self.page, self.geo, c) {
+                    self.inline_one(c, &mut head);
+                }
+            }
+            let head = clean_inline(&head);
+            self.out.push_str(&format!("{indent}{marker} {head}\n"));
+            for c in doc.child_elements(li).filter(|&c| nested(c)).collect::<Vec<_>>() {
+                if visible(self.page, self.geo, c) { self.block_list(c, depth + 1); }
             }
         }
     }

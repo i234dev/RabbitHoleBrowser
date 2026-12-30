@@ -50,7 +50,7 @@ pub fn dom_signature(page: &Page) -> u64 {
             t.hash(&mut h);
         } else if let Some(el) = doc.element(n) {
             for (k, v) in &el.attrs {
-                if matches!(k.as_str(), "value" | "checked" | "disabled" | "hidden" | "aria-expanded" | "open" | "selected") {
+                if matches!(k.as_str(), "value" | "checked" | "disabled" | "hidden" | "aria-expanded" | "aria-selected" | "aria-checked" | "aria-pressed" | "aria-activedescendant" | "open" | "selected") {
                     k.hash(&mut h);
                     v.hash(&mut h);
                 }
@@ -169,6 +169,8 @@ fn settle_with_quiet_period(engine: &Engine, page: &mut Page, log: Option<&NetLo
 #[derive(Debug)]
 pub struct Observation {
     pub matched: bool,
+    /// The condition held before anything was waited for.
+    pub at_once: bool,
     pub elapsed: Duration,
     pub pending: String,
     pub interrupted: Option<String>,
@@ -206,6 +208,7 @@ fn observe(agent: &mut crate::browser::Agent, ti: usize, timeout: Duration, mut 
     let start = Instant::now();
     let deadline = start + timeout;
     let mut matched = condition(agent);
+    let at_once = matched;
     let mut interrupted = None;
     let mut reports = Vec::new();
     while !matched && Instant::now() < deadline {
@@ -256,7 +259,7 @@ fn observe(agent: &mut crate::browser::Agent, ti: usize, timeout: Duration, mut 
         rabbithole_js::alloc::pool_return_tick(|_, _| {});
         std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
     }
-    Observation { matched, elapsed: start.elapsed(), pending: pending(agent, ti).unwrap_or_else(|| "no pending timers or requests".into()), interrupted, reports }
+    Observation { matched, at_once, elapsed: start.elapsed(), pending: pending(agent, ti).unwrap_or_else(|| "no pending timers or requests".into()), interrupted, reports }
 }
 
 #[cfg(test)]
