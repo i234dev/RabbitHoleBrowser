@@ -48,11 +48,12 @@ that a transform moves load as they come into view.
 built from templates stayed blank without it. XPath finds names with capital
 letters in documents parsed as XML.
 
-@FONTS_BEGIN@
-A page keeps its text while another weight of a web font arrives. Only text whose
-own font is on its way waits for it, and the fonts of the first paint are not
-asked for twice.
-@FONTS_END@
+Text that is already on the screen no longer disappears for a moment while a page
+loads its web fonts again or adds another weight. Only text whose own font is
+still on its way waits for it.
+
+Small background pictures of inline elements, such as icons, appear also when the
+page adds them or changes their class after it has loaded.
 
 The arrows, Home, End, Page Up and Page Down move the caret in every editable
 text, also in the fields of frames, with Shift to select and the modifiers of
@@ -68,11 +69,12 @@ On Android they can be exported to the Downloads folder, and the PDF of a page
 is saved there too.
 
 For agents that use the MCP server, `read` keeps the spaces of the page, so that
-a quotation can be copied exactly. The ref of a heading reads its whole section,
-and a long article takes one or two calls. Replies repeat less: a fixed set of
-56 scripted cases took 17 % fewer tokens than with 0.2.85 (30 December 2026).
-With a language model, on 14 tasks made after the work, there was no gain in
-cost or in right answers.
+a quotation can be copied exactly, and keeps the levels of nested lists, the
+captions of tables and the state of switches. The options of list boxes and menus
+that a site builds by itself can be found and clicked. The ref of a heading reads
+its whole section, and a long article takes one or two calls. Replies repeat
+less: 14 scripted tasks took 16 % fewer tokens than with 0.2.85 (30 December
+2026). That is the text of the replies, a small part of what a model is billed.
 
 Memory held by the canvases of frames that a page removed is given back sooner.
 Each message of a WebSocket or an `EventSource` has its own time budget, so a
@@ -80,7 +82,6 @@ burst no longer loses the last ones. A press just after a player leaves full
 screen is kept for up to three seconds.
 
 This version also includes security repairs.
-@COORDINATOR@
 
 ### Changes to be aware of
 
@@ -94,6 +95,8 @@ This version also includes security repairs.
   with a play button. A video without sound can stop while it is out of view.
 - When all places for frames of other sites are taken, a frame in a tab behind can
   close to make room for one in the page in front. Text typed in it can be lost.
+- A page served over https no longer shows pictures that `srcset` or `<picture>`
+  ask for over http, nor http pictures and media from a bare IP address.
 - Escape and Back can close a dialog that a page tries to keep open.
 - Adding many children to an element while a script holds its `childNodes` list
   costs about 17 % more in a loop made to measure it.
