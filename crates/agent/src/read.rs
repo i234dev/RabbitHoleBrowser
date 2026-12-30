@@ -500,8 +500,13 @@ impl Md<'_> {
     }
 
     fn block(&mut self, n: NodeId, list_depth: usize) {
+        self.blocks(n, self.page.doc.flat_children(n), list_depth);
+    }
+
+    /// Some nodes of `n`, as blocks.
+    fn blocks(&mut self, n: NodeId, nodes: Vec<NodeId>, list_depth: usize) {
         let doc = &self.page.doc;
-        for c in doc.flat_children(n) {
+        for c in nodes {
             if let Some(t) = doc.text(c) {
                 if self.omit_root_text == Some(n) { continue; }
                 if !self.links { self.out.push_str(&esc_md(t)); continue; }
@@ -602,7 +607,7 @@ impl Md<'_> {
                 }
                 "table" => {
                     self.block_sep();
-                    let rows: Vec<NodeId> = doc.descendants(c).filter(|&r| doc.is_element(r, "tr")).take(60).collect();
+                    let rows: Vec<NodeId> = doc.descendants(c).filter(|&r| doc.is_element(r, "tr")).collect();
                     for (i, r) in rows.iter().enumerate() {
                         let cells: Vec<String> = doc
                             .child_elements(*r)
@@ -738,7 +743,7 @@ fn metadata(page: &Page) -> Vec<String> {
     out
 }
 
-/// One element's content as Markdown.
+/// One element's content as Markdown. For a heading, its section.
 pub fn read_subtree(page: &Page, refs: &mut RefMap, frame: usize, root: NodeId) -> String {
     read_subtree_with_options(page, refs, frame, root, true, false)
 }
@@ -747,8 +752,76 @@ pub fn read_subtree_with_options(page: &Page, refs: &mut RefMap, frame: usize, r
     let geo = GeoMap::build(page);
     let mut md = Md { page, geo: &geo, refs, frame, links, cites, omit_root_text: None, out: String::new() };
     if page.doc.is_element(root, "a") && md.omit_citation(root) { return String::new(); }
+    if let Some(level) = heading_level(&page.doc, root) {
+        // A heading stands for its section: alone it says nothing its ref did
+        // not say already.
+        let title = md.inline(root);
+        md.out.push_str(&format!("{} {title}\n\n", "#".repeat(level.into())));
+        md.blocks(root, section(&page.doc, root, level), 0);
+        return clean_blocks(&md.out);
+    }
     md.block(root, 0);
     clean_blocks(&md.out)
+}
+
+fn heading_level(doc: &Document, n: NodeId) -> Option<u8> {
+    match doc.tag(n)? {
+        "h1" => Some(1), "h2" => Some(2), "h3" => Some(3), "h4" => Some(4), "h5" => Some(5), "h6" => Some(6),
+        _ if doc.attr(n, "role") == Some("heading") => Some(doc.attr(n, "aria-level").and_then(|l| l.trim().parse().ok()).unwrap_or(2).clamp(1, 6)),
+        _ => None,
+    }
+}
+
+/// The nodes after a heading that belong to it: up to the next heading of its
+/// level or above, or the end of the element that holds the section. A
+/// heading in a wrapper of its own is followed by what is after the wrapper.
+fn section(doc: &Document, heading: NodeId, level: u8) -> Vec<NodeId> {
+    let ends = |n: NodeId| heading_level(doc, n).is_some_and(|l| l <= level);
+    let mut nodes = Vec::new();
+    let mut cur = heading;
+    while let Some(parent) = doc.parent(cur) {
+        let siblings = doc.flat_children(parent);
+        let Some(at) = siblings.iter().position(|&n| n == cur) else { break };
+        let mut found = false;
+        for &n in &siblings[at + 1..] {
+            if ends(n) || doc.descendants(n).any(ends) { return nodes; }
+            // An edit link or an anchor beside the title is not the section.
+            found |= match doc.tag(n) {
+                Some("script" | "style" | "template" | "a" | "span" | "button" | "small" | "br") | None => false,
+                Some(_) => doc.descendants(n).any(|d| doc.text(d).is_some_and(|t| !t.trim().is_empty())),
+            };
+            nodes.push(n);
+        }
+        if found || matches!(doc.tag(parent), None | Some("body" | "main" | "article" | "section" | "aside" | "td" | "li" | "dialog")) { break; }
+        cur = parent;
+    }
+    nodes
+}
+
+/// The visible words after a heading, up to the next heading of any level, to
+/// an element of `stop` or to `max` characters (then it ends in `…`).
+pub(crate) fn section_excerpt(page: &Page, geo: &GeoMap, heading: NodeId, stop: &std::collections::HashSet<NodeId>, max: usize) -> String {
+    /// False: the excerpt ends here.
+    fn walk(page: &Page, geo: &GeoMap, n: NodeId, stop: &std::collections::HashSet<NodeId>, max: usize, out: &mut String) -> bool {
+        let doc = &page.doc;
+        if let Some(text) = doc.text(n) {
+            out.push_str(text);
+            return out.len() <= max.saturating_mul(8);
+        }
+        if stop.contains(&n) || heading_level(doc, n).is_some() { return false; }
+        if doc.element(n).is_none() || omitted_block(doc, n) || !visible(page, geo, n) { return true; }
+        let inline = page.styles.get(n).is_some_and(|s| matches!(s.display, Display::Inline | Display::Contents)) && !doc.is_element(n, "br");
+        if !inline { out.push(' '); }
+        let more = doc.flat_children(n).into_iter().all(|c| walk(page, geo, c, stop, max, out));
+        if !inline { out.push(' '); }
+        more
+    }
+    let Some(level) = heading_level(&page.doc, heading) else { return String::new() };
+    let mut out = String::new();
+    for n in section(&page.doc, heading, level) {
+        if !walk(page, geo, n, stop, max, &mut out) { break; }
+    }
+    clip_text(prose(&out).trim(), max)
 }
 
 /// Main content as Markdown.

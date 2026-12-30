@@ -13,6 +13,8 @@ use crate::ax::{clip_text, esc, Ax, Kind};
 use crate::overlay::Overlay;
 use crate::refs::RefMap;
 
+/// Text that a `read` without arguments may not return whole (characters).
+const LONG_TEXT: usize = 12_000;
 /// Headings listed in the outline before "+N more".
 const MAX_HEADINGS: usize = 12;
 /// Forms described before "+N more".
@@ -193,12 +195,20 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
     }
 
     // A sparse outline can otherwise look like an empty page even when script
-    // produced substantial prose. Keep articles with a useful outline compact.
-    if heads.len() <= 2 {
-        let chars = crate::read::main_text_chars(page);
-        if chars >= 200 {
-            out.push(format!("text: {chars} chars in main (read shows it)"));
-        }
+    // produced substantial prose. Keep short articles with a useful outline
+    // compact; of a long one, say how long it is and how to read all of it.
+    let chars = crate::read::main_text_chars(page);
+    if chars >= if heads.len() <= 2 { 200 } else { LONG_TEXT } {
+        // Markdown marks and link refs come on top of the text.
+        let budget = (chars * 9 / 32).div_ceil(500) * 500;
+        let how = if budget <= crate::tools::READ_TOKENS {
+            "read shows it".to_string()
+        } else if budget <= crate::tools::READ_WHOLE_TOKENS {
+            format!("read max_tokens={budget} shows it all")
+        } else {
+            "read shows it in parts".to_string()
+        };
+        out.push(format!("text: {chars} chars in main ({how})"));
     }
 
     // Forms, with their fields.

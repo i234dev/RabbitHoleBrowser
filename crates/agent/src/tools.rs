@@ -19,6 +19,10 @@ use crate::refs::Ref;
 
 /// Default snapshot budget (tokens).
 pub const SNAPSHOT_TOKENS: usize = 2500;
+/// Default budget of `read` (tokens).
+pub(crate) const READ_TOKENS: usize = 4000;
+/// The most text a reply offers to read in one call (tokens).
+pub(crate) const READ_WHOLE_TOKENS: usize = 10_000;
 /// Search windows are measured in original Unicode characters, including ellipses.
 const FIND_CONTEXT: usize = 240;
 const MAX_FIND_CONTEXT: usize = 4096;
@@ -61,7 +65,7 @@ pub fn definitions() -> Vec<Value> {
                 "hidden": { "type": "boolean", "description": "Also list hidden content, marked" },
                 "urls": { "type": "boolean", "description": "Show link targets" }
             } } }),
-        json!({ "name": "read", "description": "Main text as Markdown; default article beginning. find is cheaper for facts; links use refs.",
+        json!({ "name": "read", "description": "Main text as Markdown from the article beginning; a heading ref reads its section. find is cheaper for facts; links use refs.",
             "inputSchema": { "type": "object", "properties": {
                 "ref": r.clone(), "max_tokens": { "type": "integer", "description": "Default 4000" }, "offset": { "type": "integer", "description": "Character offset to continue from" },
                 "links": { "type": "boolean", "default": true }, "cites": { "type": "boolean", "default": false }
@@ -628,7 +632,7 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
 fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     let ti = agent.tab_index()?;
     agent.ensure_loaded(ti)?;
-    let max_chars = n(a, "max_tokens").map(|x| x as usize).unwrap_or(4000).max(100) * 4;
+    let max_chars = n(a, "max_tokens").map(|x| x as usize).unwrap_or(READ_TOKENS).max(100) * 4;
     let offset = n(a, "offset").map(|x| x as usize).unwrap_or(0);
     let tab = &mut agent.tabs[ti];
     let (frame, root) = match s(a, "ref") {
@@ -656,10 +660,27 @@ fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     };
     let total = md.chars().count();
     let body: String = md.chars().skip(offset).take(max_chars).collect();
-    let mut text = format!("{}  ({} chars)\n", page.url, total);
+    let end = offset.saturating_add(max_chars);
+    let part = match (offset, end < total) {
+        (0, _) => String::new(),
+        (from, _) if from >= total => format!("offset={from} is past the end of the "),
+        (from, cut) => format!("{from}–{} of ", if cut { end } else { total }),
+    };
+    let mut text = format!("{}  ({part}{total} chars)\n", page.url);
     text.push_str(&fence(&body));
-    if offset + max_chars < total {
-        text.push_str(&format!("\n(continues: read offset={})", offset + max_chars));
+    if end < total {
+        // The rest of the same text: the offset counts in the text these
+        // arguments produce.
+        let mut same = String::new();
+        if let Some(r) = s(a, "ref") { same.push_str(&format!("ref={r} ")); }
+        for key in ["links", "cites"] {
+            if let Some(value) = b(a, key) { same.push_str(&format!("{key}={value} ")); }
+        }
+        let left = total - end;
+        // In one call, unless it would flood the client.
+        let budget = left.div_ceil(4);
+        let whole = if budget > max_chars / 4 && budget <= READ_WHOLE_TOKENS { format!(" max_tokens={budget}") } else { String::new() };
+        text.push_str(&format!("\n(continues: read {same}offset={end}{whole}; {left} chars left)"));
     }
     Ok(Out::text(text))
 }
@@ -966,6 +987,9 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
     let mut lines = Vec::new();
     let mut total = 0;
     let mut omitted_links = 0;
+    // What follows a matching heading; all of it within three windows.
+    let mut section_room = context.saturating_mul(3);
+    let mut geometry: HashMap<usize, crate::ax::GeoMap> = HashMap::new();
     for (frame, node, role_name, passages, reference) in candidates {
         let ok_role = role.as_ref().map(|r| role_name == *r || (r == "textbox" && role_name == "searchbox")).unwrap_or(true);
         let ok_name = name.as_ref().map(|n| passages.iter().any(|p| p.to_lowercase().contains(n.as_str()))).unwrap_or(true);
@@ -1013,13 +1037,25 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
         if terms.is_some() && context > 0 && own_len < context {
             let empty = HashSet::new();
             let page = &tab.frames[frame];
-            if let Some((text, link)) = match_container(page, node, own_len, context, matched.get(&frame).unwrap_or(&empty)) {
+            let others = matched.get(&frame).unwrap_or(&empty);
+            let mut section = String::new();
+            if role_name == "heading" && section_room > 0 {
+                let geo = geometry.entry(frame).or_insert_with(|| crate::ax::GeoMap::build(page));
+                section = crate::read::section_excerpt(page, geo, node, others, context.min(section_room));
+            }
+            let section_len = section.chars().count();
+            // Of a card, the whole card; not just the wrapper of a heading.
+            let container = match_container(page, node, own_len, context, others).filter(|(text, _)| text.chars().count() >= own_len + section_len);
+            if let Some((text, link)) = container {
                 line.push_str(&format!("  in: \"{}\"", esc(&text)));
                 if let Some(l) = link.filter(|&l| l != node) {
                     let label = clip_text(&crate::ax::content_text(page, l), 60);
                     let r = tab.refs.assign(frame, l, "link", &label);
                     line.push_str(&format!("  link @e{r}"));
                 }
+            } else if !section.is_empty() {
+                section_room -= section_len;
+                line.push_str(&format!("  section: \"{}\"", esc(&section)));
             }
         }
         lines.push(line);
@@ -1591,7 +1627,7 @@ fn scroll(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         if !found && visible_target(agent, ti, u)? {
             found = true;
         }
-        what = if found { format!("Scrolled until {u} is visible ({steps} steps)") } else { format!("Scrolled {steps} steps; {u} is still not visible") };
+        what = if found { format!("Scrolled until {u} is visible ({steps} steps)") } else { format!("Scrolled {steps} steps; {u} is still not visible: {}", whereabouts(agent, ti, u)) };
     } else {
         what = format!("Scrolled to load more: page grew {grew} time(s) in {steps} steps");
     }
@@ -1619,6 +1655,29 @@ fn click_load_more(agent: &mut Agent, ti: usize, outcome: &mut ScriptOutcome) ->
     }
     crate::actions::merge(outcome, o);
     outcome.navigation.is_none()
+}
+
+/// Where a target that scrolling did not reach is, and how to get there.
+fn whereabouts(agent: &mut Agent, ti: usize, u: &str) -> String {
+    let needle = u.to_lowercase();
+    let mut target = None;
+    if u.starts_with('@') {
+        target = agent.resolve(ti, u).ok().map(|(_, node)| (node, String::new(), String::new()));
+    } else {
+        let (root, _, _) = agent.tree(ti, false);
+        root.visit(&mut |x, _| {
+            if target.is_none() && x.frame == 0 && x.rect.is_some() && x.name.to_lowercase().contains(&needle) {
+                target = Some((x.node, x.role.clone(), clip_text(&x.name, 60)));
+            }
+        });
+    }
+    let tab = &mut agent.tabs[ti];
+    let page = &tab.frames[0];
+    let place = target.and_then(|(node, role, name)| page.rect_of(node).map(|r| (node, role, name, r.y)));
+    let Some((node, role, name, y)) = place else { return "it is not in the visible text of the page".into() };
+    let way = if y < page.page_scroll.1 { "above" } else { "further down" };
+    let r = if u.starts_with('@') { u.to_string() } else { format!("@e{}", tab.refs.assign(0, node, &role, &name)) };
+    format!("it is {way}; scroll ref={r} goes there")
 }
 
 /// Is the target (a ref, or text) inside the viewport?

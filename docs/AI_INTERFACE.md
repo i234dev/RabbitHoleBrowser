@@ -28,12 +28,12 @@ Design goals, in order:
 |--------------|--------------|
 | `open`       | Load a URL (or `back` / `forward` / `reload`); default: short [page summary](#the-page-summary). `find` (string or string array) returns the header, covering-layer warnings and matching passages; `window` and `limit` adjust that search, and `summary=true` adds the overview. Without `find`, `snapshot=true` (alias `full=true`, or any `max_tokens`) returns the full snapshot. Other options: `new_tab`, `context` (isolated-session name), `bot`, `robots`, `allowlist` (narrows the domains from now on, never widens `--allow`; `[]` drops the narrowing), `javascript`, `dialog`. |
 | `snapshot`   | The semantic tree of the page. `ref` expands one element (a truncated list, a collapsed landmark); `max_tokens` (default 2500); `hidden=true` also lists hidden content, marked; `urls=true` shows link targets. |
-| `read`       | Main content as Markdown, without nav/footer/related; without `ref`, starts at the article beginning. Optional `ref` reads that subtree. `max_tokens` defaults to 4000; `offset` counts characters. `links=true` keeps link refs; `links=false` uses plain text. `cites=false` omits same-page superscript citation links; `cites=true` includes them. Use `find` for a particular fact. |
+| `read`       | Main content as Markdown, without nav/footer/related; without `ref`, starts at the article beginning. Optional `ref` reads that subtree, or the section of a heading. `max_tokens` defaults to 4000; `offset` counts characters. `links=true` keeps link refs; `links=false` uses plain text. `cites=false` omits same-page superscript citation links; `cites=true` includes them. Use `find` for a particular fact. |
 | `find`       | Search `text` (string or string array, any term), `role` + `name`, or CSS `selector`. Returns element refs; text searches rank whole-word matches first, then actionable controls, retaining document order within each rank. `window` (default 240 characters; `context` is an alias) selects passages around the first occurrence of each term, capped at three windows per element. Zero keeps the legacy first 120. `limit` counts elements (default 20). |
 | `click`      | Click by ref or `selector` (real hit-tested pointer sequence). `double=true` double-clicks; `hover=true` only hovers. `force=true` permits a normal click even if covered/invisible; double-click requires a real pointer point. `ref="cookies"` rejects a cookie banner. |
 | `type`       | Type `text` into a field with per-key events (`clear=true` replaces), and/or press a `key` (`Enter`, `Tab`, `Escape`, `ArrowDown`, `Backspace`, …). `submit=true` presses Enter afterwards (implicit submission). |
 | `fill`       | No arguments: list forms. `ref=@fN`: list its fields. `values={label|name|id|@eN: value}` fills text, checkbox booleans and select/radio options. Without `ref`, use only `@eN` keys or a page with one form. Stops remaining fields after navigation or document replacement. `submit=true` validates and submits. A single field: `ref=@eN value=…`. |
-| `scroll`     | `direction` (`down`/`up`/`top`/`bottom`, `pages`), `ref` (scroll into view), `until=@eN` or `until="text"` (scroll until visible), `load_more=true` (scroll to the end until the page stops growing, clicking a "load more" button when found). |
+| `scroll`     | `direction` (`down`/`up`/`top`/`bottom`, `pages`), `ref` (scroll into view), `until=@eN` or `until="text"` (scroll until visible; when `max_steps` is not enough it says where the target is), `load_more=true` (scroll to the end until the page stops growing, clicking a "load more" button when found). |
 | `screenshot` | PNG of the viewport, the `full` page or one element (`ref`), with set-of-marks: every visible interactive element boxed and labelled with its ref, plus a text legend. Only on demand. |
 | `network`    | The tab's requests: `#id METHOD STATUS type content-type size time path`, with API hints. `id=N` shows a response body (JSON pretty-printed). `filter`, `type`, `all` (include images/fonts/CSS), `limit`. |
 | `tabs`       | `action=list|switch|new|close` tabs (popups appear here), `download` (save an offered download to `path`), `save`/`load` a session (cookies, localStorage, open tabs) to/from a directory, `context` for isolated contexts. |
@@ -108,9 +108,16 @@ apart (a margin, `inline-block`, flex items, two links in a row) are separated
 by a space although the source has none. Code spans and fenced preformatted content retain
 meaningful spaces and blank lines; code containing backticks uses a longer
 Markdown delimiter. List indentation, link ref syntax and page-content fences
-remain intact. The existing `max_tokens=4000`, character `offset`, and `ref`
-subtree behaviour are unchanged. Benchmark results are tracked separately with
-their measured source revision and conditions.
+remain intact. `max_tokens` is 4000 unless given and `offset` counts characters.
+
+`ref` reads one element. For a heading that is its section: the text up to the
+next heading of the same level or above. A reply that does not hold the whole
+text ends with the call that returns the rest,
+`(continues: read offset=16000 max_tokens=4451; 17804 chars left)`, with `ref`,
+`links` and `cites` repeated when they were given; `max_tokens` is left out when
+the rest exceeds 10,000 tokens. The first line says which characters are shown
+when `offset` is used. Table rows are never dropped. Benchmark results are
+tracked separately with their measured source revision and conditions.
 
 ## The page summary
 
@@ -146,6 +153,8 @@ Summary only: open … find= or find text= locates facts with context; read with
   indented by level, each with a ref (the link's ref when it is a link).
 * With at most two headings and at least 200 characters of selected main
   content, `text: N chars in main (read shows it)` signals that prose is available.
+  A text of 12,000 characters or more is announced whatever the outline, with the
+  budget that returns it in one call (`read max_tokens=9500 shows it all`).
   `N` counts Unicode scalar values after normalising whitespace and nonempty
   text-node boundaries to one space. It does not count Markdown, refs or an
   added page title, and does not insert the article into the summary.
@@ -214,6 +223,9 @@ for **each element**, including these ellipses, is capped at `3 × window` origi
 Unicode characters before display escaping. Terms are admitted in request order
 when the cap prevents adding another fragment. Small windows can clip a match.
 Lowercase expansions such as `İ` map back to original character positions.
+A matching heading is followed by `section: "…"`, the start of the text under it
+within the same window, unless that text is a result of its own; all the
+sections of one reply share three windows.
 `window=0` is the explicit exception: it preserves the old first-120-character
 clipping. Quotes, backslashes and control characters retain their escaping rules.
 
@@ -333,7 +345,8 @@ or close the fence.
 by step: shorter lists (12 → 2 items), shorter text items (400 → 50 chars),
 then collapsing `footer`, `aside`, `nav`, `header`, other regions (in that
 order) into one-line summaries `[footer] @e99 collapsed (34 links, 2 texts)`.
-`main` is never collapsed. As a last resort the output is cut with a note.
+`main` is never collapsed. Shortened texts end in `…` and a note counts them. As
+a last resort the output is cut with a note.
 
 ### Refs
 

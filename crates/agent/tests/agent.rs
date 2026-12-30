@@ -874,7 +874,7 @@ fn article_reading_contract_is_compact_through_tool_dispatch_and_keeps_offsets_a
     assert!(body(&plain).chars().count() > 400, "fixture must exercise continuation: {plain}");
     let limited = ok(&mut a, "read", json!({"links":false,"max_tokens":100}));
     assert_eq!(body(&limited).chars().count(), 400);
-    assert!(limited.contains("(continues: read offset=400)"), "{limited}");
+    assert!(limited.contains("(continues: read links=false offset=400; "), "{limited}");
 }
 
 #[test]

@@ -745,7 +745,7 @@ impl Agent {
         // The "expand" ref of a cut list: only the items not shown yet.
         let shown = focus.and_then(|r| crate::tools::truncated_list(self, ti, r));
         let tab = &mut self.tabs[ti];
-        let mut ctx = RenderCtx { refs: &mut tab.refs, viewport, overlay_notes: &notes };
+        let mut ctx = RenderCtx { refs: &mut tab.refs, viewport, overlay_notes: &notes, clipped: 0 };
         let (lines, cut) = match (focus, focus_node) {
             (Some(r), Some((frame, node))) => {
                 let sub = find_ax(&root, frame, node).ok_or_else(|| format!("{r} is not part of the visible page (hidden or removed)"))?;
@@ -764,11 +764,15 @@ impl Agent {
             }
             _ => snapshot::render_budget(&root, &mut ctx, max_tokens, urls, false),
         };
+        let clipped = ctx.clipped;
         let mut body = header;
         body.push('\n');
         body.push_str(&lines.join("\n"));
         let mut out = fence(&body);
         let mut notes = Vec::new();
+        if clipped > 0 {
+            notes.push(format!("{clipped} text(s) shortened (…): read gives the main text whole."));
+        }
         if lines.is_empty() && focus.is_none() {
             notes.push("The page shows no content: it may be rendered by scripts that failed or still load (debug console=true shows errors; read or network may still help).".to_string());
         }
@@ -1086,7 +1090,10 @@ impl Agent {
                 }
                 _ => Vec::new(),
             };
-            if !visual.is_empty() {
+            if !visual.is_empty() && what.starts_with("Scrolled ") {
+                // Another part of the page is in view: that is the action.
+                lines.push("No content change.".into());
+            } else if !visual.is_empty() {
                 let r = visual.iter().max_by_key(|r| r.pixels).copied();
                 let area: u64 = visual.iter().map(|r| r.w as u64 * r.h as u64).sum();
                 let mut m = format!("No content change, but the page changed visually: {} region(s), {} px²", visual.len(), area);

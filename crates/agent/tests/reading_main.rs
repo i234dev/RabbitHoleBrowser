@@ -80,7 +80,7 @@ fn read_dynamic_inline_cards_keeps_document_write_load_and_later_append() {
     assert_eq!(body(&scoped), "Writer 1", "{scoped}");
     let limited = ok(&mut agent, "read", json!({"links": false, "max_tokens": 100}));
     assert_eq!(body(&limited), text.chars().take(400).collect::<String>());
-    assert!(limited.contains("continues: read offset=400"), "{limited}");
+    assert!(limited.contains("continues: read links=false offset=400 max_tokens="), "{limited}");
     let continued = ok(&mut agent, "read", json!({"links": false, "offset": 400, "max_tokens": 100}));
     assert_eq!(body(&continued), text.chars().skip(400).take(400).collect::<String>());
 
@@ -172,4 +172,115 @@ fn read_and_summary_preserve_visible_descendants_of_a_visibility_hidden_root() {
     let summary = overview(&page);
     assert!(summary.contains("text: 220 chars in main (read shows it)"), "{summary}");
     assert!(read::read_with_options(&page, &mut RefMap::default(), 0, false, false).contains(&prose));
+}
+
+/// Sixty days of notes with a correction in the middle: about 26,000 characters.
+fn journal() -> &'static str {
+    let mut html = String::from("<!doctype html><title>Field journal</title><main><article><h1>Field journal</h1><p>The draft proposed Ash Pier.</p>");
+    for day in 1..=60 {
+        if day == 40 { html.push_str("<div class=head><h2>Final correction</h2><span>[edit]</span></div><p>The station is <b>Reed Bank</b>. The team accepted 217 samples.</p><h3>Method</h3><p>Counted twice.</p>"); }
+        html.push_str(&format!("<h2>Day {day}</h2><p>{}</p>", "The crew moved the lower gauge inland and kept both readings in the log. ".repeat(5)));
+    }
+    html.push_str("<h2>Appendix</h2><p>Correction exception: freezing fog.</p></article></main>");
+    Box::leak(html.into_boxed_str())
+}
+
+fn journal_agent() -> Agent {
+    let url = serve(journal());
+    let mut agent = Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), allow_local: true, ..Config::default() });
+    let opened = ok(&mut agent, "open", json!({"url": url}));
+    assert!(opened.contains(" chars in main (read max_tokens="), "a long text says how to read all of it: {opened}");
+    agent
+}
+
+fn argument(text: &str, key: &str) -> usize {
+    text.split(&format!("{key}=")).nth(1).unwrap_or_else(|| panic!("{key}: {text}")).chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()
+}
+
+#[test]
+fn a_long_article_is_read_in_two_calls_or_in_the_one_the_summary_gives() {
+    let mut agent = journal_agent();
+    let first = ok(&mut agent, "read", json!({}));
+    let note = first.lines().last().unwrap().to_string();
+    let offset = argument(&note, "offset");
+    // The rest fits the default budget, so none is suggested.
+    assert!(offset == 16_000 && !note.contains("max_tokens"), "{note}");
+    let second = ok(&mut agent, "read", json!({"offset": offset}));
+    assert!(!second.contains("(continues:") && body(&second).ends_with("freezing fog."), "{note}");
+    let total = body(&first).chars().count() + body(&second).chars().count();
+    assert!(note.contains(&format!("; {} chars left)", total - offset)), "{note}");
+    assert!(first.lines().next().unwrap().ends_with(&format!("({total} chars)")), "{first}");
+    assert!(second.lines().next().unwrap().ends_with(&format!("(16000–{total} of {total} chars)")), "{second}");
+
+    let ti = agent.active.unwrap();
+    let budget = argument(&agent.summary_text(ti).unwrap(), "max_tokens");
+    let whole = ok(&mut agent, "read", json!({"max_tokens": budget}));
+    assert_eq!(body(&whole), format!("{}{}", body(&first), body(&second)));
+    assert!(!whole.contains("(continues:"));
+
+    // With a small budget the note gives the one that returns the rest.
+    let start = ok(&mut agent, "read", json!({"max_tokens": 1000}));
+    let rest = ok(&mut agent, "read", json!({"offset": 4000, "max_tokens": argument(start.lines().last().unwrap(), "max_tokens")}));
+    assert_eq!(body(&whole), format!("{}{}", body(&start), body(&rest)));
+
+    let past = ok(&mut agent, "read", json!({"offset": 90_000}));
+    assert!(past.contains(&format!("(offset=90000 is past the end of the {total} chars)")), "{past}");
+}
+
+#[test]
+fn a_cut_read_repeats_the_arguments_its_offset_depends_on() {
+    let mut agent = journal_agent();
+    let found = ok(&mut agent, "find", json!({"text": "Field journal"}));
+    let title = reference(&found, "");
+    let cut = ok(&mut agent, "read", json!({"ref": title, "links": false, "max_tokens": 100}));
+    assert!(cut.contains(&format!("(continues: read ref={title} links=false offset=400")), "{cut}");
+}
+
+#[test]
+fn a_heading_brings_its_section_in_find_and_read() {
+    let mut agent = journal_agent();
+    let found = ok(&mut agent, "find", json!({"text": "Final correction"}));
+    assert!(found.contains("heading \"Final correction\"") && found.contains("section: \"[edit] The station is Reed Bank. The team accepted 217 samples.\""), "{found}");
+    let r = reference(&found, "");
+    let section = ok(&mut agent, "read", json!({"ref": r}));
+    assert_eq!(body(&section), "## Final correction\n\n[edit]\n\nThe station is **Reed Bank**. The team accepted 217 samples.\n\n### Method\n\nCounted twice.");
+    // A paragraph that is a result of its own is not said twice.
+    let both = ok(&mut agent, "find", json!({"text": ["Appendix", "freezing fog"]}));
+    assert_eq!(both.matches("freezing fog.").count(), 1, "{both}");
+    let day = ok(&mut agent, "find", json!({"text": "Day 41", "window": 60}));
+    assert!(day.contains("section: \"The crew moved the lower gauge inland") && day.contains("…\""), "{day}");
+    // window=0 is the plain result, and many headings share three windows.
+    assert!(!ok(&mut agent, "find", json!({"text": "Final correction", "window": 0})).contains("section:"));
+    let days = ok(&mut agent, "find", json!({"text": "Day", "window": 100}));
+    assert!((1..=4).contains(&days.matches("section: ").count()), "{days}");
+}
+
+#[test]
+fn a_scroll_that_stops_short_says_where_the_target_is() {
+    let mut agent = journal_agent();
+    let short = ok(&mut agent, "scroll", json!({"until": "Counted twice", "max_steps": 2}));
+    assert!(short.contains("Counted twice is still not visible: it is further down; scroll ref=@e"), "{short}");
+    assert!(!short.contains("changed visually"), "{short}");
+    let r = reference(&short, "scroll ref=");
+    ok(&mut agent, "scroll", json!({"ref": r}));
+    let there = ok(&mut agent, "scroll", json!({"until": "Counted twice"}));
+    assert!(there.contains("is visible (1 steps)"), "{there}");
+    let absent = ok(&mut agent, "scroll", json!({"until": "No such words", "max_steps": 1}));
+    assert!(absent.contains("it is not in the visible text of the page"), "{absent}");
+}
+
+#[test]
+fn a_snapshot_says_how_many_texts_it_shortened() {
+    let mut agent = journal_agent();
+    let snapshot = ok(&mut agent, "snapshot", json!({}));
+    let shortened = snapshot.matches("…\"").count();
+    assert!(shortened > 0 && snapshot.contains(&format!("{shortened} text(s) shortened (…)")), "{snapshot}");
+}
+
+#[test]
+fn a_long_table_is_read_with_all_its_rows() {
+    let rows: String = (1..=90).map(|i| format!("<tr><td>Row {i}</td><td>{i}</td></tr>")).collect();
+    let page = load_page(&format!("<!doctype html><main><h1>Rows</h1><table>{rows}</table></main>"));
+    let text = read::read(&page, &mut RefMap::default(), 0);
+    assert!(text.contains("| Row 61 | 61 |") && text.ends_with("| Row 90 | 90 |"), "{text}");
 }

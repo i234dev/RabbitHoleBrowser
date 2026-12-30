@@ -52,6 +52,8 @@ pub struct RenderCtx<'a> {
     pub viewport: Rect,
     /// Overlays that cover content: node → note.
     pub overlay_notes: &'a HashMap<NodeId, String>,
+    /// Texts the last [`render`] shortened.
+    pub clipped: usize,
 }
 
 /// A rendered line before joining.
@@ -229,6 +231,7 @@ impl Renderer<'_, '_> {
             Kind::Break => self.brk(),
             Kind::Text | Kind::Image => {
                 let t = leaf_text(a, self.detail.text_max, self.detail.urls);
+                if a.kind == Kind::Text && a.name.chars().count() > self.detail.text_max { self.ctx.clipped += 1; }
                 self.push(depth, t, a.rect, true);
             }
             Kind::Heading => {
@@ -470,6 +473,7 @@ fn top_sections(root: &Ax) -> Vec<&Ax> {
 
 /// Render `root` (or the subtree) at a detail level.
 pub fn render(root: &Ax, ctx: &mut RenderCtx, detail: &Detail, reorder: bool) -> Vec<String> {
+    ctx.clipped = 0;
     let mut r = Renderer { ctx, detail, out: Vec::new(), in_main: 0, in_secondary: 0, last_href: None };
     if reorder && root.kind == Kind::Group && root.role == "document" {
         let secs = top_sections(root);
