@@ -212,6 +212,12 @@ fn a_cookie_wall_that_offers_a_subscription_is_known_for_what_it_is() {
     let drawn = wall.replace("<button", "<button class=own").replace("<div", "<style>.own { visibility: hidden } .own::after { visibility: visible; content: 'Read for free' }</style><div");
     let mut page = load(&mut e, &format!("{}{drawn}", page!("dialog-press")));
     assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, once: true, ..Default::default() });
+    // Nor when those with a name are kept out of sight, and the ones to press have none.
+    let nameless = "<button class=its onclick='window.said=3' style='display:block;width:200px;height:38px'></button><style>.its::after { content: 'Read for free' }</style></div>";
+    let kept = wall.replace("<button", "<button hidden").replace("</div>", nameless);
+    let mut page = load(&mut e, &format!("{}{kept}", page!("dialog-press")));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, once: true, ..Default::default() });
+    assert_eq!(eval(&e, &mut page, "String(window.said) + document.cookie"), "undefined");
     // A word of it in small print does not make it one.
     let mut page = load(&mut e, &format!("{}{}", page!("dialog-press"), SHEET.replace("45%", "95%").replace("</p>", "</p><small>See our cookie policy</small>")));
     let done = e.remove_overlays(&mut page, false);
