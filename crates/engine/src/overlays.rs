@@ -315,14 +315,21 @@ fn talks_of_consent(page: &Page, root: NodeId) -> bool {
 /// Does it say of cookies, with a button that answers? (By what the button
 /// shows as well: what it is called can be a sentence, or offer a payment,
 /// and [`crate::consent::detect`] leaves both alone, as it is to press them.
-/// Nor does it matter that its text is hidden, with other words drawn over it.)
+/// Some keep those out of sight, and show others without a name, their words
+/// drawn: then the ones out of sight tell what it is.)
 fn asks_consent(page: &Page, root: NodeId) -> bool {
     use crate::consent::ButtonKind::{Accept, AcceptAll, Reject};
-    is_consent_text(&visible_text(page, root, TEXT)) && any_below(&page.doc, root, |n| {
-        is_button_like(&page.doc, n) && page.layout_rect_of(n).is_some_and(|r| r.w * r.h >= 1.0) && [accessible_name(&page.doc, n), visible_text(page, n, 200)].iter()
-            .flat_map(|name| [name.as_str(), name.split(':').next().unwrap_or("")])
-            .any(|name| matches!(classify_button(name), Some(Accept | AcceptAll | Reject)))
-    })
+    let shown = |n| page.layout_rect_of(n).is_some_and(|r| r.w * r.h >= 1.0);
+    let names = |n| [accessible_name(&page.doc, n), visible_text(page, n, 200)];
+    let button = |n| is_button_like(&page.doc, n);
+    is_consent_text(&visible_text(page, root, TEXT)) && {
+        let drawn = any_below(&page.doc, root, |n| button(n) && page.doc.tag(n) != Some("a") && shown(n) && names(n).iter().all(|t| t.trim().is_empty()));
+        any_below(&page.doc, root, |n| {
+            button(n) && (drawn || shown(n)) && names(n).iter()
+                .flat_map(|name| [name.as_str(), name.split(':').next().unwrap_or("")])
+                .any(|name| matches!(classify_button(name), Some(Accept | AcceptAll | Reject)))
+        })
+    }
 }
 
 /// A control whose name says that it closes what it is in.
