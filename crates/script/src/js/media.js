@@ -82,7 +82,7 @@
         pending: [], autoplaying: true, seekSerial: 0, seekTarget: 0, lastTimeupdate: 0, lastProgress: 0, waiting: false,
         loadeddata: false, played: [], playStart: null, sources: null, srcIdx: 0, deferred: false, width: 0, height: 0, status: null,
         lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, heldAt: null, waits: 0,
-        offer: false, inView: false, asked: false, userPaused: false, sought: 0, offerTimer: 0,
+        lent: false, lentAt: 0, lentSince: 0, clock: false, floor: 0, noneFree: false, tries: 0, retry: 0, reviving: false, watched: false, counted: false, seen: false, near: false, lastSeen: 0, shown: 0, dropped: 0, offer: false, inView: false, asked: false, userPaused: false, sought: 0, offerTimer: 0,
       };
       states.set(el, s);
       if (el.isConnected) watch(el);
@@ -149,7 +149,7 @@
     return performance.now() - s.heldAt < PICTURE_HOLD_MS;
   }
   function needsPolling(el, s) {
-    return s.id && (!s.paused || waitsForPicture(el, s) || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
+    return s.id && (!s.paused || s.reviving || waitsForPicture(el, s) || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
   }
   // Per-second statistics (RH_MEDIA_STATS, or debug.rabbithole.mediastats on
   // Android): what the poll loop costs. Off: the counters are never touched.
@@ -292,6 +292,7 @@
     s.status = stt;
     s.buffered = stt.buffered;
     s.seekable = stt.seekable;
+    if (stt.error && !s.error && stt.error[1] === NONE_FREE) { lend(el, s); return noneFree(el, s); }
     if (stt.error && !s.error) {
       if (s.readyState === HAVE_NOTHING) return sourceFailed(el, s, stt.error[0] === MEDIA_ERR_NETWORK ? MEDIA_ERR_SRC_NOT_SUPPORTED : stt.error[0], stt.error[1]);
       s.error = mediaError(stt.error[0], stt.error[1]);
@@ -317,11 +318,17 @@
       s.time = s.seekTarget;
       queue(el, () => { fire(el, 'timeupdate'); fire(el, 'seeked'); });
     }
-    if (!s.seeking) s.time = stt.time;
+    if (s.reviving && !revived(el, s, stt)) { if (!s.seeking) s.time = lentPosition(el, s); return; }
+    if (!s.seeking) s.time = s.paused ? stt.time : noBack(s, stt.time);
     const hold = s.seeking || awaitsFirstPicture(el, s, stt);
     setReady(el, s, hold ? Math.min(stt.ready, HAVE_METADATA) || HAVE_METADATA : stt.ready);
+    if (s.ms && !s.counted && stt.hasVideo && s.readyState >= HAVE_METADATA) {
+      s.counted = true;
+      if (!roomFor(el)) { lend(el, s); return noneFree(el, s); }
+    }
     // Network state.
     const now = performance.now();
+    if (s.tries && stt.ready >= HAVE_METADATA) s.tries = 0;
     if (s.networkState === NETWORK_LOADING) {
       if (now - s.lastProgress > 350) { s.lastProgress = now; fireQueued(el, 'progress'); }
       if (stt.idle) { s.networkState = NETWORK_IDLE; s.idleSent = true; queue(el, () => { fire(el, 'progress'); fire(el, 'suspend'); }); }
@@ -383,6 +390,9 @@
     s.fallbackSources = [];
     s.currentSource = null;
     if (s.id) { N.mediaDestroy(s.id); s.id = 0; }
+    s.lent = s.noneFree = s.reviving = s.clock = false;
+    s.floor = s.shown = s.dropped = 0;
+    s.counted = false;
     if (s.ms) { detachSource(s.ms); s.ms = null; }
     active.delete(el);
     N.mediaForgetPicture(el);
@@ -397,6 +407,133 @@
     s.id = 0;
     active.delete(el);
   }
+
+  // ------------------------------------------------- few decoders for many
+  // A phone decodes few videos at once, and each player has a decoder. A video
+  // out of sight lends its own to one that needs it: first those that are
+  // paused, then those that play without sound, the one seen longest ago
+  // before the others. Never one that is on the screen, heard, or drawn by the
+  // page. For the page nothing changes: it keeps its state and picture, and
+  // its time goes on. It has a player again before it is seen (`NEAR`), and
+  // when it is played or heard. One that finds none waits, which is no error,
+  // with our play button on it, and tries again.
+  const NEAR = '200px';
+  const NONE_FREE = 'no video decoder is free';
+  const lentPlaying = new Set();
+  let lentTimer = 0;
+  const isSilent = (el, s) => !s.webAudio && (isMuted(el, s) || s.volume === 0 || !!s.status && !s.status.hasAudio);
+  const isHeard = (el, s) => !s.paused && !isSilent(el, s);
+  function lends(el, s) {
+    if (s.starting || s.seeking || s.reviving || s.watched || s.readyState < HAVE_METADATA) return false;
+    const full = el.ownerDocument.fullscreenElement;
+    if (full && (full === el || full.contains(el))) return false;
+    return s.paused || s.readyState >= HAVE_FUTURE_DATA && s.rate > 0 && isSilent(el, s);
+  }
+  // Where a video without a player of its own stands.
+  function lentPosition(el, s) {
+    if (!s.clock) return s.lentAt;
+    let t = s.lentAt + (performance.now() - s.lentSince) / 1000 * Math.max(s.rate, 0);
+    const d = s.ms ? s.ms[MSS].duration : s.duration;
+    if (s.ms && s.ms[MSS].readyState !== 'ended') {
+      const at = s.ms[MSS].info().buffered.find((r) => r[0] <= s.lentAt + 0.1 && r[1] >= s.lentAt);
+      t = Math.min(t, at ? at[1] : s.lentAt);
+    } else if (Number.isFinite(d) && d > 0 && t >= d) t = hasAttr(el, 'loop') ? t % d : d;
+    return t;
+  }
+  function lentFrom(s, t, runs) {
+    s.lentAt = s.time = t;
+    s.lentSince = performance.now();
+    s.clock = runs;
+  }
+  function lentTick() {
+    lentTimer = 0;
+    for (const el of lentPlaying) {
+      const s = st(el);
+      if (!s.lent || s.paused || !s.clock) { lentPlaying.delete(el); continue; }
+      const before = s.time, t = s.time = lentPosition(el, s), d = s.ms ? s.ms[MSS].duration : s.duration;
+      if (t < before) queue(el, () => { fire(el, 'seeking'); fire(el, 'timeupdate'); fire(el, 'seeked'); });
+      else if (t > before) fireQueued(el, 'timeupdate');
+      if (t >= d && !hasAttr(el, 'loop')) { lentFrom(s, d, false); reachedEnd(el, s); }
+    }
+    if (lentPlaying.size) lentTimer = setTimeout(lentTick, 250);
+  }
+  function lend(el, s) {
+    if (!s.reviving) {
+      const t = N.mediaTime(s.id);
+      lentFrom(s, typeof t === 'number' && !Number.isNaN(t) ? t : s.time, !s.paused && s.readyState >= HAVE_FUTURE_DATA);
+    }
+    if (s.status && s.status.hasVideo) { const [shown, dropped] = N.mediaVideoStats(s.id); s.shown += shown; s.dropped += dropped; }
+    N.mediaDestroy(s.id);
+    s.id = 0;
+    s.lent = true;
+    s.noneFree = s.reviving = s.parked = false;
+    active.delete(el);
+    if (s.clock) { lentPlaying.add(el); if (!lentTimer) lentTimer = setTimeout(lentTick, 250); }
+    debug(`video lends its decoder at ${s.lentAt}`);
+  }
+  // Is a decoder free, or can one be had for `el`? What is near the screen
+  // lends only to what is on it.
+  function roomFor(el) {
+    const limit = localName(el) === 'video' ? N.mediaVideoLimit() : 0;
+    if (!limit) return true;
+    const own = st(el), first = own.seen || own.watched || isHeard(el, own), some = first || own.near;
+    let held = 0, best = null, most = null;
+    for (const v of active) {
+      const s = st(v);
+      // (One fed by a MediaSource asks for its decoder when it has a track.)
+      if (v === el || localName(v) !== 'video' || !s.id || s.ms && s.readyState < HAVE_METADATA) continue;
+      held++;
+      if (s.seen || s.near && !first || !s.paused && !some || !lends(v, s)) continue;
+      const rank = [s.near ? 1 : 0, s.paused ? 0 : 1, s.lastSeen];
+      if (!best || (rank[0] - most[0] || rank[1] - most[1] || rank[2] - most[2]) < 0) { best = v; most = rank; }
+    }
+    if (held < limit) return true;
+    if (best) lend(best, st(best));
+    return !!best;
+  }
+  function revive(el, s) {
+    if (!s.lent || !el.isConnected && s.paused && s.readyState > HAVE_NOTHING) return;
+    if (N.mediaPageHidden() && !isHeard(el, s)) return;
+    if (!roomFor(el)) return noneFree(el, s);
+    lentFrom(s, lentPosition(el, s), s.clock);
+    s.lent = s.noneFree = false;
+    const id = s.ms ? N.mediaCreate('', s.ms[MSS].id) : N.mediaCreate(s.currentSrc, null, localName(el), el.getAttribute('crossorigin'));
+    if (typeof id === 'string') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, id);
+    s.id = id;
+    s.reviving = s.readyState > HAVE_NOTHING;
+    s.seekSerial = -1;
+    s.pictures = false;
+    s.heldAt = null;
+    s.waits = 0;
+    begin(el, s, s.lentAt);
+  }
+  // The new player of a video that had lent its own is as far as the old one.
+  function revived(el, s, stt) {
+    if (!stt.ended && (stt.seeking || stt.ready < s.readyState || awaitsFirstPicture(el, s, stt))) return false;
+    s.reviving = s.clock = false;
+    // (It was a moment behind; the page's clock does not go back.)
+    s.floor = s.paused || s.seeking ? 0 : s.time;
+    if (!s.seeking) s.seekSerial = stt.seekSerial;
+    debug(`video has a decoder again after ${Math.round(performance.now() - s.lentSince)} ms`);
+    return true;
+  }
+  const noBack = (s, t) => { if (s.floor && t < s.floor && t > s.floor - 1) return s.floor; s.floor = 0; return t; };
+  function noneFree(el, s) {
+    s.noneFree = true;
+    s.starting = false;
+    s.tries = Math.min(s.tries + 1, 6);
+    // (On the screen it stands still, and says so.)
+    if (s.seen && s.clock) lentFrom(s, lentPosition(el, s), false);
+    if (!hasAttr(el, 'controls')) blockedVideos.add(el);
+    syncUi(el, s);
+    if (!s.retry) s.retry = setTimeout(() => { s.retry = 0; if (s.seen || s.near || isHeard(el, s) || s.readyState === HAVE_NOTHING) revive(el, s); }, 500 * s.tries);
+  }
+  // The page takes the pictures itself: as good as seen.
+  N.mediaWatched = function (el) {
+    const s = st(el);
+    s.watched = true;
+    if (s.lent) revive(el, s);
+  };
 
   // Back in use after its player was released: load again where it stopped.
   function reloadReleased(el, s) {
@@ -571,6 +708,7 @@
         return;
       }
       s.preloadNone = false;
+      if (!roomFor(el)) { s.lent = true; lentFrom(s, 0, false); return noneFree(el, s); }
       const id = N.mediaCreate(url, null, localName(el), el.getAttribute('crossorigin'));
       if (typeof id === 'string') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, id);
       s.id = id;
@@ -615,6 +753,14 @@
     const d = s.ms ? s.ms[MSS].duration : s.duration;
     if (Number.isFinite(d) && t > d) t = d;
     if (t < 0) t = 0;
+    if (s.lent) {
+      lentFrom(s, t, s.clock);
+      s.ended = false;
+      queue(el, () => { fire(el, 'seeking'); fire(el, 'timeupdate'); fire(el, 'seeked'); });
+      return;
+    }
+    if (s.reviving) lentFrom(s, t, false);
+    s.floor = 0;
     recordPlayed(s);
     s.seeking = true;
     s.ended = false;
@@ -659,14 +805,41 @@
   let pressAt = -Infinity;
   for (const type of ['pointerdown', 'pointerup', 'click', 'keydown']) g.addEventListener(type, (e) => { if (e.isTrusted) pressAt = performance.now(); }, true);
   const inViewOf = g.IntersectionObserver && new g.IntersectionObserver((list) => {
-    for (const { target, isIntersecting } of list) {
-      const s = st(target);
-      s.inView = isIntersecting;
-      if (isIntersecting) offerSoon(target, s); else withdraw(target, s);
+    for (const { target, isIntersecting, intersectionRatio } of list) {
+      const s = st(target), inView = isIntersecting && intersectionRatio >= 0.5;
+      if (s.seen !== isIntersecting) { s.lastSeen = performance.now(); s.seen = isIntersecting; if (isIntersecting) revive(target, s); }
+      if (s.inView === inView) continue;
+      s.inView = inView;
+      if (inView) offerSoon(target, s); else withdraw(target, s);
     }
-  }, { threshold: 0.5 });
+    giveBack();
+  }, { threshold: [0, 0.5] });
+  const nearNow = new Set();
+  const nearOf = inViewOf && N.mediaVideoLimit() ? new g.IntersectionObserver((list) => {
+    for (const { target, isIntersecting } of list) {
+      st(target).near = isIntersecting;
+      if (isIntersecting) nearNow.add(target); else nearNow.delete(target);
+    }
+    giveBack();
+  }, { rootMargin: NEAR }) : null;
+  // What went out of view leaves room. (Those on the screen come first.)
+  function giveBack() {
+    const lent = Array.from(nearNow).filter((v) => st(v).lent);
+    for (const seen of [true, false]) for (const v of lent) if (st(v).seen === seen) revive(v, st(v));
+  }
+  // A page nobody sees leaves its decoders to the others.
+  g.document.addEventListener('visibilitychange', () => {
+    if (!N.mediaVideoLimit()) return;
+    if (N.mediaPageHidden()) { for (const v of [...active]) if (localName(v) === 'video' && st(v).id && lends(v, st(v))) lend(v, st(v)); }
+    else giveBack();
+  });
   const observe = inViewOf && inViewOf.observe.bind(inViewOf), unobserve = inViewOf && inViewOf.unobserve.bind(inViewOf);
-  function watch(el) { if (observe && localName(el) === 'video') observe(el); }
+  const observeNear = nearOf && nearOf.observe.bind(nearOf), unobserveNear = nearOf && nearOf.unobserve.bind(nearOf);
+  function watch(el) {
+    if (!observe || localName(el) !== 'video') return;
+    observe(el);
+    if (observeNear) observeNear(el);
+  }
   function withdraw(el, s) {
     if (s.offerTimer) { clearTimeout(s.offerTimer); s.offerTimer = 0; }
     if (s.offer) { s.offer = false; syncUi(el, s); }
@@ -719,8 +892,9 @@
   acc(ME, 'duration', function () { const s = st(this); if (s.readyState === HAVE_NOTHING) return NaN; return s.ms ? s.ms[MSS].duration : s.duration; });
   acc(ME, 'currentTime', function () {
     const s = st(this);
+    if ((s.lent || s.reviving) && !s.seeking && s.readyState > HAVE_NOTHING) return s.time = lentPosition(this, s);
     if (s.seeking || !s.id) return s.readyState === HAVE_NOTHING ? s.defaultStart : s.time;
-    if (!s.paused && !s.ended) { const t = N.mediaTime(s.id); if (typeof t === 'number' && !Number.isNaN(t)) s.time = t; }
+    if (!s.paused && !s.ended) { const t = N.mediaTime(s.id); if (typeof t === 'number' && !Number.isNaN(t)) s.time = noBack(s, t); }
     return s.time;
   }, function (v) { const s = st(this); if (s.paused) s.sought++; seek(this, s, +v); });
   acc(ME, 'volume', function () { return st(this).volume; }, function (v) {
@@ -731,6 +905,7 @@
     if (s.volume === v) return;
     s.volume = v;
     if (s.id) N.mediaVolume(s.id, v, isMuted(this, s) ? 1 : 0);
+    else if (s.lent && isHeard(this, s)) revive(this, s);
     fireQueued(this, 'volumechange');
     wake();
   });
@@ -740,6 +915,7 @@
     if (isMuted(this, s) === v) { s.muted = v; return; }
     s.muted = v;
     if (s.id) N.mediaVolume(s.id, s.volume, v ? 1 : 0);
+    else if (s.lent && isHeard(this, s)) revive(this, s);
     fireQueued(this, 'volumechange');
     wake();
   });
@@ -750,6 +926,7 @@
     if (v !== 0 && (Math.abs(v) < 0.0625 || Math.abs(v) > 16)) throw domError(`The provided playback rate (${v}) is not in the supported playback range.`, 'NotSupportedError');
     const s = st(this);
     if (s.rate === v) return;
+    if (s.lent || s.reviving) lentFrom(s, lentPosition(this, s), s.clock);
     s.rate = v;
     if (s.id) N.mediaRate(s.id, v > 0 ? v : 1);
     fireQueued(this, 'ratechange');
@@ -810,6 +987,7 @@
     s.sought = 0;
     withdraw(el, s);
     const p = new Promise((resolve, reject) => s.pending.push({ resolve, reject }));
+    if (s.lent) revive(el, s);
     if (s.released) reloadReleased(el, s);
     else if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
     else if (s.preloadNone && !s.id) { s.forceLoad = true; const url = s.currentSrc; s.networkState = NETWORK_LOADING; startFetch(el, s, url, null); }
@@ -837,7 +1015,10 @@
     s.autoStarted = false;
     s.parked = false;
     if (!s.paused) {
-      if (s.id) { N.mediaPause(s.id); const t = N.mediaTime(s.id); if (typeof t === 'number') s.time = t; }
+      if (s.lent || s.reviving) {
+        lentFrom(s, lentPosition(el, s), false);
+        if (s.id) { N.mediaPause(s.id); if (!s.seeking) N.mediaSeek(s.id, s.time); }
+      } else if (s.id) { N.mediaPause(s.id); const t = N.mediaTime(s.id); if (typeof t === 'number') s.time = t; }
       recordPlayed(s);
       s.paused = true;
       s.userPaused = performance.now() - pressAt < PRESS_MS;
@@ -852,14 +1033,17 @@
     const V = g.HTMLVideoElement;
     acc(V, 'videoWidth', function () { const s = st(this); return s.readyState >= HAVE_METADATA ? s.width : 0; });
     acc(V, 'videoHeight', function () { const s = st(this); return s.readyState >= HAVE_METADATA ? s.height : 0; });
+    const onFrame = V.prototype.requestVideoFrameCallback;
+    if (onFrame) method(V, 'requestVideoFrameCallback', function (cb) { const id = onFrame.call(this, cb); N.mediaWatched(this); return id; });
     method(V, 'getVideoPlaybackQuality', function () {
       const s = st(this);
       // Pictures the player put on screen and skipped as late (not an estimate
       // from the clock: it follows what the decoder and renderer really did).
       if (s.id && s.status && s.status.hasVideo) {
-        const [shown, dropped] = N.mediaVideoStats(s.id);
+        const now = N.mediaVideoStats(s.id), shown = s.shown + now[0], dropped = s.dropped + now[1];
         return { creationTime: performance.now(), droppedVideoFrames: dropped, totalVideoFrames: shown + dropped, corruptedVideoFrames: 0 };
       }
+      if (s.lent && s.shown) return { creationTime: performance.now(), droppedVideoFrames: s.dropped, totalVideoFrames: s.shown + s.dropped, corruptedVideoFrames: 0 };
       const frames = Math.floor((s.time || 0) * 30);
       return { creationTime: performance.now(), droppedVideoFrames: 0, totalVideoFrames: frames, corruptedVideoFrames: 0 };
     });
@@ -898,7 +1082,7 @@
     } else if (what === 'removed') {
       queueMicrotask(() => {
         if (el.isConnected) return;
-        if (unobserve && localName(el) === 'video') { unobserve(el); s.inView = false; withdraw(el, s); }
+        if (unobserve && localName(el) === 'video') { unobserve(el); if (unobserveNear) unobserveNear(el); nearNow.delete(el); s.inView = s.seen = s.near = false; withdraw(el, s); }
         if (!s.paused) el.pause();
         // A detached element keeps its player, and with it a platform
         // decoder (a scarce resource on phones), until it is collected, which
@@ -1283,7 +1467,7 @@
     // stays and the app shows that the tap was received.
     if (s.starting && (s.pictures || s.error || s.paused || performance.now() - s.startingAt > START_LIMIT_MS)) s.starting = false;
     const starting = localName(el) === 'video' && !!s.starting;
-    const blocked = localName(el) === 'video' && (starting || s.offer && s.paused || (!!s.blockedPlay && s.paused && !s.userGranted));
+    const blocked = localName(el) === 'video' && (starting || s.lent && s.noneFree || s.offer && s.paused || (!!s.blockedPlay && s.paused && !s.userGranted));
     const key = controls ? `${paused}|${Math.floor(t)}|${d}|${muted}|${vol}|${Math.floor(bend)}|${blocked}|${starting}` : `${paused}|${blocked}|${starting}`;
     if (key === s.uiKey) return;
     s.uiKey = key;
@@ -1308,7 +1492,8 @@
     if (!e.isTrusted) return;
     for (const v of blockedVideos) {
       const s = st(v);
-      if (!s.paused || !(s.offer || s.blockedPlay && !s.userGranted)) { blockedVideos.delete(v); continue; }
+      const stuck = s.lent && s.noneFree;
+      if (!stuck && (!s.paused || !(s.offer || s.blockedPlay && !s.userGranted))) { blockedVideos.delete(v); continue; }
       // (Taken out for a while, as lists do: it is as it was when it is back.)
       if (!v.isConnected) continue;
       if (v.hasAttribute('controls')) continue;

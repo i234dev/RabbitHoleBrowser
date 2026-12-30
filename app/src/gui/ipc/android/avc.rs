@@ -158,24 +158,24 @@ impl AvcBroker {
         if decoder == 0 || decoders.contains_key(&decoder) {
             return false;
         }
-        let refuse = |why: &str| {
+        let refuse = |why: &str, busy: bool| {
             note!("isolation avc decoder={decoder} tab={tab} refused: {why}");
-            self.send(AvcReply::Opened { decoder, ok: false });
+            self.send(AvcReply::Opened { decoder, ok: false, busy });
             true
         };
         // A tab that just left, or a player without a tab: no decoder.
         if self.closed.load(Ordering::SeqCst) || !tab_alive(tab, epoch) {
-            return refuse("no such tab");
+            return refuse("no such tab", false);
         }
         let Some(area) = self.platform.size(&config).filter(|&(w, h)| picture_len(w, h).is_some()).map(|(w, h)| u64::from(w) * u64::from(h)) else {
-            return refuse("unreadable or oversized configuration");
+            return refuse("unreadable or oversized configuration", false);
         };
         let used: u64 = decoders.values().map(|s| s.area).sum();
         if decoders.len() >= MAX_PROCESS_DECODERS || used + area > MAX_PROCESS_AREA {
-            return refuse("process budget");
+            return refuse("process budget", true);
         }
         let Some(live) = LiveGuard::reserve() else {
-            return refuse("browser budget");
+            return refuse("browser budget", true);
         };
         let (jobs, rx) = sync_channel(MAX_QUEUED);
         let (platform, out, running) = (self.platform.clone(), self.out.clone(), self.running.clone());
@@ -187,7 +187,7 @@ impl AvcBroker {
         });
         if spawned.is_err() {
             self.running.fetch_sub(1, Ordering::SeqCst);
-            return refuse("no thread");
+            return refuse("no thread", true);
         }
         decoders.insert(decoder, Slot { tab, epoch, area, jobs });
         true
@@ -235,7 +235,7 @@ fn decoder_thread(platform: &dyn AvcPlatform, out: &Sender<Option<Vec<u8>>>, dec
         let _ = out.send(Some(to_bytes(&ToRenderer::Avc(reply))));
     };
     let mut backend = platform.open(config);
-    send(AvcReply::Opened { decoder, ok: backend.is_some() });
+    send(AvcReply::Opened { decoder, ok: backend.is_some(), busy: false });
     let mut held: VecDeque<AvcPicture> = VecDeque::new();
     while let Ok(job) = rx.recv() {
         let seq = match job {
@@ -292,6 +292,7 @@ mod platform {
     const _: () = assert!(android_avc::MAX_AREA == super::super::protocol::avc::MAX_AREA);
     const _: () = assert!(android_avc::MAX_CONFIG == super::super::protocol::avc::MAX_CONFIG);
     const _: () = assert!(android_avc::MAX_UNIT == super::super::protocol::avc::MAX_UNIT);
+    const _: () = assert!(android_avc::MAX_STREAMS == super::MAX_PROCESS_DECODERS);
     const _: () = assert!(android_avc::MAX_PICTURES == super::super::protocol::avc::MAX_PICTURES);
 
     pub(crate) struct Platform;
@@ -432,7 +433,10 @@ mod client {
             loop {
                 match decoder.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(AvcReply::Opened { ok: true, .. }) => return Some(decoder),
-                    Ok(AvcReply::Opened { ok: false, .. }) => return None,
+                    Ok(AvcReply::Opened { ok: false, busy, .. }) => {
+                        if busy { android_avc::set_busy(); }
+                        return None;
+                    }
                     Ok(AvcReply::Pictures { .. }) => continue,
                     Err(_) => return None,
                 }
@@ -610,7 +614,7 @@ mod tests {
         fn open(&self, tab: u64, decoder: u32, config: Vec<u8>) -> bool {
             assert!(self.broker.handle(AvcRequest::Open { tab, epoch: 1, decoder, config }, |t, _| t != 99));
             match self.reply() {
-                AvcReply::Opened { decoder: d, ok } => {
+                AvcReply::Opened { decoder: d, ok, .. } => {
                     assert_eq!(d, decoder);
                     ok
                 }
@@ -708,7 +712,9 @@ mod tests {
         // Per process: at most MAX_PROCESS_DECODERS, and the pixel area.
         assert!(rig.open(1, 10, size(3840, 2160)));
         assert!(rig.open(1, 11, size(3840, 2160)));
-        assert!(!rig.open(1, 12, size(1920, 1080)), "area budget");
+        // (That one can be had later, unlike those above.)
+        assert!(rig.broker.handle(AvcRequest::Open { tab: 1, epoch: 1, decoder: 12, config: size(1920, 1080) }, |_, _| true));
+        assert_eq!(rig.reply(), AvcReply::Opened { decoder: 12, ok: false, busy: true }, "area budget");
         rig.broker.close_tab(1, 1);
         rig.wait_until(|| LIVE.load(Ordering::SeqCst) == 0);
         for d in 0..MAX_PROCESS_DECODERS as u32 {

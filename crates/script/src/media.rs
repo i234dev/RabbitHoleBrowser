@@ -235,6 +235,20 @@ fn media_autoplay_allowed(_realm: &mut Realm, _this: Value, _args: &[Value]) -> 
     Ok(Value::Bool(AUTOPLAY_ALLOWED.with(|a| a.get()) || std::env::var("RH_AUTOPLAY").is_ok_and(|v| v == "1")))
 }
 
+rabbithole_tls::thread_local! {
+    static STREAM_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: as many videos can have a decoder at once.
+pub fn set_video_stream_limit(limit: Option<usize>) {
+    STREAM_LIMIT.set(limit);
+}
+
+/// `mediaVideoLimit()`: how many videos can have a decoder at once (0: no limit).
+fn media_video_limit(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(STREAM_LIMIT.get().or_else(rabbithole_media::video::stream_limit).unwrap_or(0) as f64))
+}
+
 /// The embedder tells the script thread whether its tab is visible. Muted
 /// autoplay video is not decoded while the tab is hidden.
 pub fn set_page_hidden(hidden: bool) {
@@ -988,6 +1002,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaDebug", 1, media_debug);
     realm.define_method(o, "mediaPageHidden", 0, media_page_hidden);
     realm.define_method(o, "mediaButtonHit", 3, media_button_hit);
+    realm.define_method(o, "mediaVideoLimit", 0, media_video_limit);
     realm.define_method(o, "mediaButtonDrawn", 1, media_button_drawn);
     realm.define_method(o, "mediaAutoplayAllowed", 0, media_autoplay_allowed);
     realm.define_method(o, "mediaStatsOn", 0, media_stats_on);

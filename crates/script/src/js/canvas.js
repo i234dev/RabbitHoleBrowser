@@ -1014,7 +1014,10 @@
       if (s?.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError');
     }
     // (A video has a current frame from HAVE_CURRENT_DATA on.)
-    if (isA(image, HTMLVideoElement) && image.readyState < 2) return null;
+    if (isA(image, HTMLVideoElement)) {
+      if (N.mediaWatched) N.mediaWatched(image);
+      if (image.readyState < 2) return null;
+    }
     const info = N.canvasSourceInfo(image, true);
     if (typeof info === 'object') {
       if (info) return info;
@@ -1274,6 +1277,7 @@
       // The pixels and their origin are taken during this call.
       const take = (from) => {
         if (isA(from, HTMLCanvasElement)) surfaceOf(from);
+        if (isA(from, HTMLVideoElement) && N.mediaWatched) N.mediaWatched(from);
         const bm = newBitmap();
         const answer = isA(from, HTMLVideoElement) && from.readyState < 2 ? null
           : N.canvasBitmapNew(bm, from, crop || null, rw ?? null, rh ?? null, orientation === 'flipY', quality !== 'pixelated', premultiply === 'premultiply');

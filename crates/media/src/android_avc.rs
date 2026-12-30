@@ -276,6 +276,23 @@ pub fn use_remote_decoder(available: bool, open: OpenRemote) {
     let _ = REMOTE.set(Remote { available, open });
 }
 
+/// Decoders the browser runs for one renderer at a time.
+pub const MAX_STREAMS: usize = 4;
+
+rabbithole_tls::thread_local! {
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The decoder this thread asked for was refused only because all are in use.
+pub fn set_busy() {
+    BUSY.with(|b| b.set(true));
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn take_busy() -> bool {
+    BUSY.with(|b| b.replace(false))
+}
+
 /// The browser's capability, when this process uses the browser's decoder.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn capability() -> Option<bool> {
