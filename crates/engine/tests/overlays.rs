@@ -196,6 +196,38 @@ fn a_cookie_dialog_is_hidden_and_not_answered() {
     assert_eq!(eval(&e, &mut page, "String(window.said) + document.cookie"), "undefined");
 }
 
+/// What is over the page scrolls: it is not the page that does.
+#[test]
+fn a_notice_with_a_scroller_of_its_own_is_not_the_page() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("notice-scrolls"));
+    assert!(!reachable(&page) && page.viewport_scroll_end().1 < 1.0);
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, freed: true, ..Default::default() });
+    assert!(reachable(&page) && page.viewport_scroll_end().1 > 500.0 && !locked(&e, &page));
+    e.show_overlays(&mut page).unwrap();
+    assert!(!reachable(&page) && page.viewport_scroll_end().1 < 1.0);
+}
+
+/// The user asks: a cookie notice goes however little room it takes, and not
+/// what it is a small part of, nor when the user opened it.
+#[test]
+fn a_cookie_notice_goes_whatever_its_size() {
+    let ask = "<p>We use cookies. Do you consent?</p><button>Accept all</button><button>Reject all</button><button>Close</button>";
+    for place in ["top:0;height:50%", "bottom:0;height:20%", "top:0;height:15%"] {
+        let mut e = engine();
+        let mut page = load(&mut e, &format!("{}<div id=n style='position:fixed;left:0;right:0;{place};background:#fff;z-index:9'>{ask}</div>", page!("dialog-press")));
+        assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, ..Default::default() }, "{place}");
+    }
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}<header id=h style='position:fixed;left:0;right:0;top:0;height:24%;background:#fff;z-index:9'><h1>The forum</h1><div id=cookie-banner style='height:40px;overflow:hidden'>{ask}</div></header>", page!("dialog-press")));
+    e.remove_overlays(&mut page, false);
+    let h = page.doc.element_by_id("h").unwrap();
+    assert!(page.layout_rect_of(h).is_some_and(|r| r.h > 0.0));
+    let mut page = load(&mut e, &format!("{}<div id=n style='display:none;position:fixed;inset:0;background:#fff;z-index:9'>{ask}</div><script>document.getElementById('open').addEventListener('click', () => document.getElementById('n').style.display = 'block')</script>", page!("dialog-press")));
+    e.click_at(&mut page, 20.0, 20.0, M);
+    untouched(&e, &mut page, Some(Left::Opened), "cookie settings the user opened");
+}
+
 const SHEET: &str = "<div id=sheet style='position:fixed;left:0;right:0;bottom:0;height:45%;background:#fff;z-index:9'><p>Get the app to go on</p><button>Open the app</button></div>";
 
 #[test]

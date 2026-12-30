@@ -334,11 +334,13 @@ struct Look {
     is_page: HashMap<NodeId, bool>,
     /// Something that takes room over the page is there with reason.
     kept: bool,
+    /// The cookie dialog, when the user asks: it goes whatever room it takes.
+    consent: Option<NodeId>,
 }
 
 impl Look {
     fn new(by: By) -> Look {
-        Look { by, text: None, is_page: HashMap::new(), kept: false }
+        Look { by, text: None, is_page: HashMap::new(), kept: false, consent: None }
     }
 
     fn text(&mut self, page: &Page) -> usize {
@@ -404,7 +406,11 @@ impl Look {
         let low_sheet = only_bars && (dimmed > 0 || lock.styles && !lock.already && !before);
         let mut chosen = Vec::new();
         for (layer, bar) in layers.iter().zip(&bars).filter(|(l, _)| !l.backdrop) {
-            let back = page.was_taken_away(layer.root);
+            // (Not a header with a word about cookies in it.)
+            let consent = self.consent.is_some_and(|c| contains(&page.doc, c, layer.root) || contains(&page.doc, layer.root, c) && fills(page, c, layer.root))
+                && !(bar.is_some() && any_below(&page.doc, layer.root, |n| matches!(page.doc.tag(n), Some("header" | "nav")) || page.doc.attr(n, "role") == Some("banner")));
+            let known = page.was_taken_away(layer.root);
+            let back = known || consent;
             if by == By::Again && !back {
                 self.kept |= bar.is_none();
                 continue;
@@ -420,7 +426,7 @@ impl Look {
             let opened = page.overlays_are_current() && page.overlays.opened.iter().any(|&o| {
                 layers.iter().filter(|l| l.backdrop || l.root == layer.root).any(|l| contains(&page.doc, l.root, o) || contains(&page.doc, o, l.root))
             });
-            if !back && opened && (by == By::Site || any_below(&page.doc, layer.root, |n| closes(page, n))) { return Err(Left::Opened); }
+            if !known && opened && (by == By::Site || any_below(&page.doc, layer.root, |n| closes(page, n))) { return Err(Left::Opened); }
             let enough = if by == By::Site { PLAIN } else { ENOUGH };
             let plain = by != By::Site || back || !may_be_of_use(page, layer.root) && (lock.styles || modal == Some(layer.root) || page.viewport_scroll_end().1 >= 1.0);
             if !plain || is_needed(page, layer.root) || !back && self.score(page, layer, dimmed, lock) < enough {
@@ -482,12 +488,14 @@ fn bar(page: &Page, n: NodeId) -> Option<bool> {
 }
 
 /// Does a list of the page's own scroll in the middle of the viewport, under
-/// whatever is over it? Then the page is not meant to.
-fn has_own_scroller(page: &Page) -> bool {
+/// whatever is over it? Then the page is not meant to. (What is over it often
+/// scrolls as well, and says nothing of the page.)
+fn has_own_scroller(page: &Page, look: &mut Look) -> bool {
     let (w, h) = (page.viewport.width, page.viewport.height);
     page.nodes_at_viewport(w / 2.0, h / 2.0).into_iter().any(|hit| ancestors(&page.doc, hit).any(|n| {
         !html_or_body(&page.doc, n) && page.styles.get(n).is_some_and(|s| matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll))
             && page.layout_rect_of(n).is_some_and(|r| r.w * r.h >= w * h * 0.6)
+            && look.layer_of(page, n).is_none()
     }))
 }
 
@@ -570,18 +578,19 @@ impl Engine {
         if !by.user() && !gone && !unlock && !ignore && look.layers(page).iter().all(|l| bar(page, l.root).is_some()) { return done; }
         // A box of the page scrolls in its place, and not now. (That it did
         // before is what tells a lock from a design.)
-        let inner = if page.viewport_scroll_end().1 < 1.0 && !has_own_scroller(page) { locked_scroller(page, &mut look) } else { None };
+        let inner = if page.viewport_scroll_end().1 < 1.0 && !has_own_scroller(page, &mut look) { locked_scroller(page, &mut look) } else { None };
         let held = inner.is_some_and(|n| page.scrolled_before(n) || self.element_scroll(page, n).is_some_and(|s| s.0 .1 > 0.0));
-        let (freeing, styles, needs_overlay) = if inner.is_some() { (Vec::new(), held, true) } else { self.free_page(page, &mut done) };
+        let (freeing, styles, needs_overlay) = if inner.is_some() { (Vec::new(), held, true) } else { self.free_page(page, &mut done, &mut look) };
         let roots: Vec<NodeId> = [Some(Document::ROOT), page.doc.html_element(), page.doc.body()].into_iter().flatten().collect();
         // (A page can stop the finger and the wheel instead. So does one with
         // a map or a carousel: alone it says nothing.)
-        let stops = page.script.host.as_ref().is_some_and(|h| h.root_stops_scroll(&roots)) && (page.viewport_scroll_end().1 >= 1.0 || has_own_scroller(page));
+        let stops = page.script.host.as_ref().is_some_and(|h| h.root_stops_scroll(&roots)) && (page.viewport_scroll_end().1 >= 1.0 || has_own_scroller(page, &mut look));
         // (Nor does it when nobody asked.)
         let lock = Lock { styles, any: styles || by != By::Site && (already || stops), already };
         let find_consent = |page: &Page| crate::consent::detect(page).map(|d| d.frames.first().copied().unwrap_or(d.root));
         let part_of = |page: &Page, n: NodeId, c: NodeId| contains(&page.doc, n, c) || contains(&page.doc, c, n);
         let mut consent = if by.user() { find_consent(page) } else { None };
+        look.consent = consent;
         let mut hidden: Vec<NodeId> = Vec::new();
         let mut back = false;
         let known_before = page.overlays_state().known.clone();
@@ -663,14 +672,14 @@ impl Engine {
     /// Is the page kept from scrolling? With the marks that let it, when it
     /// takes more than not listening to its `overflow`; and whether that says
     /// something only together with an overlay.
-    fn free_page(&self, page: &mut Page, done: &mut Removed) -> (Vec<(NodeId, Option<BrowserMark>)>, bool, bool) {
+    fn free_page(&self, page: &mut Page, done: &mut Removed, look: &mut Look) -> (Vec<(NodeId, Option<BrowserMark>)>, bool, bool) {
         let scrolls = |page: &Page| page.viewport_scroll_end().1 >= 1.0;
         let clipped = self.declared_scroll_lock(page).1;
         let roots: Vec<(NodeId, Option<BrowserMark>)> = [page.doc.html_element(), page.doc.body()].into_iter().flatten()
             .map(|n| (n, page.doc.browser_mark(n))).filter(|(_, mark)| *mark != Some(BrowserMark::Free)).collect();
         let fixed = roots.iter().map(|r| r.0).find(|&n| page.styles.get(n).is_some_and(|s| s.position == Position::Fixed));
         if fixed.is_none() && (!clipped || scrolls(page)) { return (Vec::new(), clipped, false); }
-        if has_own_scroller(page) { return (Vec::new(), false, false); }
+        if has_own_scroller(page, look) { return (Vec::new(), false, false); }
         // (The usual way to keep the place: `top` is minus the scroll.)
         let top = fixed.and_then(|n| page.styles.get(n)).and_then(|s| match s.inset.top {
             rabbithole_style::Length::Px(top) if top < 0.0 => Some(-top),
