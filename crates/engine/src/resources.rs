@@ -6,8 +6,9 @@
 //! * A stylesheet applies when it arrives (script-inserted sheets are not
 //!   render-blocking); its `<link>` gets its `load` / `error` event then.
 //! * A web font follows its `font-display` (CSS Fonts 4 §4.9): during the
-//!   block period text asking for the family first is laid out with the
-//!   fallback font but painted invisible; when the font arrives within the
+//!   block period the text this very face is to draw is laid out with the
+//!   fallback font but painted invisible (not that of the other weights,
+//!   styles and `unicode-range` subsets of the family); when the font arrives within the
 //!   swap period it replaces the fallback, after it (`fallback`,
 //!   `optional`) the page keeps the fallback.
 //!
@@ -17,6 +18,7 @@
 
 use crate::{face_key, sources::Sources, CssRequest, Engine, FontFetch, LoadedFont, Loader, Page};
 use rabbithole_dom::Document;
+use rabbithole_gfx::AwaitedFace;
 use rabbithole_style::{FontFace, StyledTree};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -113,8 +115,9 @@ fn display_periods(display: &str) -> (f64, Option<f64>) {
     }
 }
 
-/// A family whose font is loading.
+/// A face whose font is loading.
 struct Waiting {
+    face: AwaitedFace,
     started: f64,
     block: f64,
     swap: Option<f64>,
@@ -125,7 +128,7 @@ pub struct ResourceLoads {
     tx: Sender<Done>,
     rx: Receiver<Done>,
     css_in_flight: HashSet<String>,
-    /// Font request key → lower-cased families waiting for it.
+    /// Font request key → faces ([`face_key`]) waiting for it.
     fonts_in_flight: HashMap<String, Vec<String>>,
     /// Font request keys a background fetch is loading.
     fonts_fetching: HashSet<String>,
@@ -137,12 +140,13 @@ pub struct ResourceLoads {
     pub(crate) holds_load: bool,
     /// Documents of `<use>` elements being fetched.
     used_in_flight: usize,
+    /// By [`face_key`].
     waiting: HashMap<String, Waiting>,
-    /// Families whose swap period ended before their font arrived: the
+    /// Faces ([`face_key`]) whose swap period ended before their font arrived: the
     /// page keeps their fallback.
     pub(crate) given_up: HashSet<String>,
-    /// Families currently in their block period (as given to the fonts).
-    blocked: Vec<String>,
+    /// Faces currently in their block period (as given to the fonts).
+    blocked: Vec<AwaitedFace>,
     /// Stylesheets arrived: collect the sheets again on the next flush.
     pub(crate) sheets_arrived: bool,
     /// Engine clock origin (for due times).
@@ -215,8 +219,8 @@ impl ResourceLoads {
 
     fn font_done(&mut self, key: &str) {
         self.fonts_fetching.remove(key);
-        if let Some(fams) = self.fonts_in_flight.remove(key) {
-            for f in fams {
+        if let Some(faces) = self.fonts_in_flight.remove(key) {
+            for f in faces {
                 if !self.fonts_in_flight.values().any(|v| v.contains(&f)) {
                     self.waiting.remove(&f);
                 }
@@ -226,7 +230,7 @@ impl ResourceLoads {
 
     /// Families waiting for their fonts (to keep picking their faces).
     pub(crate) fn waiting_families(&self) -> impl Iterator<Item = &String> {
-        self.waiting.keys()
+        self.waiting.values().map(|w| &w.face.family)
     }
 
     /// When the page must be polled next (engine clock, ms).
@@ -286,24 +290,31 @@ impl Engine {
         });
     }
 
-    /// Fetch fonts in the background; their families enter their
+    /// Fetch fonts in the background; their faces enter their
     /// `font-display` block period.
     pub(crate) fn start_font_loads(&self, page: &mut Page, mut fetch: FontFetch) {
         let now = self.now_ms();
         let res = &mut page.resources;
         res.clock.get_or_insert(self.start);
         for (face, key) in &fetch.faces {
-            let family = face.family.to_ascii_lowercase();
-            if res.given_up.contains(&family) {
+            let id = face_key(face);
+            if res.given_up.contains(&id) {
                 continue;
             }
-            let fams = res.fonts_in_flight.entry(key.clone()).or_default();
-            if !fams.contains(&family) {
-                fams.push(family.clone());
+            let faces = res.fonts_in_flight.entry(key.clone()).or_default();
+            if !faces.contains(&id) {
+                faces.push(id.clone());
             }
-            res.waiting.entry(family).or_insert_with(|| {
+            res.waiting.entry(id).or_insert_with(|| {
                 let (block, swap) = display_periods(&face.display);
-                Waiting { started: now, block, swap }
+                let face = AwaitedFace {
+                    family: face.family.to_ascii_lowercase(),
+                    weight: face.weight,
+                    italic: face.italic,
+                    stretch: face.stretch,
+                    unicode_range: face.unicode_range.clone(),
+                };
+                Waiting { face, started: now, block, swap }
             });
         }
         // Only variants no earlier fetch is loading.
@@ -335,7 +346,7 @@ impl Engine {
         self.start_font_loads(page, FontFetch { faces, ..FontFetch::default() });
     }
 
-    /// Recompute which families are in their block period and which gave
+    /// Recompute which faces are in their block period and which gave
     /// up; repaint when the invisible text changed.
     fn update_font_blocks(&self, page: &mut Page) {
         let now = self.now_ms();
@@ -350,11 +361,12 @@ impl Engine {
             res.waiting.remove(&f);
             res.given_up.insert(f);
         }
-        let mut blocked: Vec<String> = res.waiting.iter().filter(|(_, w)| now - w.started < w.block).map(|(f, _)| f.clone()).collect();
-        blocked.sort();
-        if blocked != res.blocked {
-            res.blocked = blocked.clone();
-            page.fonts.set_blocked_families(blocked);
+        // (Asked at every poll: the faces are only copied for a change.)
+        let mut blocked: Vec<&AwaitedFace> = res.waiting.values().filter(|w| now - w.started < w.block).map(|w| &w.face).collect();
+        blocked.sort_unstable();
+        if !blocked.iter().copied().eq(&res.blocked) {
+            res.blocked = blocked.into_iter().cloned().collect();
+            page.fonts.set_awaited_faces(res.blocked.clone());
             page.incr.invalidate_display_list();
         }
     }
@@ -410,7 +422,7 @@ impl Engine {
             page.resources.sheets_arrived |= css;
             // `font-display: fallback` / `optional` past their swap period:
             // loaded, but the page keeps the fallback.
-            let (late, usable): (Vec<_>, Vec<_>) = arrived.into_iter().partition(|f| page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
+            let (late, usable): (Vec<_>, Vec<_>) = arrived.into_iter().partition(|f| page.resources.given_up.contains(&face_key(&f.face)));
             for f in late {
                 page.incr.note_registered_face(face_key(&f.face));
             }

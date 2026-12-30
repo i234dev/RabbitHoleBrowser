@@ -4421,11 +4421,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         if !self.visible(&rect) {
                             return;
                         }
-                        // Web font in its `font-display` block period:
+                        // Its web font in the `font-display` block period:
                         // laid out with the fallback, painted invisible.
-                        if self.ctx.fonts.has_blocked_families() && f.node.and_then(|n| self.ctx.styles.get(n)).is_some_and(|s| self.ctx.fonts.family_list_blocked(&s.font_family_list)) {
-                            return;
+                        let mut shown = None;
+                        if self.ctx.fonts.awaits_faces() {
+                            shown = f.node.and_then(|n| self.ctx.styles.get(n)).and_then(|s| {
+                                self.ctx.fonts.parts_painted(&s.font_family_list, s.font_weight, s.is_italic(), s.font_stretch_percent(), text)
+                            });
+                            if shown.as_ref().is_some_and(|parts| parts.is_empty()) {
+                                return;
+                            }
                         }
+                        let from = self.list.items.len();
                         if self.flipped {
                             let cy = rect.y + rect.h / 2.0;
                             self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * cy]));
@@ -4495,6 +4502,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         if let Some(e) = emphasis {
                             self.paint_emphasis(rect, *font, *size, text, (*letter_spacing, *word_spacing), e);
                         }
+                        if let Some(parts) = shown {
+                            self.keep_text_parts(from, rect, (text, *font, *size, *letter_spacing, *word_spacing), &parts);
+                        }
                     }
                     FragmentKind::Box(i) => {
                         let c = &b.children[*i];
@@ -4509,6 +4519,31 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// Of the items from `from` on, which paint the text in `rect`, keep
+    /// what shows the given parts of it (byte ranges): the rest waits for
+    /// its web font.
+    #[cold]
+    fn keep_text_parts(&mut self, from: usize, rect: Rect, (text, font, size, letter_spacing, word_spacing): (&str, FontId, f32, f32, f32), parts: &[(usize, usize)]) {
+        let items = self.list.items.split_off(from);
+        let run = self.ctx.fonts.shape(font, size, text, letter_spacing);
+        // (Reordered text has no place per byte range: all of it waits.)
+        if !run.is_sorted_by_key(|g| g.byte_index) {
+            return;
+        }
+        let pad = rect.h.max(size) * 2.0 + 64.0;
+        let x_at = |b: usize| match run.get(run.partition_point(|g| g.byte_index < b)) {
+            Some(g) => rect.x + g.x + crate::tree::word_spacing_before(text, b, word_spacing),
+            None => rect.right(),
+        };
+        for &(a, b) in parts {
+            let x0 = if a == 0 { rect.x - pad } else { x_at(a) };
+            let x1 = if b >= text.len() { rect.right() + pad } else { x_at(b) };
+            self.list.push(DisplayItem::PushClip(Rect::new(x0, rect.y - pad, (x1 - x0).max(0.0), rect.h + 2.0 * pad)));
+            self.list.items.extend(items.iter().cloned());
+            self.list.push(DisplayItem::PopClip);
         }
     }
 

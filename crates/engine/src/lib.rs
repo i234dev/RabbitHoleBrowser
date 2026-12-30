@@ -3968,7 +3968,7 @@ impl Engine {
             let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.bound_to_frames_of(page) };
             let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)), &sources);
             // `font-display: fallback` / `optional` past their swap period.
-            loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
+            loaded.retain(|f| !page.resources.given_up.contains(&face_key(&f.face)));
             if !fetch.requests.is_empty() {
                 self.start_font_loads(page, fetch);
             }
@@ -3993,8 +3993,8 @@ impl Engine {
         let fonts_before = page.fonts.selection_generation();
         for f in loaded {
             let key = format!("{:?}", (f.face.family.to_ascii_lowercase(), f.face.weight, f.face.italic, f.face.stretch, &f.face.unicode_range, f.data.len()));
+            page.incr.note_registered_face(face_key(&f.face));
             if page.incr.register_web_font(key) {
-                page.incr.note_registered_face(face_key(&f.face));
                 let ids = page.fonts.add_font_face_with_metrics(&f.face.family, f.face.weight, f.face.italic, f.face.stretch, f.face.unicode_range.as_deref(), f.face.metric_overrides, &f.data);
                 if !f.face.feature_settings.is_empty() {
                     for id in ids {
@@ -4063,7 +4063,7 @@ impl Engine {
             // hosted font) are all needed: each covers its own characters.
             let key = (f.face.family.to_ascii_lowercase(), f.face.weight, f.face.italic, f.face.stretch, f.face.unicode_range.clone());
             if registered.insert(key.clone()) {
-                initial_web_fonts.push(format!("{:?}", (key.0, key.1, key.2, key.3, &key.4, f.data.len())));
+                initial_web_fonts.push((format!("{:?}", (key.0, key.1, key.2, key.3, &key.4, f.data.len())), face_key(&f.face)));
                 let ids = fonts.add_font_face_with_metrics(&f.face.family, f.face.weight, f.face.italic, f.face.stretch, f.face.unicode_range.as_deref(), f.face.metric_overrides, &f.data);
                 if !f.face.feature_settings.is_empty() {
                     for id in ids {
@@ -4219,8 +4219,11 @@ impl Engine {
             && loaded_sandbox.flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS != 0 {
             page.frame_sandbox_flags |= rabbithole_script::SANDBOX_NO_POPUPS;
         }
-        for key in initial_web_fonts {
+        for (key, face) in initial_web_fonts {
             page.incr.register_web_font(key);
+            // (Or a later sheet has it fetched again once the shared
+            // caches let go of it.)
+            page.incr.note_registered_face(face);
         }
         if page.frame_depth != 0 {
             // Only the top-level document runs the autofocus steps. A nested

@@ -533,7 +533,7 @@ impl FontContext {
         self.select_exact_family_stretch(family_lower, weight, italic, 100)
     }
 
-    fn select_exact_family_stretch(&self, family_lower: &str, weight: u16, italic: bool, stretch: u16) -> Option<FontId> {
+    pub(crate) fn select_exact_family_stretch(&self, family_lower: &str, weight: u16, italic: bool, stretch: u16) -> Option<FontId> {
         let ids = self.family_faces(&family_lower.to_ascii_lowercase())?;
         let idx = self.best_of_stretch(&ids, weight, italic, stretch)?;
         // Make sure the face actually loads.

@@ -958,3 +958,126 @@ fn data_pictures_with_tabs_or_other_letters_are_drawn() {
         assert_eq!(frame.rgba[i..i + 3], [0, 0, 255], "x {x}");
     }
 }
+
+/// `faces` (the `@font-face` rules; `late.ttf` is held back) and `body`,
+/// with every other resource here; then a script adds `added`.
+fn faces_page(faces: &str, body: &str, added: &str) -> (Engine, Page, Gate) {
+    let font = || include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf").to_vec();
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", format!("<!doctype html><style>{faces} p {{ font-size: 20px }}</style><body>{body}</body>"), false);
+    route(&mut routes, "/here.ttf", "font/ttf", font(), false);
+    route(&mut routes, "/late.ttf", "font/ttf", font(), true);
+    let (origin, gate) = serve(routes);
+    let (engine, mut page) = open(&origin);
+    run_until(&engine, &mut page, |p| !p.resources_in_flight());
+    eval(&engine, &mut page, &format!("const s = document.createElement('style'); s.textContent = `{added}`; document.head.append(s); ''"));
+    engine.relayout_only(&mut page);
+    (engine, page, gate)
+}
+
+/// Of `words`, those painted.
+fn shown<'a>(page: &Page, words: &[&'a str]) -> Vec<&'a str> {
+    words.iter().copied().filter(|w| painted(page, w)).collect()
+}
+
+/// The late font comes: everything shows and nothing was left stale.
+fn all_shown_at_the_end(engine: &Engine, page: &mut Page, gate: &Gate, words: &[&str]) {
+    gate.open();
+    run_until(engine, page, |p| !p.resources_in_flight());
+    assert_eq!(shown(page, words), words);
+    if let Err(e) = engine.check_incremental(page) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn a_late_weight_or_style_hides_only_its_own_text() {
+    let words = ["Plain", "Heavy", "Slanted", "Medium"];
+    let (engine, mut page, gate) = faces_page(
+        "@font-face { font-family: Fam; src: url(here.ttf) } @font-face { font-family: Fam; font-style: italic; src: url(here.ttf) }",
+        "<p style='font-family: Fam'>Plain</p><p style='font-family: Fam; font-weight: 700'>Heavy</p><p style='font-family: \"Fam\"; font-style: italic'>Slanted</p><p style='font-family: Fam; font-weight: 500'>Medium</p>",
+        "@font-face { font-family: Fam; font-weight: 700; src: url(late.ttf) }",
+    );
+    assert!(page.resources_in_flight());
+    assert_eq!(shown(&page, &words), ["Plain", "Slanted", "Medium"], "only the bold text waits for the bold face");
+    all_shown_at_the_end(&engine, &mut page, &gate, &words);
+}
+
+#[test]
+fn a_late_unicode_range_subset_hides_only_its_characters() {
+    let words = ["Latin", "Кириллица", "mixed"];
+    let (engine, mut page, gate) = faces_page(
+        "@font-face { font-family: Fam; src: url(here.ttf); unicode-range: U+0-FF }",
+        "<p style='font-family: Fam'>Latin</p><p style='font-family: Fam'>Кириллица</p><p style='font-family: Fam'>mixed буквы here</p>",
+        "@font-face { font-family: Fam; src: url(late.ttf); unicode-range: U+400-4FF }",
+    );
+    assert!(page.resources_in_flight());
+    assert_eq!(shown(&page, &words), ["Latin", "mixed"]);
+    // Of the mixed line, what stands before and after the Cyrillic word.
+    let items = &page.display_list.items;
+    let clips: Vec<_> = items.windows(2)
+        .filter_map(|w| match w {
+            [DisplayItem::PushClip(r), DisplayItem::Text { text, x, .. }] if text.contains("mixed") => Some((r.x < *x, r.right())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clips.len(), 2, "two parts of the line are painted");
+    assert!(clips[0].0 && !clips[1].0 && clips[0].1 < clips[1].1);
+    all_shown_at_the_end(&engine, &mut page, &gate, &words);
+    assert!(!page.display_list.items.iter().any(|i| matches!(i, DisplayItem::PushClip(_))));
+}
+
+#[test]
+fn a_late_family_hides_neither_its_neighbours_nor_the_lists_after_it() {
+    let words = ["First", "Second", "Backup", "Behind"];
+    let (engine, mut page, gate) = faces_page(
+        "@font-face { font-family: Here; src: url(here.ttf) }",
+        "<p><span style='font-family: Here'>First</span> <span style='font-family: Late'>Second</span></p><p style='font-family: Here, Late'>Backup</p><p style='font-family: Nowhere, Late'>Behind</p>",
+        "@font-face { font-family: Late; src: url(late.ttf) }",
+    );
+    assert!(page.resources_in_flight());
+    // (A family that does not exist is passed over: the late one is the first.)
+    assert_eq!(shown(&page, &words), ["First", "Backup"]);
+    all_shown_at_the_end(&engine, &mut page, &gate, &words);
+}
+
+#[test]
+fn a_face_that_fails_hides_nothing() {
+    let words = ["Plain", "Heavy"];
+    let (engine, mut page, _gate) = faces_page(
+        "@font-face { font-family: Fam; src: url(here.ttf) }",
+        "<p style='font-family: Fam'>Plain</p><p style='font-family: Fam; font-weight: 700'>Heavy</p>",
+        "@font-face { font-family: Fam; font-weight: 700; src: url(missing.ttf) }",
+    );
+    assert!(painted(&page, "Plain"));
+    run_until(&engine, &mut page, |p| !p.resources_in_flight());
+    assert_eq!(shown(&page, &words), words);
+}
+
+#[test]
+fn each_face_follows_its_own_font_display() {
+    let words = ["Plain", "Heavy", "Slanted"];
+    let (engine, mut page, gate) = faces_page(
+        "@font-face { font-family: Fam; src: url(here.ttf) }",
+        "<p style='font-family: Fam'>Plain</p><p style='font-family: Fam; font-weight: 700'>Heavy</p><p style='font-family: Fam; font-style: italic'>Slanted</p>",
+        "@font-face { font-family: Fam; font-weight: 700; src: url(late.ttf); font-display: swap } @font-face { font-family: Fam; font-style: italic; src: url(late.ttf?2); font-display: block }",
+    );
+    assert!(page.resources_in_flight());
+    assert_eq!(shown(&page, &words), ["Plain", "Heavy"]);
+    all_shown_at_the_end(&engine, &mut page, &gate, &words);
+}
+
+/// Another sheet declares the same face, from another address: the text
+/// goes on with the font it has until the new one is here.
+#[test]
+fn a_face_declared_again_hides_nothing() {
+    let words = ["Plain", "Heavy"];
+    let (engine, mut page, gate) = faces_page(
+        "@font-face { font-family: Fam; src: url(here.ttf) } @font-face { font-family: Fam; font-weight: 700; src: url(here.ttf) }",
+        "<p style='font-family: Fam'>Plain</p><p style='font-family: Fam; font-weight: 700'>Heavy</p>",
+        "@font-face { font-family: Fam; src: url(late.ttf) } @font-face { font-family: Fam; font-weight: 700; src: url(late.ttf) }",
+    );
+    assert!(page.resources_in_flight());
+    assert_eq!(shown(&page, &words), words);
+    all_shown_at_the_end(&engine, &mut page, &gate, &words);
+}

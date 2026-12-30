@@ -411,10 +411,41 @@ pub struct FontContext {
     /// Face → outline data for grid-fitted rasterization (None: rasterize
     /// with fontdue, unfitted).
     hint_faces: Rc<RefCell<HashMap<usize, Option<Arc<crate::glyph_raster::HintFace>>>>>,
-    /// Lower-cased families whose web fonts are loading in their
-    /// `font-display` block period: text asking for them first is laid out
-    /// with the fallback but painted invisible.
-    blocked: RefCell<Vec<String>>,
+    /// Web faces still loading, in their `font-display` block period: the
+    /// characters they are to draw are laid out with the fallback but
+    /// painted invisible.
+    awaited: RefCell<Awaited>,
+}
+
+/// The descriptors of a web face still on its way.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AwaitedFace {
+    /// Lower-cased.
+    pub family: String,
+    pub weight: (u16, u16),
+    pub italic: bool,
+    pub stretch: (u16, u16),
+    /// Inclusive code point ranges; `None` for all.
+    pub unicode_range: Option<Vec<(u32, u32)>>,
+}
+
+/// The awaited faces, and what they hide per font style asked for.
+#[derive(Default)]
+struct Awaited {
+    faces: Vec<AwaitedFace>,
+    /// By hash of the style; good for one font selection generation.
+    styles: crate::fxhash::FxHashMap<u64, Rc<AwaitedStyle>>,
+    generation: (u64, u64),
+}
+
+struct AwaitedStyle {
+    families: Vec<String>,
+    style: (u16, bool, u16),
+    /// Per family of the list, its faces that match the style best: those
+    /// here, and the ranges of those awaited. Empty: nothing to wait for.
+    chosen: Vec<(Vec<usize>, Vec<Option<Vec<(u32, u32)>>>)>,
+    /// Per ASCII character: not known yet, painted, hidden.
+    ascii: [Cell<u8>; 128],
 }
 
 /// `RH_BUNDLED_GENERICS`: generic families keep the bundled fonts.
@@ -730,7 +761,7 @@ impl FontContext {
             system_generics: Cell::new(false),
             shaping: Default::default(),
             hint_faces: Rc::new(RefCell::new(HashMap::new())),
-            blocked: RefCell::new(Vec::new()),
+            awaited: Default::default(),
         };
         // Bundled faces are parsed on first use (`try_face`): fontdue builds
         // every glyph outline when parsing, and a page usually needs one or
@@ -793,31 +824,140 @@ impl FontContext {
             system_generics: Cell::new(false),
             shaping: self.shaping.clone(),
             hint_faces: self.hint_faces.clone(),
-            blocked: RefCell::new(Vec::new()),
+            awaited: Default::default(),
         }
     }
 
-    /// Set the families in their `font-display` block period (lower-cased).
-    pub fn set_blocked_families(&self, families: Vec<String>) {
-        *self.blocked.borrow_mut() = families;
+    /// Set the web faces in their `font-display` block period.
+    pub fn set_awaited_faces(&self, faces: Vec<AwaitedFace>) {
+        *self.awaited.borrow_mut() = Awaited { faces, ..Default::default() };
     }
 
-    /// Some family is in its block period.
-    pub fn has_blocked_families(&self) -> bool {
-        !self.blocked.borrow().is_empty()
+    /// Some web face is in its block period.
+    pub fn awaits_faces(&self) -> bool {
+        !self.awaited.borrow().faces.is_empty()
     }
 
-    /// Is text with this `font-family` list painted invisible (its first
-    /// family is a web font in its block period)?
-    pub fn family_list_blocked(&self, families: &[String]) -> bool {
-        let blocked = self.blocked.borrow();
-        if blocked.is_empty() {
-            return false;
+    /// The parts of `text` (byte ranges, in order) painted now: all but the
+    /// characters whose own face is in its block period (CSS Fonts 4 §4.9).
+    /// A face of the family that is already here is only passed over when
+    /// one still loading matches the style better. `None`: all of it.
+    pub fn parts_painted(&self, families: &[String], weight: u16, italic: bool, stretch: u16, text: &str) -> Option<Vec<(usize, usize)>> {
+        let style = self.awaited_style(families, (weight, italic, stretch));
+        if style.chosen.is_empty() {
+            return None;
         }
-        families.first().is_some_and(|f| {
-            let f = f.trim().trim_matches(|c| c == '"' || c == '\'');
-            blocked.iter().any(|b| b.eq_ignore_ascii_case(f))
-        })
+        // The first family has nothing here yet, and what is to come has
+        // every character.
+        if let (true, [None, ..]) = (style.chosen[0].0.is_empty(), &style.chosen[0].1[..]) {
+            return Some(Vec::new());
+        }
+        // (Spaces and marks go with what they follow.)
+        let follows = |ch: char| ch.is_whitespace() || is_mark_like(ch);
+        let mut chars = text.char_indices();
+        let first = self.awaited_hides(&style, chars.next()?.1);
+        // Mostly all of it is one or the other.
+        let change = chars.find(|&(_, ch)| !follows(ch) && self.awaited_hides(&style, ch) != first).map(|(at, _)| at);
+        let Some(change) = change else { return first.then(Vec::new) };
+        let mut parts = Vec::new();
+        let (mut start, mut hidden) = (0, first);
+        for (at, ch) in text.char_indices().skip_while(|c| c.0 < change) {
+            if !follows(ch) && self.awaited_hides(&style, ch) != hidden {
+                if !hidden {
+                    parts.push((start, at));
+                }
+                (start, hidden) = (at, !hidden);
+            }
+        }
+        if !hidden {
+            parts.push((start, text.len()));
+        }
+        Some(parts)
+    }
+
+    /// Does `ch` in this style wait for a face?
+    fn awaited_hides(&self, style: &AwaitedStyle, ch: char) -> bool {
+        let known = style.ascii.get(ch as usize);
+        if let Some(k) = known.map(Cell::get).filter(|&k| k != 0) {
+            return k == 2;
+        }
+        let covers = |range: &Option<Vec<(u32, u32)>>| range.as_ref().is_none_or(|r| r.iter().any(|&(lo, hi)| (lo..=hi).contains(&(ch as u32))));
+        let mut hides = false;
+        for (here, coming) in &style.chosen {
+            if here.iter().any(|&i| self.covers(i, ch as u32) && self.try_face(i).is_some_and(|f| f.metrics.lookup_glyph_index(ch) != 0)) {
+                break;
+            }
+            if coming.iter().any(covers) {
+                hides = true;
+                break;
+            }
+        }
+        if let Some(k) = known {
+            k.set(1 + hides as u8);
+        }
+        hides
+    }
+
+    fn awaited_style(&self, families: &[String], style: (u16, bool, u16)) -> Rc<AwaitedStyle> {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::fxhash::FxHasher::default();
+        (families, style).hash(&mut h);
+        let key = h.finish();
+        let generation = self.selection_generation();
+        {
+            let mut awaited = self.awaited.borrow_mut();
+            if awaited.generation != generation {
+                awaited.generation = generation;
+                awaited.styles.clear();
+            }
+            if let Some(s) = awaited.styles.get(&key).filter(|s| s.style == style && s.families == families) {
+                return s.clone();
+            }
+        }
+        let chosen = self.awaited_choice(families, style);
+        let made = Rc::new(AwaitedStyle { families: families.to_vec(), style, chosen, ascii: [const { Cell::new(0) }; 128] });
+        self.awaited.borrow_mut().styles.insert(key, made.clone());
+        made
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn awaited_choice(&self, families: &[String], (weight, italic, stretch): (u16, bool, u16)) -> Vec<(Vec<usize>, Vec<Option<Vec<(u32, u32)>>>)> {
+        let awaited = self.awaited.borrow();
+        let name = |f: &str| f.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        let mut chosen = Vec::new();
+        // Up to the last family of the list with a face to wait for: what
+        // the list has after it hides nothing.
+        let Some(last) = families.iter().rposition(|f| !f.starts_with(crate::AFTER_GENERIC) && awaited.faces.iter().any(|a| a.family == name(f))) else { return chosen };
+        for family in &families[..=last] {
+            let family = name(family);
+            let coming: Vec<(i32, &AwaitedFace)> =
+                awaited.faces.iter().filter(|a| a.family == family).map(|a| (match_distance(a.weight, a.italic, a.stretch, weight, italic, stretch), a)).collect();
+            let here: Vec<(i32, usize)> = if coming.is_empty() {
+                self.select_exact_family_stretch(&family, weight, italic, stretch).map(|f| self.same_style(self.variant_base(f.0))).unwrap_or_default().into_iter().map(|i| (0, i)).collect()
+            } else {
+                let faces = self.faces.borrow();
+                let ids = self.family_faces(&family).unwrap_or_default();
+                ids.into_iter().filter(|&i| !faces[i].failed.get()).map(|i| (match_score(&faces[i], weight, italic, stretch), i)).collect()
+            };
+            let Some(best) = here.iter().map(|h| h.0).chain(coming.iter().map(|c| c.0)).min() else { continue };
+            chosen.push((
+                here.into_iter().filter(|h| h.0 == best).map(|h| h.1).collect(),
+                coming.into_iter().filter(|c| c.0 == best).map(|c| c.1.unicode_range.clone()).collect(),
+            ));
+        }
+        chosen
+    }
+
+    /// Face `idx` and the other `unicode-range` subsets of its style.
+    fn same_style(&self, idx: usize) -> Vec<usize> {
+        let faces = self.faces.borrow();
+        let s = &faces[idx];
+        let mut ids = self.family_faces(&s.family_lower).unwrap_or_default();
+        ids.retain(|&i| faces[i].weight == s.weight && faces[i].italic == s.italic && faces[i].stretch == s.stretch);
+        if !ids.contains(&idx) {
+            ids.push(idx);
+        }
+        ids
     }
 
     /// O(1) revision for caches owned by this view. Scope identity still
@@ -1556,10 +1696,15 @@ impl FontContext {
 /// weight (lower is better): width first (narrower faces first for a desired
 /// width at or below 100%, wider ones above), then style, then weight.
 pub(crate) fn match_score(s: &FaceSlot, weight: u16, italic: bool, stretch: u16) -> i32 {
-    let style_penalty = if s.italic == italic { 0 } else { 10_000 };
+    match_distance((s.weight, s.weight_hi), s.italic, s.stretch, weight, italic, stretch)
+}
+
+/// [`match_score`] of the descriptors of a face.
+fn match_distance(weights: (u16, u16), face_italic: bool, widths: (u16, u16), weight: u16, italic: bool, stretch: u16) -> i32 {
+    let style_penalty = if face_italic == italic { 0 } else { 10_000 };
     let d = weight as i32;
     // A range matches as its value nearest to the desired one.
-    let w = d.clamp(s.weight as i32, s.weight_hi as i32);
+    let w = d.clamp(weights.0 as i32, weights.1.max(weights.0) as i32);
     let weight_penalty = if (400..=500).contains(&d) {
         // Weights from the desired one up to 500 first, then lighter ones
         // (closest first), then heavier than 500.
@@ -1582,7 +1727,7 @@ pub(crate) fn match_score(s: &FaceSlot, weight: u16, italic: bool, stretch: u16)
     } else {
         1000 + (d - w)
     };
-    let (lo, hi) = (s.stretch.0 as i32, s.stretch.1 as i32);
+    let (lo, hi) = (widths.0 as i32, widths.1 as i32);
     let want = stretch as i32;
     let stretch_penalty = if want >= lo && want <= hi {
         0
