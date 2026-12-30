@@ -210,11 +210,14 @@ impl App {
     /// The entries of the main menu.
     pub(super) fn overlay_menu_items(&self) -> Vec<MenuItem> {
         let mut items = vec![MenuItem::new("Remove intrusive overlays", Action::RemoveOverlays).disabled(self.active_web_site().is_none())];
-        if self.tab().is_some_and(|t| t.overlays.removed || t.state.overlays_removed) {
+        let removed = self.tab().is_some_and(|t| t.overlays.removed || t.state.overlays_removed);
+        if removed {
             items.push(MenuItem::new("Show removed overlays", Action::ShowOverlays));
         }
         let site = self.overlay_site();
         let on = site.as_ref().is_some_and(|s| self.overlay_keep.sites.sites.contains(s));
+        // (The menu is long: only where there is something to say of it.)
+        if !on && !removed { return items; }
         let label = if on { "Always remove overlays on this site: on" } else { "Always remove overlays on this site: off" };
         items.push(MenuItem::new(label, Action::ToggleSiteOverlays).disabled(site.is_none()));
         items
@@ -494,11 +497,11 @@ mod tests {
     fn the_notice_undoes_and_leaves_the_page_the_rest() {
         let mut app = app("overlays-undo");
         let (idx, area) = (app.active, app.chrome().page_area());
-        assert_eq!(labels(&app), [("Remove intrusive overlays".to_string(), true), ("Always remove overlays on this site: off".to_string(), true)]);
+        assert_eq!(labels(&app), [("Remove intrusive overlays".to_string(), true)]);
         app.remove_overlays(false);
         let ask = app.tabs[idx].overlays.asked.unwrap().1;
         app.overlays_done(idx, (0, ask), DONE, Vec::new());
-        assert_eq!(labels(&app)[1].0, "Show removed overlays");
+        assert_eq!((labels(&app)[1].0.as_str(), labels(&app)[2].0.as_str()), ("Show removed overlays", "Always remove overlays on this site: off"));
         let OverlayBar { bar, line, buttons, .. } = app.overlay_bar(area).unwrap();
         let undo = buttons.iter().find(|b| b.1 == Button::Undo).unwrap().0;
         let (x, y) = (undo.x + undo.w / 2.0, undo.y + undo.h / 2.0);
@@ -507,7 +510,7 @@ mod tests {
         app.age_overlay_notice(Duration::from_secs(1));
         assert!(app.press_overlay_bar(line.x + 5.0, line.y + 5.0, true) && app.tabs[idx].overlays.removed, "beside the button");
         assert!(app.press_overlay_bar(x, y, true) && !app.tabs[idx].overlays.removed);
-        assert!(app.overlay_bar(area).is_none() && labels(&app).len() == 2);
+        assert!(app.overlay_bar(area).is_none() && labels(&app).len() == 1);
         app.tabs[idx].current_url = Url::parse("about:settings");
         assert!(labels(&app).iter().all(|(_, enabled)| !enabled));
     }
@@ -691,9 +694,12 @@ mod tests {
         app.age_overlay_notice(Duration::from_secs(3));
         let idx = app.active;
         app.tabs[idx].overlays.seen();
-        let r = app.overlay_bar(app.chrome().page_area()).unwrap().buttons[0].0;
+        let buttons = app.overlay_bar(app.chrome().page_area()).unwrap().buttons;
+        let r = buttons.iter().find(|b| b.1 == Button::Always).unwrap().0;
         assert!(app.press_overlay_bar(r.x + 3.0, r.y + 3.0, true));
         assert_eq!(kept(&app).0, [], "a press on its way");
+        press(&mut app, Button::Always);
+        assert_eq!(kept(&app).0.len(), 1);
     }
 
     #[test]
