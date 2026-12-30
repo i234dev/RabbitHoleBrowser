@@ -682,5 +682,7 @@ impl Engine {
         page.pointer.touch_action_cache.set(None);
         *page.pointer.touch_areas_cache.borrow_mut() = None;
         self.restyle(page);
+        // (No script did it, so nothing else says that boxes came or went.)
+        if let Some(host) = page.script.host.as_mut() { host.invalidate_rendering(); }
     }
 }

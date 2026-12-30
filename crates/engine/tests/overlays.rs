@@ -57,6 +57,30 @@ fn a_sheet_in_a_shadow_tree_goes_and_the_page_scrolls() {
     }
 }
 
+/// Nobody but the user did anything: observers are told all the same.
+#[test]
+fn observers_hear_that_a_sheet_went_and_came_back() {
+    let mut e = engine();
+    let mut page = load(&mut e, page!("sheet-open"));
+    eval(&e, &mut page, "window.said = []; const sheet = document.querySelector('*:not(:defined)').shadowRoot.querySelector('.sheet');
+        new ResizeObserver(l => said.push(l[0].contentRect.height > 0 ? 'big' : 'none')).observe(sheet);
+        new IntersectionObserver(l => said.push(l[0].isIntersecting ? 'in' : 'out')).observe(sheet)");
+    let said = |e: &mut Engine, page: &mut Page| {
+        for _ in 0..3 {
+            e.start -= std::time::Duration::from_secs(1);
+            e.tick(page);
+            let _ = e.update_rendering(page);
+        }
+        eval(e, page, "said.splice(0).sort().join(' ')")
+    };
+    assert_eq!(said(&mut e, &mut page), "big in");
+    assert_eq!(said(&mut e, &mut page), "");
+    e.remove_overlays(&mut page, false);
+    assert_eq!(said(&mut e, &mut page), "none out");
+    e.show_overlays(&mut page).unwrap();
+    assert_eq!(said(&mut e, &mut page), "big in");
+}
+
 #[test]
 fn a_body_fixed_in_place_goes_back_to_where_it_was() {
     let mut e = engine();
