@@ -93,7 +93,7 @@ fn first_click_navigation_is_followed_once_without_clicking_the_new_document() {
     let mut a = agent();
     ok(&mut a, "open", json!({"url":srv.url("/")}));
     let result = err(&mut a, "click", json!({"selector":"#go","double":true}));
-    assert!(result.starts_with("Double-click incomplete: only one click completed.") && result.contains("Double-click stopped @e") && result.contains("double-click stopped: navigation was requested") && result.contains("navigated to"), "{result}");
+    assert!(result.starts_with("Double-click incomplete: only one click completed.") && result.contains("Double-click stopped @e") && result.contains("double-click stopped: navigation was requested") && result.contains("→ navigated"), "{result}");
     assert_eq!(text(&a, "out"), "Untouched");
     assert_eq!(srv.requests().iter().filter(|(path,_)|path=="/arrived").count(), 1);
 }

@@ -190,6 +190,10 @@ pub struct Tab {
     /// Rendered viewport just before the current action (visual-change
     /// detection when the content did not change).
     pub before_frame: Option<rabbithole_engine::diff::Frame>,
+    /// URL and title of the last page header given to the agent.
+    header_given: Option<(String, String)>,
+    /// Every change of the last action, when its reply left some out.
+    pub(crate) changes: Vec<String>,
 }
 
 impl Tab {
@@ -215,6 +219,8 @@ impl Tab {
             load_net_id: 0,
             status: 0,
             before_frame: None,
+            header_given: None,
+            changes: Vec::new(),
         }
     }
 
@@ -266,6 +272,20 @@ pub struct Agent {
     fonts_loaded: bool,
     /// An explicit action condition owns the subsequent event-loop wait.
     pub(crate) defer_settle: bool,
+    /// The first summary of the session said how to go on from one.
+    advised: bool,
+    /// The client knows `load_more`: it was told, or it used it.
+    pub(crate) feed_known: bool,
+    /// The client asked for the added texts of this action to be shortened.
+    pub(crate) brief: bool,
+    /// The controls the current action is for (frame, node).
+    pub(crate) touched: Vec<(usize, NodeId)>,
+    /// Suggest `network` for content that came from an API: once, and then
+    /// only to a client that uses it. One without the tool cannot say so.
+    pub(crate) hint_network: bool,
+    pub(crate) uses_network: bool,
+    /// The reply will be cut to its first line (an earlier step of a batch).
+    pub(crate) one_line: bool,
 }
 
 /// Short form of a URL for messages.
@@ -305,6 +325,13 @@ impl Agent {
             live: None,
             fonts_loaded,
             defer_settle: false,
+            advised: false,
+            feed_known: false,
+            brief: false,
+            touched: Vec::new(),
+            hint_network: true,
+            uses_network: false,
+            one_line: false,
         };
         a.activate_ctx(0);
         a
@@ -543,6 +570,8 @@ impl Agent {
             entry.document = tab.frames[0].doc.weak_identity();
             entry.request = req.clone();
         }
+        self.tabs[ti].header_given = None;
+        self.tabs[ti].changes.clear();
         self.load_frames(ti);
         self.contexts[self.tabs[ti].ctx].save_cookies();
         Ok(report)
@@ -716,6 +745,20 @@ impl Agent {
         snapshot::flat_items(&root)
     }
 
+    /// Header line of a snapshot: the title and the status are left out when
+    /// the last header of this tab said the same.
+    fn snapshot_line(&mut self, ti: usize) -> String {
+        let line = self.page_line(ti);
+        let Some(page) = self.tabs[ti].page() else { return line };
+        let known = (page.status == 200 && !self.one_line).then(|| (page.url.to_string(), page.title.trim().to_string()));
+        let same = known.is_some() && known == self.tabs[ti].header_given;
+        let rest = same.then(|| format!("  {}  status=200", esc(&page.url.to_string()))).and_then(|given| line.split_once(&given).map(|(_, rest)| rest.to_string()));
+        match rest {
+            Some(rest) => format!("[same page] {}{rest}", esc(&known.unwrap().0)),
+            None => { self.tabs[ti].header_given = known; line }
+        }
+    }
+
     /// Header line of a page.
     pub fn page_line(&self, ti: usize) -> String {
         let tab = &self.tabs[ti];
@@ -737,15 +780,15 @@ impl Agent {
         let page = &self.tabs[ti].frames[0];
         let viewport = rabbithole_engine::gfx::Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
         let notes: HashMap<NodeId, String> = overlays.iter().map(|o| (o.node, o.note())).collect();
-        let header = self.page_line(ti);
         let focus_node = match focus {
             Some(r) => Some(resolve_in(&self.tabs[ti].refs, r, &self.tabs[ti].frames)?),
             None => None,
         };
+        let header = self.snapshot_line(ti);
         // The "expand" ref of a cut list: only the items not shown yet.
         let shown = focus.and_then(|r| crate::tools::truncated_list(self, ti, r));
         let tab = &mut self.tabs[ti];
-        let mut ctx = RenderCtx { refs: &mut tab.refs, viewport, overlay_notes: &notes };
+        let mut ctx = RenderCtx { refs: &mut tab.refs, viewport, overlay_notes: &notes, clipped: 0 };
         let (lines, cut) = match (focus, focus_node) {
             (Some(r), Some((frame, node))) => {
                 let sub = find_ax(&root, frame, node).ok_or_else(|| format!("{r} is not part of the visible page (hidden or removed)"))?;
@@ -764,11 +807,15 @@ impl Agent {
             }
             _ => snapshot::render_budget(&root, &mut ctx, max_tokens, urls, false),
         };
+        let clipped = ctx.clipped;
         let mut body = header;
         body.push('\n');
         body.push_str(&lines.join("\n"));
         let mut out = fence(&body);
         let mut notes = Vec::new();
+        if clipped > 0 {
+            notes.push(format!("{clipped} text(s) shortened (…): read gives the main text whole."));
+        }
         if lines.is_empty() && focus.is_none() {
             notes.push("The page shows no content: it may be rendered by scripts that failed or still load (debug console=true shows errors; read or network may still help).".to_string());
         }
@@ -807,7 +854,8 @@ impl Agent {
     }
 
     fn page_overview_text(&mut self, ti: usize, root: &Ax, overlays: &[Overlay], summary: bool, results: Option<&str>) -> String {
-        let header = self.page_line(ti);
+        self.tabs[ti].header_given = None;
+        let header = self.snapshot_line(ti);
         let tab = &mut self.tabs[ti];
         let mut lines = crate::summary::render(&tab.frames[0], root, &mut tab.refs, overlays);
         if !summary {
@@ -832,7 +880,9 @@ impl Agent {
         }
         notes.extend(self.page_notes(ti));
         if summary {
-            notes.push("Summary only: open … find= or find text= locates facts with context; read without ref starts at the article beginning; snapshot shows the full tree.".into());
+            // The tool descriptions say it too: once per session is enough.
+            let advice = if self.one_line || std::mem::replace(&mut self.advised, true) { "" } else { ": find locates facts on it with context; read gives its text from the beginning, or the section of a heading ref; snapshot shows the full tree" };
+            notes.push(format!("Summary only{advice}."));
         }
         if !notes.is_empty() {
             out.push('\n');
@@ -930,6 +980,7 @@ impl Agent {
     pub fn finish_action(&mut self, ti: usize, frame: usize, before: Vec<((usize, NodeId, u16, bool), String)>, mut outcome: ScriptOutcome, request: Option<Request>, what: &str, target: Option<(usize, NodeId)>) -> Result<String, String> {
         let mut what = what.to_string();
         self.tabs[ti].refused_file = None;
+        self.tabs[ti].changes.clear();
         let mut same_document_navigation = false;
         let target_document=target.and_then(|(frame,_)|self.tabs[ti].frames.document(frame));
         let mut lines = Vec::new();
@@ -970,7 +1021,10 @@ impl Agent {
                     what.push_str(&format!(" → {report}"));
                 } else {
                     let same_doc = page.url.without_fragment() == from.without_fragment();
-                    lines.push(format!("{what} → navigated to {} (status {}){}", esc(&page.url.to_string()), page.status, if same_doc { " (same URL reloaded)" } else { "" }));
+                    // The page header below has the URL and the status. A
+                    // batch cuts the results of its earlier steps to a line.
+                    let to = if self.one_line { format!(" to {} (status {})", esc(&page.url.to_string()), page.status) } else { String::new() };
+                    lines.push(format!("{what} → navigated{to}{}", if same_doc { " (same URL reloaded)" } else { "" }));
                     if !report.trim().is_empty() {
                         lines.push(report.trim().to_string());
                     }
@@ -1032,7 +1086,7 @@ impl Agent {
         }
         self.drain_all_consoles(ti);
         let after = self.items(ti);
-        let d = snapshot::diff(&before, &after, 40);
+        let mut d = snapshot::diff_touched(&before, &after, &self.touched);
         let mut head = what.to_string();
         if let Some(s) = &settled {
             if let Some(p) = &s.pending {
@@ -1043,13 +1097,7 @@ impl Agent {
         if let Some(pending) = wait::pending(self, ti) { lines.push(format!("Pending: {pending}.")); }
         // Only focus moved (the clicked control gained focus): judge the
         // effect like an unchanged page, then say where focus went.
-        let focus_only = d.added == 0
-            && d.removed == 0
-            && d.lines.iter().all(|l| match l.strip_prefix("~ ").and_then(|r| r.split_once(" ⇒ ")) {
-                Some((x, y)) => x.replace(" focused", "") == y.replace(" focused", ""),
-                None => false,
-            });
-        if d.is_empty() || focus_only {
+        if d.is_empty() || d.focus_only {
             // Silent failure detection.
             let focus_changed = !d.is_empty();
             let mut why = vec!["no DOM change".to_string(), "no navigation".to_string()];
@@ -1086,7 +1134,10 @@ impl Agent {
                 }
                 _ => Vec::new(),
             };
-            if !visual.is_empty() {
+            if !visual.is_empty() && what.starts_with("Scrolled ") {
+                // Another part of the page is in view: that is the action.
+                lines.push("No content change.".into());
+            } else if !visual.is_empty() {
                 let r = visual.iter().max_by_key(|r| r.pixels).copied();
                 let area: u64 = visual.iter().map(|r| r.w as u64 * r.h as u64).sum();
                 let mut m = format!("No content change, but the page changed visually: {} region(s), {} px²", visual.len(), area);
@@ -1102,15 +1153,26 @@ impl Agent {
             } else {
                 lines.push("No change in the page content.".into());
             }
-        } else if d.changed + d.added + d.removed > 60 || (d.total_after > 0 && (d.added + d.removed) * 2 > d.total_after + 20) {
+        } else if !self.brief && (d.changed + d.added + d.removed > 60 || (d.total_after > 0 && (d.added + d.removed) * 2 > d.total_after + 20)) {
             lines.push(format!("Page changed substantially ({} added, {} removed, {} changed). New snapshot:", d.added, d.removed, d.changed));
             lines.push(self.snapshot_text(ti, 1500, None, false, false)?);
         } else {
+            let all = d.lines.clone();
+            if self.brief { d.brief(); }
+            d.cap(40);
             lines.push(fence(&d.lines.join("\n")));
+            if d.lines != all {
+                lines.push("snapshot ref=\"changes\" lists every change of this action.".into());
+                self.tabs[ti].changes = all.clone();
+            }
+            d.lines = all;
         }
         // API hints for content that just appeared.
-        let hints = crate::netinfo::hints(&self.tabs[ti], &d.lines);
-        lines.extend(hints);
+        if self.hint_network {
+            let hints = crate::netinfo::hints(&self.tabs[ti], &d.lines);
+            self.hint_network = hints.is_empty() || self.uses_network || self.one_line;
+            lines.extend(hints);
+        }
         Ok(lines.join("\n"))
     }
 
@@ -1132,6 +1194,7 @@ impl Agent {
         let before = self.items(ti);
         self.prepare(ti);
         let requested = node;
+        self.touched = vec![(frame, node)];
         if !hover_only && crate::ax::states_of(&self.tabs[ti].frames[frame], requested, "", false).iter().any(|s| s == "disabled") {
             return Err(format!("@{rr} {label} is disabled."));
         }

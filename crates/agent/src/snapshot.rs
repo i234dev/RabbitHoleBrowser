@@ -52,6 +52,8 @@ pub struct RenderCtx<'a> {
     pub viewport: Rect,
     /// Overlays that cover content: node → note.
     pub overlay_notes: &'a HashMap<NodeId, String>,
+    /// Texts the last [`render`] shortened.
+    pub clipped: usize,
 }
 
 /// A rendered line before joining.
@@ -210,6 +212,12 @@ impl Renderer<'_, '_> {
             s.push(' ');
             s.push_str(st);
         }
+        // The tree flattens articles: without their number, a reader has to
+        // infer it from whatever the page prints in them.
+        if a.role == "main" {
+            let articles = a.articles();
+            if articles > 1 { s.push_str(&format!(" {articles} articles")); }
+        }
         if a.kind == Kind::Frame {
             if let Some(h) = &a.href {
                 s.push_str(&format!(" src={}", esc(&clip_text(h, 100))));
@@ -229,6 +237,7 @@ impl Renderer<'_, '_> {
             Kind::Break => self.brk(),
             Kind::Text | Kind::Image => {
                 let t = leaf_text(a, self.detail.text_max, self.detail.urls);
+                if a.kind == Kind::Text && a.name.chars().count() > self.detail.text_max { self.ctx.clipped += 1; }
                 self.push(depth, t, a.rect, true);
             }
             Kind::Heading => {
@@ -331,8 +340,20 @@ impl Renderer<'_, '_> {
                         s.push_str(&format!(" ({below} below the viewport)"));
                     }
                     s.push_str(&format!(", expand @e{r}"));
+                    // Someone who scrolled past the first items is looking at
+                    // the last ones: an answer must not be guessed from the
+                    // first ones only.
+                    let view = self.ctx.viewport;
+                    let record = |it: &&Ax| matches!(it.role.as_str(), "listitem" | "row" | "article");
+                    let last = rest.iter().copied().rfind(record).filter(|it| it.frame == 0 && self.in_secondary == 0)
+                        .filter(|it| items[0].rect.is_some_and(|r| r.y < view.y) && it.rect.is_some_and(|r| r.y < view.bottom() && r.bottom() > view.y));
+                    if last.is_some() { s.push_str("; the last one:"); }
                     self.push(depth, s, None, false);
                     self.brk();
+                    if let Some(it) = last {
+                        self.node(it, depth);
+                        self.brk();
+                    }
                 } else {
                     for it in items {
                         self.node(it, depth);
@@ -470,6 +491,7 @@ fn top_sections(root: &Ax) -> Vec<&Ax> {
 
 /// Render `root` (or the subtree) at a detail level.
 pub fn render(root: &Ax, ctx: &mut RenderCtx, detail: &Detail, reorder: bool) -> Vec<String> {
+    ctx.clipped = 0;
     let mut r = Renderer { ctx, detail, out: Vec::new(), in_main: 0, in_secondary: 0, last_href: None };
     if reorder && root.kind == Kind::Group && root.role == "document" {
         let secs = top_sections(root);
@@ -561,6 +583,8 @@ pub struct Diff {
     pub removed: usize,
     pub changed: usize,
     pub total_after: usize,
+    /// Nothing changed but which element has the focus.
+    pub focus_only: bool,
 }
 
 impl Diff {
@@ -569,45 +593,114 @@ impl Diff {
     }
 }
 
+/// Items of a tree by node, for diffs (see [`flat_items`]).
+pub type Items = [((usize, NodeId, u16, bool), String)];
+
 /// `~ changed`, `+ added`, `- removed` lines (at most `max_lines`).
-pub fn diff(before: &[((usize, NodeId, u16, bool), String)], after: &[((usize, NodeId, u16, bool), String)], max_lines: usize) -> Diff {
+pub fn diff(before: &Items, after: &Items, max_lines: usize) -> Diff {
+    let mut d = diff_touched(before, after, &[]);
+    d.cap(max_lines);
+    d
+}
+
+/// What identifies a control in its line: role, name and ref, not its states.
+fn identity(line: &str) -> Option<&str> {
+    let at = line.find("\" @e").map(|at| at + 1).or_else(|| line.find(" @e"))? + 3;
+    Some(&line[..line[at..].find(' ').map_or(line.len(), |end| at + end)])
+}
+
+/// Every line of the diff. Of a control in `touched` (the ones the action was
+/// for) only the new state is given, and a control that lost the focus is left
+/// out when another line says who has it.
+pub fn diff_touched(before: &Items, after: &Items, touched: &[(usize, NodeId)]) -> Diff {
     let b: HashMap<_, &String> = before.iter().map(|(k, v)| (*k, v)).collect();
     let a_keys: HashSet<_> = after.iter().map(|(k, _)| *k).collect();
     // Text identical before and after under another key is not a change
     // (re-rendered but same content).
     let before_texts: HashSet<&String> = before.iter().map(|(_, v)| v).collect();
     let after_texts: HashSet<&String> = after.iter().map(|(_, v)| v).collect();
-    let mut d = Diff { total_after: after.len(), ..Default::default() };
-    let mut lines = Vec::new();
+    let mut d = Diff { total_after: after.len(), focus_only: true, ..Default::default() };
+    let focused = |line: &str| line.ends_with(" focused");
+    let mut blurred = None;
+    let mut focus_given = false;
     for (k, v) in after {
         match b.get(k) {
             Some(old) if *old == v => {}
             Some(old) => {
                 d.changed += 1;
-                lines.push(format!("~ {old} ⇒ {v}"));
+                let same_but_focus = old.trim_end_matches(" focused") == v.trim_end_matches(" focused");
+                d.focus_only &= same_but_focus;
+                focus_given |= focused(v);
+                if same_but_focus && focused(old) { blurred = Some(d.lines.len()); }
+                let known = touched.contains(&(k.0, k.1)) && identity(old).is_some() && identity(old) == identity(v);
+                d.lines.push(if known { format!("~ {v}") } else { format!("~ {old} ⇒ {v}") });
             }
             None => {
                 if before_texts.contains(v) {
                     continue;
                 }
                 d.added += 1;
-                lines.push(format!("+ {v}"));
+                focus_given |= focused(v);
+                d.lines.push(format!("+ {v}"));
             }
         }
     }
+    if let Some(line) = blurred.filter(|_| focus_given) { d.lines.remove(line); }
     for (k, v) in before {
         if !a_keys.contains(k) && !after_texts.contains(v) {
             d.removed += 1;
-            lines.push(format!("- {v}"));
+            d.lines.push(format!("- {v}"));
         }
     }
-    if lines.len() > max_lines {
-        let extra = lines.len() - max_lines;
-        lines.truncate(max_lines);
-        lines.push(format!("… and {extra} more changes"));
-    }
-    d.lines = lines;
+    d.focus_only &= d.changed > 0 && d.added + d.removed == 0;
     d
+}
+
+/// Plain texts added in a row before a brief reply leaves the first ones out,
+/// and how many it keeps.
+const BRIEF_RUN: usize = 8;
+const BRIEF_KEEP: usize = 3;
+
+fn plain(line: &str) -> bool {
+    line.starts_with("+ text ")
+}
+
+fn left_out(count: usize) -> String {
+    format!("… {count} added texts left out")
+}
+
+impl Diff {
+    pub(crate) fn cap(&mut self, max_lines: usize) {
+        if self.lines.len() > max_lines {
+            let extra = self.lines.len() - max_lines;
+            // Rather from the middle of a long run of added texts than the
+            // end: the last record and the changes ("40 of 60") come there.
+            let mut at = 0;
+            for run in self.lines.chunk_by(|a, b| plain(a) == plain(b)) {
+                let end = at + run.len();
+                if plain(&run[0]) && run.len() > extra + 1 + BRIEF_KEEP {
+                    let to = end - BRIEF_KEEP;
+                    drop(self.lines.splice(to - extra - 1..to, [left_out(extra + 1)]));
+                    return;
+                }
+                at = end;
+            }
+            self.lines.truncate(max_lines);
+            self.lines.push(format!("… and {extra} more changes"));
+        }
+    }
+
+    /// Of each long run of added plain texts keep the last ones. Controls,
+    /// headings, changes and removals stay.
+    pub(crate) fn brief(&mut self) {
+        let mut lines = Vec::new();
+        for run in self.lines.chunk_by(|a, b| plain(a) == plain(b)) {
+            let out = if plain(&run[0]) && run.len() >= BRIEF_RUN { run.len() - BRIEF_KEEP } else { 0 };
+            if out > 0 { lines.push(left_out(out)); }
+            lines.extend_from_slice(&run[out..]);
+        }
+        self.lines = lines;
+    }
 }
 
 #[cfg(test)]
@@ -624,6 +717,45 @@ mod tests {
         assert!(d.lines[0].starts_with("~ button \"votar\" @e11 ⇒ button \"votado\""));
         assert!(d.lines.iter().any(|l| l == "+ text \"new\""));
         assert!(d.lines.iter().any(|l| l == "- text \"old\""));
+    }
+
+    #[test]
+    fn a_field_the_action_was_for_shows_its_new_state_only() {
+        let k = |n| (0usize, n as NodeId, 0u16, false);
+        let before = [(k(1), "textbox \"Name\" @e5 required focused".to_string()), (k(2), "spinbutton \"Places\" @e6 value=\"1\"".to_string()), (k(3), "combobox \"Topic\" @e7 value=\"--\" disabled".to_string())];
+        let after = [(k(1), "textbox \"Name\" @e5 required".to_string()), (k(2), "spinbutton \"Places\" @e6 value=\"3\" focused".to_string()), (k(3), "combobox \"Topic\" @e7 value=\"--\"".to_string())];
+        let d = diff_touched(&before, &after, &[(0, k(2).1)]);
+        // Who lost the focus follows from who has it; what the action did not
+        // aim at keeps both states.
+        assert_eq!(d.lines, ["~ spinbutton \"Places\" @e6 value=\"3\" focused", "~ combobox \"Topic\" @e7 value=\"--\" disabled ⇒ combobox \"Topic\" @e7 value=\"--\""]);
+        assert!(d.changed == 3 && !d.focus_only);
+        // Focus that goes nowhere is said, and so is a new name.
+        let d = diff_touched(&before[..1], &after[..1], &[(0, k(1).1)]);
+        assert!(d.focus_only && d.lines == ["~ textbox \"Name\" @e5 required"], "{:?}", d.lines);
+        let d = diff_touched(&before[..1], &after[..1], &[]);
+        assert_eq!(d.lines, ["~ textbox \"Name\" @e5 required focused ⇒ textbox \"Name\" @e5 required"]);
+        let d = diff_touched(&[(k(1), "button \"Buy\" @e5".into())], &[(k(1), "button \"Bought\" @e5".into())], &[(0, k(1).1)]);
+        assert_eq!(d.lines, ["~ button \"Buy\" @e5 ⇒ button \"Bought\" @e5"]);
+    }
+
+    #[test]
+    fn a_shortened_diff_keeps_the_last_texts_and_everything_else() {
+        let mut d = Diff { lines: (1..=9).map(|i| format!("+ text \"{i}\"")).collect(), ..Default::default() };
+        d.lines.insert(0, "+ link \"Top\" @e1".into());
+        d.lines.push("~ text \"10 records\" ⇒ text \"20 records\"".into());
+        d.lines.extend((1..=7).map(|i| format!("+ text \"short {i}\"")));
+        d.brief();
+        assert_eq!(d.lines[..6], ["+ link \"Top\" @e1", "… 6 added texts left out", "+ text \"7\"", "+ text \"8\"", "+ text \"9\"", "~ text \"10 records\" ⇒ text \"20 records\""]);
+        assert_eq!(d.lines.len(), 13, "a short run stays whole");
+        // Over the limit, the texts of the middle go before the last changes.
+        let mut d = Diff { lines: (1..=20).map(|i| format!("+ text \"{i}\"")).collect(), ..Default::default() };
+        d.lines.push("~ text \"10\" ⇒ text \"20\"".into());
+        d.cap(15);
+        assert_eq!(d.lines.len(), 15);
+        assert_eq!(d.lines[9..], ["+ text \"10\"", "… 7 added texts left out", "+ text \"18\"", "+ text \"19\"", "+ text \"20\"", "~ text \"10\" ⇒ text \"20\""]);
+        let mut d = Diff { lines: (1..=20).map(|i| format!("- text \"{i}\"")).collect(), ..Default::default() };
+        d.cap(15);
+        assert!(d.lines.len() == 16 && d.lines[15] == "… and 5 more changes");
     }
 
     #[test]

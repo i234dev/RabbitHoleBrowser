@@ -28,12 +28,12 @@ Design goals, in order:
 |--------------|--------------|
 | `open`       | Load a URL (or `back` / `forward` / `reload`); default: short [page summary](#the-page-summary). `find` (string or string array) returns the header, covering-layer warnings and matching passages; `window` and `limit` adjust that search, and `summary=true` adds the overview. Without `find`, `snapshot=true` (alias `full=true`, or any `max_tokens`) returns the full snapshot. Other options: `new_tab`, `context` (isolated-session name), `bot`, `robots`, `allowlist` (narrows the domains from now on, never widens `--allow`; `[]` drops the narrowing), `javascript`, `dialog`. |
 | `snapshot`   | The semantic tree of the page. `ref` expands one element (a truncated list, a collapsed landmark); `max_tokens` (default 2500); `hidden=true` also lists hidden content, marked; `urls=true` shows link targets. |
-| `read`       | Main content as Markdown, without nav/footer/related; without `ref`, starts at the article beginning. Optional `ref` reads that subtree. `max_tokens` defaults to 4000; `offset` counts characters. `links=true` keeps link refs; `links=false` uses plain text. `cites=false` omits same-page superscript citation links; `cites=true` includes them. Use `find` for a particular fact. |
+| `read`       | Main content as Markdown, without nav/footer/related; without `ref`, starts at the article beginning. Optional `ref` reads that subtree, or the section of a heading. `max_tokens` defaults to 4000; `offset` counts characters. `links=true` keeps link refs; `links=false` uses plain text. `cites=false` omits same-page superscript citation links; `cites=true` includes them. Use `find` for a particular fact. |
 | `find`       | Search `text` (string or string array, any term), `role` + `name`, or CSS `selector`. Returns element refs; text searches rank whole-word matches first, then actionable controls, retaining document order within each rank. `window` (default 240 characters; `context` is an alias) selects passages around the first occurrence of each term, capped at three windows per element. Zero keeps the legacy first 120. `limit` counts elements (default 20). |
 | `click`      | Click by ref or `selector` (real hit-tested pointer sequence). `double=true` double-clicks; `hover=true` only hovers. `force=true` permits a normal click even if covered/invisible; double-click requires a real pointer point. `ref="cookies"` rejects a cookie banner. |
 | `type`       | Type `text` into a field with per-key events (`clear=true` replaces), and/or press a `key` (`Enter`, `Tab`, `Escape`, `ArrowDown`, `Backspace`, …). `submit=true` presses Enter afterwards (implicit submission). |
 | `fill`       | No arguments: list forms. `ref=@fN`: list its fields. `values={label|name|id|@eN: value}` fills text, checkbox booleans and select/radio options. Without `ref`, use only `@eN` keys or a page with one form. Stops remaining fields after navigation or document replacement. `submit=true` validates and submits. A single field: `ref=@eN value=…`. |
-| `scroll`     | `direction` (`down`/`up`/`top`/`bottom`, `pages`), `ref` (scroll into view), `until=@eN` or `until="text"` (scroll until visible), `load_more=true` (scroll to the end until the page stops growing, clicking a "load more" button when found). |
+| `scroll`     | `direction` (`down`/`up`/`top`/`bottom`, `pages`), `ref` (scroll into view), `until=@eN` or `until="text"` (scroll until visible; when `max_steps` is not enough it says where the target is), `load_more=true` (scroll to the end until the page stops growing, clicking a "load more" button when found). When a scroll to the end makes the page grow, the reply says so and, once per session, points to `load_more`. `brief=true` shortens the texts it adds. |
 | `screenshot` | PNG of the viewport, the `full` page or one element (`ref`), with set-of-marks: every visible interactive element boxed and labelled with its ref, plus a text legend. Only on demand. |
 | `network`    | The tab's requests: `#id METHOD STATUS type content-type size time path`, with API hints. `id=N` shows a response body (JSON pretty-printed). `filter`, `type`, `all` (include images/fonts/CSS), `limit`. |
 | `tabs`       | `action=list|switch|new|close` tabs (popups appear here), `download` (save an offered download to `path`), `save`/`load` a session (cookies, localStorage, open tabs) to/from a directory, `context` for isolated contexts. |
@@ -100,13 +100,24 @@ omitted. `cites=true` restores those marks; it does not override `links=false`.
 Other superscripts, external links and links to another document are retained.
 The document base URL participates in resolving citation targets.
 
-Prose whitespace, including nonbreaking spaces, is collapsed, and whitespace
-before `, . ; : )` is removed. Code spans and fenced preformatted content retain
+Each run of prose whitespace, nonbreaking spaces included, becomes one space.
+A space of the source is never removed, also before `, . ; : )`, so that a
+quotation can be copied exactly, and none is added inside a word
+(`un<b>believ</b>able` reads `un**believ**able`). With links, inline boxes drawn
+apart (a margin, `inline-block`, flex items, two links in a row) are separated
+by a space although the source has none. Code spans and fenced preformatted content retain
 meaningful spaces and blank lines; code containing backticks uses a longer
 Markdown delimiter. List indentation, link ref syntax and page-content fences
-remain intact. The existing `max_tokens=4000`, character `offset`, and `ref`
-subtree behaviour are unchanged. Benchmark results are tracked separately with
-their measured source revision and conditions.
+remain intact. `max_tokens` is 4000 unless given and `offset` counts characters.
+
+`ref` reads one element. For a heading that is its section: the text up to the
+next heading of the same level or above. A reply that does not hold the whole
+text ends with the call that returns the rest,
+`(continues: read offset=16000 max_tokens=4451; 17804 chars left)`, with `ref`,
+`links` and `cites` repeated when they were given; `max_tokens` is left out when
+the rest exceeds 10,000 tokens. The first line says which characters are shown
+when `offset` is used. Table rows are never dropped. Benchmark results are
+tracked separately with their measured source revision and conditions.
 
 ## The page summary
 
@@ -130,11 +141,14 @@ forms:
 main @e9: 120 links, 8 buttons, 1 inputs; whole page: 310 links, 14 buttons, 2 inputs
 ⟦/page 3f9a1c2b⟧
 An overlay @e200 covers the page: deal with it first (click ref="cookies" rejects cookies).
-Summary only: open … find= or find text= locates facts with context; read without ref starts at the article beginning; snapshot shows the full tree.
+Summary only: find locates facts on it with context; read gives its text from the beginning, or the section of a heading ref; snapshot shows the full tree.
 ```
 
+The advice after `Summary only` comes with the first summary of a session; the
+next ones end with `Summary only.`
+
 * Overlays and dialogs come first (`⚠`), with their buttons.
-* `landmarks`: up to 10 groups with refs; `main` and `search` have priority.
+* `landmarks` (left out when `main`, which the last line has, is the only one): up to 10 groups with refs; `main` and `search` have priority.
   Repeated navigation landmarks share one `nav ×N` entry retaining the first ref
   (use `snapshot ref=@eN` to expand that navigation).
 * `outline`: up to 12 headings, prioritising the two highest heading levels
@@ -142,6 +156,8 @@ Summary only: open … find= or find text= locates facts with context; read with
   indented by level, each with a ref (the link's ref when it is a link).
 * With at most two headings and at least 200 characters of selected main
   content, `text: N chars in main (read shows it)` signals that prose is available.
+  A text of 12,000 characters or more is announced whatever the outline, with the
+  budget that returns it in one call (`read max_tokens=9500 shows it all`).
   `N` counts Unicode scalar values after normalising whitespace and nonempty
   text-node boundaries to one space. It does not count Markdown, refs or an
   added page title, and does not insert the article into the summary.
@@ -149,7 +165,11 @@ Summary only: open … find= or find text= locates facts with context; read with
   6 fields each (label, type, ref, submit button), plus text inputs outside forms.
   Other forms are counted as `… +N formularios sin campos de texto`; `fill` still
   lists all forms and fields.
-* Counts of links, buttons and inputs in `main` and in the whole page.
+* Counts of links, buttons and inputs in `main` and in the whole page
+  (`main @e9 = whole page: 3 links` when they are the same), and of
+  articles when there are two or more (`10 articles`, those inside another not
+  counted). The snapshot says the same after `[main]` and `read` in its first
+  line, because both leave out the boundaries between articles.
 
 The refs are the same ones `snapshot`, `find` and the actions use.
 `open url=… snapshot=true` (or the `snapshot` tool) gives the full tree.
@@ -195,7 +215,8 @@ No matches for: "diciembre de 1989"
 ```
 
 The core result grammar stays `@eN role "snippet" (position)`, with an optional
-position; text matches append `[text: "term", …]` in request order. Occurrences
+position; matches of a search for two or more terms append
+`[text: "term", …]` in request order. Occurrences
 not wholly visible in the returned fragments append `(+N more in this element)`.
 This includes a term whose window did not fit; its presence is still reported.
 Terms are case-insensitive literals; duplicate terms
@@ -210,6 +231,9 @@ for **each element**, including these ellipses, is capped at `3 × window` origi
 Unicode characters before display escaping. Terms are admitted in request order
 when the cap prevents adding another fragment. Small windows can clip a match.
 Lowercase expansions such as `İ` map back to original character positions.
+A matching heading is followed by `section: "…"`, the start of the text under it
+within the same window, unless that text is a result of its own; all the
+sections of one reply share three windows.
 `window=0` is the explicit exception: it preserves the old first-120-character
 clipping. Quotes, backslashes and control characters retain their escaping rules.
 
@@ -255,10 +279,11 @@ Hidden content not shown: 412 chars of text, 3 controls (…). Use hidden=true t
 snapshot   := fence-open NL header NL { line NL } fence-close { NL note }
 fence-open := "⟦page " NONCE "⟧"           ; NONCE: 8 random hex digits per response
 fence-close:= "⟦/page " NONCE "⟧"
-header     := "[page] " QUOTED "  " URL "  status=" INT [ "  scroll=" INT "/" INT ] [ "  frames=" INT ]
+header     := ( "[page] " QUOTED "  " URL "  status=" INT | "[same page] " URL )
+              [ "  scroll=" INT "/" INT ] [ "  frames=" INT ]
 line       := INDENT ( section | items | more )
 INDENT     := { "  " }                      ; nesting: sections, then heading outline
-section    := "[" label [ " " QUOTED ] "]" [ " " REF ] { " " state } [ " src=" URL ] [ "  ⚠ " overlay-note ]
+section    := "[" label [ " " QUOTED ] "]" [ " " REF ] { " " state } [ " " INT " articles" ] [ " src=" URL ] [ "  ⚠ " overlay-note ]
             | "[" label [ " " QUOTED ] "] " REF " collapsed (" summary ")"
 label      := "main" | "nav" | "header" | "footer" | "aside" | "search" | "region"
             | "form" | "dialog" | "group" | "iframe" | "figure" | "article" | …
@@ -268,7 +293,7 @@ item       := "text " QUOTED
             | "heading(" LEVEL ") " QUOTED [ " " REF " → link" ]
             | role [ "(h" LEVEL ")" ] [ " " QUOTED ] [ " " REF ] { " " state } [ " → " URL ]
             [ " (hidden: " reason ")" ]     ; only with hidden=true
-more       := "… +" INT " more items" [ " (" INT " below the viewport)" ] ", expand " REF
+more       := "… +" INT " more items" [ " (" INT " below the viewport)" ] ", expand " REF [ "; the last one:" ]
 REF        := "@e" INT                      ; forms: "@f" INT (in fill output)
 QUOTED     := '"' escaped-text '"'
 state      := "checked" | "unchecked" | "mixed" | "disabled" | "expanded" | "collapsed"
@@ -286,6 +311,9 @@ role       := "link" | "button" | "textbox" | "searchbox" | "checkbox" | "radio"
 control characters, bidi overrides, or the fence brackets `⟦` `⟧` (replaced
 by `|`). Page strings therefore cannot terminate a quote, start a new line,
 or close the fence.
+
+`[same page]` stands for a page whose last header, in the reply before or
+earlier, had this URL and title and status 200.
 
 ### What is included
 
@@ -317,7 +345,8 @@ or close the fence.
 * **Lists** (`ul`/`ol`/tables/`role=list`… and runs of ≥ 6 similar siblings
   such as cards or feed entries) are truncated to the first items, with
   `… +N more items (M below the viewport), expand @eX`; `snapshot ref=@eX`
-  shows the whole list.
+  shows the rest. When the page is scrolled past the first items and the last
+  one is on screen, that one is shown too, after `; the last one:`.
 * **iframes** (same- and cross-origin, `srcdoc`, up to depth 3) are loaded,
   run, and inlined under `[iframe "title"]` with normal refs; clicks inside
   them work. **Shadow DOM** content (script `attachShadow` and declarative
@@ -329,7 +358,8 @@ or close the fence.
 by step: shorter lists (12 → 2 items), shorter text items (400 → 50 chars),
 then collapsing `footer`, `aside`, `nav`, `header`, other regions (in that
 order) into one-line summaries `[footer] @e99 collapsed (34 links, 2 texts)`.
-`main` is never collapsed. As a last resort the output is cut with a note.
+`main` is never collapsed. Shortened texts end in `…` and a note counts them. As
+a last resort the output is cut with a note.
 
 ### Refs
 
@@ -381,7 +411,8 @@ Actions accept `until="ready"`, `until={"text":"ready"}` or
 (default: the configured auto-wait cap, limited to 30 seconds). This observes
 the condition after the action and preserves one deadline through followed
 navigation. A timeout returns a normal result explaining pending work; a batch
-stops at that unmet condition. Synchronous page loads/native I/O keep their
+stops at that unmet condition. A condition that was met says `Wait satisfied.`,
+with the time when it took a second or more. Synchronous page loads/native I/O keep their
 existing network limits, so this is not a hard wall-clock cap for all work.
 
 After `open` and every action the page runs until **settled**, capped by
@@ -399,9 +430,10 @@ If the cap is hit, the result says what was still pending:
 
 The result of an action is:
 
-* **Navigation:** `Clicked @e3 link "Nuevas" → navigated to URL (status 200)`
-  followed by the [page summary](#the-page-summary) of the new page (call
-  `snapshot` for the full tree).
+* **Navigation:** `Clicked @e3 link "Nuevas" → navigated` followed by the
+  [page summary](#the-page-summary) of the new page, whose header has the URL and
+  the status (call `snapshot` for the full tree). The earlier results of a
+  `batch`, cut to one line, say `→ navigated to URL (status 200)`.
 * **Same page:** a diff of the semantic tree, fenced:
 
   ```
@@ -414,8 +446,18 @@ The result of an action is:
   ⟦/page 51c0…⟧
   ```
 
-  `~` changed (same node), `+` added, `-` removed; at most 40 lines. When
-  most of the page changed, a new snapshot is returned instead.
+  `~` changed (same node), `+` added, `-` removed; at most 40 lines. The control
+  that was typed into, filled or clicked shows its new state only
+  (`~ textbox "Email" @e5 value="a@example.test" focused`) unless its name
+  changed, and the control that lost the focus is left out when another line says
+  which one has it. Every other change shows both states. When
+  most of the page changed, a new snapshot is returned instead. Over 40 lines,
+  added texts of the middle go first (`… 7 added texts left out`). When lines were
+  left out, `snapshot ref="changes"` lists all of them until the next action.
+
+  `scroll brief=true` is for feeds whose older entries do not matter: of eight or
+  more plain texts added in a row it keeps the last three and says how many it
+  left out. Links, controls, headings, changes and removals stay.
 * **Only the look changed** (a class toggle, a highlight): the painted
   viewport before and after is compared —
   *"No content change, but the page changed visually: 1 region(s), 20000 px²,
@@ -535,7 +577,10 @@ API hint: the new content (12 items) comes from GET /api/posts?page=2 — read i
 Bodies of API calls, documents and textual responses up to 2 MB are kept
 per tab. **API hints** correlate string values of JSON responses with text
 that appeared in the DOM after an action (or is on the page), so the agent
-can read the data directly instead of scraping it.
+can read the data directly instead of scraping it. `open` and the actions give
+such a hint once; they go on giving them only after `network` has been used,
+because the server cannot know which of its tools a client offers its model. The
+`network` listing always has them.
 
 ## Events
 

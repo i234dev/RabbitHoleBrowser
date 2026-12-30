@@ -13,6 +13,8 @@ use crate::ax::{clip_text, esc, Ax, Kind};
 use crate::overlay::Overlay;
 use crate::refs::RefMap;
 
+/// Text that a `read` without arguments may not return whole (characters).
+const LONG_TEXT: usize = 12_000;
 /// Headings listed in the outline before "+N more".
 const MAX_HEADINGS: usize = 12;
 /// Forms described before "+N more".
@@ -33,9 +35,10 @@ fn landmark_label(role: &str) -> &str {
     }
 }
 
-/// Counts of interactive elements in a subtree.
+/// Counts of articles and interactive elements in a subtree.
 #[derive(Default)]
 struct Counts {
+    articles: usize,
     links: usize,
     buttons: usize,
     inputs: usize,
@@ -44,7 +47,7 @@ struct Counts {
 
 impl Counts {
     fn of(a: &Ax) -> Counts {
-        let mut c = Counts::default();
+        let mut c = Counts { articles: a.articles(), ..Counts::default() };
         a.visit(&mut |x, _| {
             if x.kind == Kind::Control {
                 match x.role.as_str() {
@@ -65,11 +68,9 @@ impl Counts {
                 parts.push(format!("{n} {what}"));
             }
         }
-        if parts.is_empty() {
-            "no controls".into()
-        } else {
-            parts.join(", ")
-        }
+        if parts.is_empty() { parts.push("no controls".to_string()); }
+        if self.articles > 1 { parts.insert(0, format!("{} articles", self.articles)); }
+        parts.join(", ")
     }
 }
 
@@ -157,7 +158,8 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
         }
         let mut line = format!("landmarks: {}", items.join("  "));
         if marks.len() > chosen.len() { line.push_str(&format!("  +{} more", marks.len() - chosen.len())); }
-        out.push(line);
+        // The counts at the end name an only main and its ref.
+        if !matches!(marks[..], [only] if only.role == "main" && only.name.is_empty()) { out.push(line); }
     }
 
     // Heading outline.
@@ -193,12 +195,20 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
     }
 
     // A sparse outline can otherwise look like an empty page even when script
-    // produced substantial prose. Keep articles with a useful outline compact.
-    if heads.len() <= 2 {
-        let chars = crate::read::main_text_chars(page);
-        if chars >= 200 {
-            out.push(format!("text: {chars} chars in main (read shows it)"));
-        }
+    // produced substantial prose. Keep short articles with a useful outline
+    // compact; of a long one, say how long it is and how to read all of it.
+    let chars = crate::read::main_text_chars(page);
+    if chars >= if heads.len() <= 2 { 200 } else { LONG_TEXT } {
+        // Markdown marks and link refs come on top of the text.
+        let budget = (chars * 9 / 32).div_ceil(500) * 500;
+        let how = if budget <= crate::tools::READ_TOKENS {
+            "read shows it".to_string()
+        } else if budget <= crate::tools::READ_WHOLE_TOKENS {
+            format!("read max_tokens={budget} shows it all")
+        } else {
+            "read shows it in parts".to_string()
+        };
+        out.push(format!("text: {chars} chars in main ({how})"));
     }
 
     // Forms, with their fields.
@@ -266,7 +276,8 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
     match main {
         Some(m) => {
             let r = m.reference.map(|r| format!(" @e{r}")).unwrap_or_default();
-            out.push(format!("main{r}: {}; whole page: {}", Counts::of(m).render(), all.render()));
+            let (main, all) = (Counts::of(m).render(), all.render());
+            out.push(if main == all { format!("main{r} = whole page: {all}") } else { format!("main{r}: {main}; whole page: {all}") });
         }
         None => out.push(format!("page: {}", all.render())),
     }

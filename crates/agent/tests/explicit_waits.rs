@@ -131,6 +131,7 @@ fn explicit_find_gone_uses_css_or_role_name_presence_and_zero_is_immediate() {
     run(&mut agent, "click", json!({"ref":button,"until":{"selector":"#state"},"timeout":0}));
     let gone = run(&mut agent, "find", json!({"role":"button","name":"Remove me","gone":true,"wait":1000}));
     assert!(!gone.failed && gone.text.contains("Wait satisfied (gone)"), "{}", gone.text);
+    assert!(run(&mut agent, "find", json!({"text":"never there","gone":true,"wait":500})).text.ends_with("\nWait satisfied (gone)."));
     let absent = run(&mut agent, "find", json!({"selector":"#remove","gone":true,"wait":0}));
     assert!(!absent.failed, "{}", absent.text);
     let present = run(&mut agent, "find", json!({"selector":"#state","gone":true,"wait":0}));

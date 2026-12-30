@@ -21,8 +21,9 @@ fn read_default_keeps_stable_links_but_omits_only_same_page_sup_citations(){
     assert!(text.contains(&format!("[a detailed guide](@e{assigned})")),"{text}");
     assert!(!text.contains("[1]"),"{text}");assert_eq!(refs.lookup(0,citation),None);
     assert!(text.contains("external note")&&text.contains("another page")&&text.contains("m2"),"{text}");
-    assert!(!text.contains(" ,")&&!text.contains(" ;")&&!text.contains(" :")&&!text.contains(" )")&&!text.contains(" ."),"{text}");
-    assert!(text.contains("December 1989,"),"{text}");
+    // The spaces before punctuation are those of the source, and no others.
+    assert!(text.contains("In December 1989 , researchers")&&text.contains("examples ; these")&&text.contains("choices : simple names , readable")&&text.contains("( these points ) . Read"),"{text}");
+    assert!(text.contains("another page](@e")&&text.contains("). Area m2 remains"),"{text}");
 }
 
 #[test]
@@ -43,7 +44,7 @@ fn read_plain_mode_avoids_refs_and_explicit_cites_can_restore_marks(){
 fn read_code_whitespace_backticks_and_blank_lines_are_preserved(){
     let page=page("<!doctype html><main><p>Before <code>a  b , c</code> , after .</p><pre>  alpha  , beta  \n\n\n```\n  end  </pre><p>Next <code>`value`</code>.</p></main>");
     let text=read::read_with_options(&page,&mut RefMap::default(),0,false,false);
-    assert!(text.contains("Before `a  b , c`, after."),"{text}");
+    assert!(text.contains("Before `a  b , c` , after ."),"{text}");
     assert!(text.contains("````\n  alpha  , beta  \n\n\n```\n  end  \n````"),"{text}");
     assert!(text.contains("`` `value` ``"),"{text}");
 }
@@ -146,4 +147,55 @@ fn absolute_nested_sup_citation_and_explicit_citation_ref_obey_the_same_flag(){
     assert!(read::read_subtree_with_options(&page,&mut refs,0,root,false,false).is_empty());
     assert_eq!(read::read_subtree_with_options(&page,&mut refs,0,root,false,true),"[9]");
     assert!(read::read_with_options(&page,&mut refs,0,false,true).contains("[9]"));
+}
+
+/// What an agent quotes must be what the page says: `read` used to drop the
+/// space before a full stop, comma, colon, semicolon or bracket, and to add
+/// one around every inline element.
+#[test]
+fn read_keeps_the_exact_spaces_of_quotations_headings_links_prose_and_code(){
+    let quote="there is no enjoyment like reading! ... When I have a house , or two : a library ; ( and a cat ) .";
+    for (source,expected) in [
+        (format!("<blockquote>{quote}</blockquote>"),format!("> {quote}")),
+        (format!("<blockquote><p>{quote}</p></blockquote>"),format!("> {quote}")),
+        (format!("<p>{quote}</p>"),quote.to_string()),
+        (format!("<h2>{quote}</h2>"),format!("## {quote}")),
+        (format!("<ul><li>{quote}</li></ul>"),format!("- {quote}")),
+        (format!("<div>{quote}</div>"),quote.to_string()),
+        (format!("<p>See <a href='/x'>{quote}</a> now</p>"),format!("See [{quote}](@e1) now")),
+        (format!("<table><tr><td>{quote}</td><td>1</td></tr></table>"),format!("| {quote} | 1 |\n| --- | --- |")),
+        // The space belongs to the text before, or after, an inline element.
+        ("<p>like <b>reading!</b> ... When</p>".into(),"like **reading!** ... When".into()),
+        ("<p>like <a href='/x'>reading! </a>... When</p>".into(),"like [reading!](@e1) ... When".into()),
+        ("<p>Run <code>a  . b</code> . Then <kbd>x</kbd>.</p>".into(),"Run `a  . b` . Then `x`.".into()),
+        ("<p>So <q>wait ...</q> <em>why ?</em></p>".into(),"So wait ... *why ?*".into()),
+        // No space of ours where the source has none.
+        ("<p>un<b>believ</b>able, <a href='/x'>word</a>s, <span>o</span>ne (<a href='/y'>two</a>).</p>".into(),"un**believ**able, [word](@e1)s, one ([two](@e2)).".into()),
+        ("<div>un<b>believ</b>able, <a href='/x'>word</a>s\n  and <span>o</span>ne.</div>".into(),"un**believ**able, [word](@e1)s and one.".into()),
+        ("<ul><li>A<a href='/x'>B</a>.<ul><li>N .</li></ul></li></ul>".into(),"- A[B](@e1).\n  - N .".into()),
+    ] {
+        let page=page(&format!("<!doctype html><main>{source}</main>"));
+        let main=page.doc.descendants(Document::ROOT).find(|&n|page.doc.is_element(n,"main")).unwrap();
+        assert_eq!(read::read_subtree_with_options(&page,&mut RefMap::default(),0,main,true,false),expected,"{source}");
+        if !source.contains("<a ") {
+            assert_eq!(read::read_subtree_with_options(&page,&mut RefMap::default(),0,main,false,false),expected,"{source}");
+        }
+    }
+}
+
+/// Boxes drawn apart are not run together because their source has no space.
+#[test]
+fn read_with_links_separates_boxes_that_are_apart(){
+    for (source,expected) in [
+        ("<p><a href='/1'>1</a><a href='/2'>2</a></p>","[1](@e1) [2](@e2)"),
+        ("<p><span style='margin-right:8px'>Price</span><span>3</span></p>","Price 3"),
+        ("<p>A<span style='display:inline-block'>B</span>, C</p>","A B, C"),
+        ("<p style='display:flex'><b>A</b><i>B</i></p>","**A** *B*"),
+        ("<p>A<span style='display:block'>B</span>.</p>","A B."),
+        ("<p>A<br>B</p>","A B"),
+        ("<p>(see)<a href='/1'>1</a></p>","(see)[1](@e1)"),
+    ] {
+        let page=page(&format!("<!doctype html><main>{source}</main>"));
+        assert_eq!(read::read_with_options(&page,&mut RefMap::default(),0,true,false),expected,"{source}");
+    }
 }

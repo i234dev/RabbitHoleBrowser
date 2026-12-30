@@ -297,7 +297,7 @@ fn forms_fill_validate_submit() {
     assert!(snap.contains("invalid"), "invalid state shown: {snap}");
     // Valid submit navigates.
     let out = ok(&mut a, "fill", json!({ "ref": "@f1", "values": { "Email": "ana@example.test", "user": "ana", "Recordarme": true, "lang": "English" }, "submit": true }));
-    assert!(out.contains("navigated to"), "{out}");
+    assert!(out.contains("→ navigated"), "{out}");
     assert!(out.contains("email=ana%40example.test") && out.contains("remember=on") && out.contains("lang=en"), "{out}");
     assert!(out.contains("Bienvenido"), "{out}");
 }
@@ -483,7 +483,7 @@ fn silent_click_type_enter_and_scroll() {
     assert!(out.contains("no visible effect") && out.contains("no event listeners"), "{out}");
     let q = ref_of(&snap, "textbox \"Consulta\"");
     let out = ok(&mut a, "type", json!({ "ref": q, "text": "conejos", "submit": true }));
-    assert!(out.contains("navigated to") && out.contains("q=conejos"), "{out}");
+    assert!(out.contains("→ navigated") && out.contains("q=conejos"), "{out}");
     ok(&mut a, "open", json!({ "url": "back" }));
     let out = ok(&mut a, "scroll", json!({ "until": "Final de la página" }));
     assert!(out.contains("is visible"), "{out}");
@@ -605,7 +605,7 @@ fn open_returns_a_short_summary() {
     let snap = ok(&mut a, "snapshot", json!({ "ref": link }));
     let la = ref_of(&snap, "link \"A\"");
     let out = ok(&mut a, "click", json!({ "ref": la }));
-    assert!(out.contains("navigated to") && out.contains("h1 \"Arrived at A\" @e") && out.contains("Summary only"), "{out}");
+    assert!(out.contains("→ navigated") && out.contains("h1 \"Arrived at A\" @e") && out.contains("Summary only"), "{out}");
 }
 
 fn find_result_lines(text: &str) -> Vec<&str> {
@@ -774,7 +774,7 @@ fn open_can_find_a_fact_in_one_short_call_with_optional_overview_and_overlay_war
     assert!(both.contains("landmarks:") && both.contains("outline:") && both.contains("forms:") && both.contains("December 1989"), "{both}");
     assert_eq!(both.matches("⟦page ").count(), 1, "{both}");
     let default = ok(&mut a, "open", json!({"url":srv.url("/")}));
-    assert!(default.contains("outline:") && default.contains("open … find=") && default.contains("read without ref starts at the article beginning"), "{default}");
+    assert!(default.contains("outline:") && default.ends_with("\nSummary only."), "{default}");
     let overlay = ok(&mut a, "open", json!({"url":srv.url("/overlay"),"find":"December 1989"}));
     assert!(overlay.contains("⚠ [dialog") && overlay.contains("Reject all") && overlay.contains("December 1989"), "{overlay}");
     assert_eq!(overlay.matches("⟦page ").count(), 1, "{overlay}");
@@ -823,7 +823,7 @@ fn read_dispatch_preserves_link_defaults_and_passes_plain_text_and_citation_opti
     ok(&mut a, "open", json!({"url":srv.url("/")}));
     let default = ok(&mut a, "read", json!({}));
     assert!(default.contains("[guide](@e") && default.contains("[other page](@e"), "{default}");
-    assert!(!default.contains("[1]") && !default.contains(" ,"), "{default}");
+    assert!(!default.contains("[1]") && default.contains(") , area m2. ["), "{default}");
     let plain = ok(&mut a, "read", json!({"links":false}));
     assert!(plain.contains("guide") && plain.contains("other page") && !plain.contains("@e") && !plain.contains("[1]"), "{plain}");
     let cited = ok(&mut a, "read", json!({"links":false,"cites":true}));
@@ -868,13 +868,13 @@ fn article_reading_contract_is_compact_through_tool_dispatch_and_keeps_offsets_a
     assert!(summary.contains("[nav ×5] @e") && summary.contains("h2 \"Late One\"") && summary.contains("h2 \"Late Two\"") && summary.contains("+2 formularios sin campos de texto"), "{summary}");
     let plain = ok(&mut a, "read", json!({"links":false}));
     assert!(plain.chars().count() < 800 && !plain.contains("@e"), "{} chars: {plain}", plain.chars().count());
-    assert!(plain.contains("⟦page ") && plain.contains("⟦/page ") && plain.contains("December 1989,"), "{plain}");
+    assert!(plain.contains("⟦page ") && plain.contains("⟦/page ") && plain.contains("December 1989 ,"), "{plain}");
     let offset = ok(&mut a, "read", json!({"links":false,"offset":10}));
     assert_eq!(body(&offset), body(&plain).chars().skip(10).collect::<String>());
     assert!(body(&plain).chars().count() > 400, "fixture must exercise continuation: {plain}");
     let limited = ok(&mut a, "read", json!({"links":false,"max_tokens":100}));
     assert_eq!(body(&limited).chars().count(), 400);
-    assert!(limited.contains("(continues: read offset=400)"), "{limited}");
+    assert!(limited.contains("(continues: read links=false offset=400; "), "{limited}");
 }
 
 #[test]
@@ -918,7 +918,7 @@ fn search_plain_linked_prose_keeps_visibility_secrets_normal_snapshots_and_node_
     assert_eq!(without_fences(&snapshot_after), without_fences(&snapshot_before));
     assert_eq!(without_fences(&summary_after), without_fences(&summary_before));
     let clicked = ok(&mut a, "click", json!({"ref":link_before}));
-    assert!(clicked.contains("navigated to") && clicked.contains("Arrived"), "{clicked}");
+    assert!(clicked.contains("→ navigated") && clicked.contains("Arrived"), "{clicked}");
 }
 
 
@@ -1029,7 +1029,7 @@ fn find_text_shows_the_container_of_short_matches() {
     let srv = serve(Box::new(move |p| match p { "/" => html(page), "/p" => html(PRODUCT_TABLE), _ => None }));
     let mut a = agent();
     let out = ok(&mut a, "open", json!({ "url": srv.url("/"), "find": "£", "limit": 20 }));
-    let lines: Vec<&str> = out.lines().filter(|l| l.contains("[text: \"£\"]")).collect();
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("@e") && l.contains("£")).collect();
     assert_eq!(lines.len(), 11, "{out}");
     for (i, l) in lines.iter().enumerate() {
         let title = format!("Book {}: An Unusually Long Title About Travelling Across the Islands, Volume {}", i + 1, i + 1);
@@ -1214,4 +1214,144 @@ fn snapshot_reads_skipped_contents_far_down_the_page() {
     ok(&mut a, "open", json!({ "url": srv.url("/") }));
     let text = ok(&mut a, "snapshot", json!({ "full": true }));
     assert!(text.contains("far needle paragraph"), "{text}");
+}
+
+/// Every reply stays in the context of the model: advice is given once.
+#[test]
+fn the_advice_of_a_summary_is_given_once_per_session() {
+    let srv = serve(Box::new(|_| html("<title>T</title><main><h1>T</h1></main>")));
+    let mut a = agent();
+    let first = ok(&mut a, "open", json!({"url": srv.url("/")}));
+    assert!(first.contains("Summary only: find locates facts") && !first.contains("open …"), "{first}");
+    let second = ok(&mut a, "open", json!({"url": srv.url("/2")}));
+    assert!(second.ends_with("\nSummary only."), "{second}");
+}
+
+#[test]
+fn a_navigation_states_its_destination_once_and_each_step_of_a_batch_keeps_it() {
+    let srv = serve(Box::new(|p| match p {
+        "/" => html("<title>Start</title><main><a id=go href=/a>Go</a><a id=gone href=/none>Gone</a></main>"),
+        "/a" => html("<title>Arrived</title><main><h1>Arrived</h1><a id=back href=/>Back</a></main>"),
+        _ => None,
+    }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let out = ok(&mut a, "click", json!({"selector": "#go"}));
+    assert!(out.starts_with("Clicked @e") && out.lines().next().unwrap().ends_with("\"Go\" → navigated"), "{out}");
+    assert_eq!(out.matches(&srv.url("/a")).count(), 1, "{out}");
+    assert!(out.contains("status=200"), "{out}");
+    let out = ok(&mut a, "batch", json!({"steps": [
+        {"tool": "click", "args": {"selector": "#back"}}, {"tool": "click", "args": {"selector": "#go"}}, {"tool": "snapshot"}
+    ]}));
+    assert!(out.contains(&format!("navigated to {} (status 200)", srv.url("/a"))), "{out}");
+}
+
+/// A client may not offer `network` to its model: one hint, not one per batch.
+#[test]
+fn api_hints_come_once_until_the_network_tool_is_used() {
+    let srv = serve(Box::new(|p| match p.split('?').next().unwrap() {
+        "/" => html("<title>Feed</title><main><button id=more>More</button><div id=list></div></main><script>let n=0;more.onclick=async()=>{const r=await fetch('/api?p='+(++n));for(const t of await r.json()){const d=document.createElement('p');d.textContent=t;list.append(d)}}</script>"),
+        "/api" => {
+            let page = p.rsplit('=').next().unwrap();
+            Some((200, "application/json", format!("[\"First story {page}\",\"Second story {page}\"]").into_bytes(), vec![]))
+        }
+        _ => None,
+    }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let more = |a: &mut Agent| ok(a, "click", json!({"selector": "#more"}));
+    assert!(more(&mut a).contains("API hint: the new content (2 items) comes from GET /api?p=1"));
+    let second = more(&mut a);
+    assert!(second.contains("Second story 2") && !second.contains("API hint"), "{second}");
+    ok(&mut a, "network", json!({}));
+    for page in [3, 4] {
+        let out = more(&mut a);
+        assert!(out.contains(&format!("GET /api?p={page}")), "{out}");
+    }
+}
+
+#[test]
+fn a_snapshot_of_the_same_page_does_not_repeat_its_title_and_status() {
+    let srv = serve(Box::new(|p| match p {
+        "/" => html("<title>One  status=200</title><main><h1>H</h1><button onclick=\"document.title='Two'\">Rename</button><p style='height:3000px'>x</p></main>"),
+        _ => Some((404, "text/html", b"<title>None</title><main><p>Nothing here.</p></main>".to_vec(), vec![])),
+    }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let again = ok(&mut a, "snapshot", json!({}));
+    let header = |text: &str| text.lines().nth(1).unwrap().to_string();
+    assert!(header(&again).starts_with(&format!("[same page] {}  scroll=0/", srv.url("/"))), "{again}");
+    ok(&mut a, "click", json!({"selector": "button"}));
+    let renamed = ok(&mut a, "snapshot", json!({}));
+    assert!(header(&renamed).starts_with("[page] \"Two\"") && header(&renamed).contains("  status=200"), "{renamed}");
+    ok(&mut a, "open", json!({"url": srv.url("/none")}));
+    for _ in 0..2 {
+        let missing = ok(&mut a, "snapshot", json!({}));
+        assert!(header(&missing).contains("status=404"), "{missing}");
+    }
+    ok(&mut a, "open", json!({"url": srv.url("/"), "snapshot": true}));
+    let opened = ok(&mut a, "open", json!({"url": srv.url("/"), "snapshot": true}));
+    assert!(header(&opened).starts_with("[page] \"One"), "a page that was loaded again has its own header: {opened}");
+}
+
+#[test]
+fn a_brief_scroll_shortens_the_added_texts_and_the_rest_can_be_asked_for() {
+    let srv = serve(Box::new(|_| html("<title>Feed</title><main><div id=list><p>Entry 0</p></div><p style='height:3000px'>Filler</p><p id=n>1 entries</p></main><script>let n=0,more=true;addEventListener('scroll',()=>{if(!more)return;more=false;for(let i=0;i<30;i++){const p=document.createElement('p');p.textContent='Entry '+(++n);list.append(p)}document.getElementById('n').textContent=(n+1)+' entries'})</script>")));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let e = err(&mut a, "snapshot", json!({"ref": "changes"}));
+    assert!(e.contains("left out no changes"), "{e}");
+    let out = ok(&mut a, "scroll", json!({"direction": "bottom", "brief": true}));
+    assert!(out.contains("… 27 added texts left out\n+ text \"Entry 28\"\n+ text \"Entry 29\"\n+ text \"Entry 30\"\n~ text \"1 entries\" ⇒ text \"31 entries\""), "{out}");
+    assert!(!out.contains("\"Entry 27\"") && out.contains("snapshot ref=\"changes\""), "{out}");
+    let all = ok(&mut a, "snapshot", json!({"ref": "changes"}));
+    assert!((1..=30).all(|i| all.contains(&format!("+ text \"Entry {i}\""))) && all.contains("⇒ text \"31 entries\""), "{all}");
+    let some = ok(&mut a, "snapshot", json!({"ref": "changes", "max_tokens": 100}));
+    assert!(some.contains("more changes; raise max_tokens)"), "{some}");
+    // Not asked for: everything, as before.
+    ok(&mut a, "debug", json!({"eval": "more=true;1"}));
+    let whole = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!((31..=60).all(|i| whole.contains(&format!("+ text \"Entry {i}\""))) && !whole.contains("left out"), "{whole}");
+    assert!(err(&mut a, "snapshot", json!({"ref": "changes"})).contains("left out no changes"));
+}
+
+/// Ten more entries each time the end of the page comes into view.
+fn feed_server(total: usize) -> Server {
+    let page: &'static str = Box::leak("<title>Feed</title><main><h1>Feed</h1><div id=list></div><p role=status id=n></p></main><script>const total=TOTAL;let n=0,busy=false;function add(){for(let i=0;i<10&&n<total;i++){const a=document.createElement('article');a.style.height='90px';a.innerHTML='<p>Entry '+(++n)+'</p><p>Author '+n+' of a line long enough to be cut from a list</p>';list.append(a)}document.getElementById('n').textContent=n+(n<total?' so far':' in all')}add();addEventListener('scroll',()=>{if(busy||n>=total||innerHeight+scrollY<document.documentElement.scrollHeight-5)return;busy=true;setTimeout(()=>{add();busy=false},30)})</script>".replace("TOTAL", &total.to_string()).into_boxed_str());
+    serve(Box::new(move |p| if p == "/" { html(page) } else { None }))
+}
+
+#[test]
+fn the_end_of_a_feed_shows_its_last_record() {
+    let srv = feed_server(100);
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let top = ok(&mut a, "snapshot", json!({"max_tokens": 100}));
+    assert!(!top.contains("the last one:"), "{top}");
+    let end = ok(&mut a, "scroll", json!({"load_more": true, "max_steps": 40}));
+    assert!(end.contains("[main] @e") && end.contains(" 100 articles") && end.contains("100 in all"), "{end}");
+    let (first, last) = end.split_once("; the last one:\n").unwrap_or_else(|| panic!("{end}"));
+    assert!(first.contains("\"Entry 1\"") && !first.contains("\"Entry 100\""), "{end}");
+    assert!(last.contains("\"Entry 100\"") && last.contains("\"Author 100 of a line") && !last.contains("\"Entry 99\""), "{end}");
+    let expand = first.rsplit("expand ").next().unwrap().trim().to_string();
+    let rest = ok(&mut a, "snapshot", json!({"ref": expand, "max_tokens": 9000}));
+    assert!(rest.contains("\"Entry 13\"") && rest.contains("\"Entry 99\"") && rest.contains("\"Entry 100\""), "{rest}");
+}
+
+#[test]
+fn a_scroll_that_makes_the_page_grow_says_so_and_points_to_load_more_once() {
+    let srv = feed_server(60);
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let first = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!(first.starts_with("Scrolled bottom to ") && first.lines().next().unwrap().ends_with(" (the page grew)"), "{first}");
+    assert!(first.contains("\"Entry 20\"") && first.contains("load_more=true"), "{first}");
+    let second = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!(second.contains(" (the page grew)") && !second.contains("load_more"), "{second}");
+    let some = ok(&mut a, "scroll", json!({"load_more": true, "max_steps": 1}));
+    assert!(some.contains("page grew 1 time(s) in 1 steps; it was still growing"), "{some}");
+    let all = ok(&mut a, "scroll", json!({"load_more": true}));
+    assert!(all.contains("60 in all") && !all.contains("still growing"), "{all}");
+    let end = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!(end.lines().next().unwrap().ends_with(" (end of page)"), "{end}");
 }

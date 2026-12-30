@@ -186,7 +186,7 @@ fn debug_follow_is_explicit_and_preserves_form_post_navigation() {
     assert!(result.contains("not followed"), "{result}");
     assert_eq!(agent.tabs[agent.active.unwrap()].frames[0].url.to_string(), server.url("/"));
     let result = call(&mut agent, "debug", &json!({"eval":"new Promise(r=>setTimeout(()=>{document.getElementById('form').submit();r(1)},10))","timeout":500,"follow":true})).unwrap().text;
-    assert!(result.contains("navigated to") && result.contains("/submit"), "{result}");
+    assert!(result.contains("→ navigated") && result.contains("/submit"), "{result}");
     assert_eq!(agent.tabs[agent.active.unwrap()].frames[0].url.to_string(), server.url("/submit"));
     assert!(server.requests.lock().unwrap().iter().any(|(method,path,body)|method=="POST" && path=="/submit" && body=="message=causal"));
 }

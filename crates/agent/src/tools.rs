@@ -19,6 +19,10 @@ use crate::refs::Ref;
 
 /// Default snapshot budget (tokens).
 pub const SNAPSHOT_TOKENS: usize = 2500;
+/// Default budget of `read` (tokens).
+pub(crate) const READ_TOKENS: usize = 4000;
+/// The most text a reply offers to read in one call (tokens).
+pub(crate) const READ_WHOLE_TOKENS: usize = 10_000;
 /// Search windows are measured in original Unicode characters, including ellipses.
 const FIND_CONTEXT: usize = 240;
 const MAX_FIND_CONTEXT: usize = 4096;
@@ -61,7 +65,7 @@ pub fn definitions() -> Vec<Value> {
                 "hidden": { "type": "boolean", "description": "Also list hidden content, marked" },
                 "urls": { "type": "boolean", "description": "Show link targets" }
             } } }),
-        json!({ "name": "read", "description": "Main text as Markdown; default article beginning. find is cheaper for facts; links use refs.",
+        json!({ "name": "read", "description": "Main text as Markdown from its beginning; a heading ref reads its section. Links use refs.",
             "inputSchema": { "type": "object", "properties": {
                 "ref": r.clone(), "max_tokens": { "type": "integer", "description": "Default 4000" }, "offset": { "type": "integer", "description": "Character offset to continue from" },
                 "links": { "type": "boolean", "default": true }, "cites": { "type": "boolean", "default": false }
@@ -87,10 +91,10 @@ pub fn definitions() -> Vec<Value> {
                 "ref": r.clone(), "selector": selector, "values": { "type": "object", "description": "Name/label/@eN values; no ref: @eN keys or one form" },
                 "value": { "description": "Single field value" }, "submit": { "type": "boolean" }, "dialog": dialog, "until": until, "timeout": timeout
             } } }),
-        json!({ "name": "scroll", "description": "Scroll the page or an element into view; until=@eN|text scrolls until visible; load_more=true loads infinite lists.",
+        json!({ "name": "scroll", "description": "Scroll page or element into view; until=@eN|text scrolls until visible; load_more=true loads an infinite list to its end; brief=true shortens added text.",
             "inputSchema": { "type": "object", "properties": {
                 "ref": r.clone(), "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"] }, "pages": { "type": "number" },
-                "until": { "type": "string" }, "load_more": { "type": "boolean" }, "max_steps": { "type": "integer" }
+                "until": { "type": "string" }, "load_more": { "type": "boolean" }, "brief": { "type": "boolean" }, "max_steps": { "type": "integer" }
             } } }),
         json!({ "name": "screenshot", "description": "PNG viewport/full page/element; refs marked by default.",
             "inputSchema": { "type": "object", "properties": {
@@ -271,7 +275,9 @@ fn action_wait(name: &str, a: &Value, default: Duration) -> Result<Option<Action
 
 fn wait_status(observation: &crate::wait::Observation, absent: bool) -> String {
     let status = if observation.matched {
-        format!("Wait satisfied{} after {} ms.", if absent { " (gone)" } else { "" }, observation.elapsed.as_millis())
+        // A wait that took a while is worth knowing; "after 0 ms" is not.
+        let ms = observation.elapsed.as_millis();
+        format!("Wait satisfied{}{}.", if absent { " (gone)" } else { "" }, if ms >= 1000 { format!(" after {ms} ms") } else { String::new() })
     } else if let Some(reason) = &observation.interrupted {
         format!("Wait stopped after {} ms: {reason}.", observation.elapsed.as_millis())
     } else {
@@ -296,7 +302,8 @@ fn dispatch_with_wait(agent: &mut Agent, name: &str, a: &Value, explicit: Option
         out.text.push('\n');
         out.text.push_str(&wait_status(&observation, false));
         let after = agent.items(ti);
-        let delta = crate::snapshot::diff(&before, &after, 40);
+        let mut delta = crate::snapshot::diff_touched(&before, &after, &agent.touched);
+        delta.cap(40);
         if !delta.is_empty() {
             out.text.push_str("\nChanges from before the action through the wait:\n");
             out.text.push_str(&fence(&delta.lines.join("\n")));
@@ -308,6 +315,8 @@ fn dispatch_with_wait(agent: &mut Agent, name: &str, a: &Value, explicit: Option
 /// Run a tool. Errors are user-facing messages.
 pub fn call(agent: &mut Agent, name: &str, args: &Value) -> Result<Out, String> {
     let args = if args.is_null() { json!({}) } else { args.clone() };
+    agent.touched.clear();
+    agent.brief = name == "scroll" && b(&args, "brief").unwrap_or(false);
     // Validate the condition before even the normal background task pump.
     let explicit = action_wait(name, &args, agent.cfg.settle_cap)?;
     // Each inner call applies its own policies/events/waits. Reject an invalid
@@ -369,6 +378,7 @@ fn dispatch(agent: &mut Agent, name: &str, a: &Value) -> Result<Out, String> {
             let ti = agent.tab_index()?;
             agent.ensure_loaded(ti)?;
             let max = n(a, "max_tokens").map(|x| x as usize).unwrap_or(SNAPSHOT_TOKENS).max(100);
+            if s(a, "ref") == Some("changes") { return changes(agent, ti, max); }
             Ok(Out::text(agent.snapshot_text(ti, max, s(a, "ref"), b(a, "hidden").unwrap_or(false), b(a, "urls").unwrap_or(false))?))
         }
         "read" => read(agent, a),
@@ -387,6 +397,7 @@ fn dispatch(agent: &mut Agent, name: &str, a: &Value) -> Result<Out, String> {
         "scroll" => scroll(agent, a),
         "screenshot" => screenshot(agent, a),
         "network" => {
+            (agent.uses_network, agent.hint_network) = (true, true);
             let ti = agent.tab_index()?;
             let tab = &agent.tabs[ti];
             if let Some(id) = n(a, "id") {
@@ -434,6 +445,7 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     let mut succeeded = 0;
     let mut failed = false;
     let mut omitted_png = false;
+    let count = checked.len();
     for (tool, args) in checked {
         // Describe the target or operation, never typed/form values or JS.
         let principal = match tool {
@@ -443,7 +455,10 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             _ => ["url", "selector", "ref", "key", "text", "action", "id", "direction", "filter", "role", "name"].into_iter().find_map(|key| args.get(key)).map(|value| value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())).unwrap_or_else(|| "page".to_string()),
         };
         let principal = clip_text(&principal.split_whitespace().collect::<Vec<_>>().join(" "), 64);
-        let output = match call(agent, tool, &args) {
+        agent.one_line = !full && results.len() + 1 < count;
+        let output = call(agent, tool, &args);
+        agent.one_line = false;
+        let output = match output {
             Ok(output) => output,
             Err(error) => Out { failed: true, ..Out::text(error) },
         };
@@ -615,8 +630,9 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     } else {
         text.push_str(&agent.summary_text(ti)?);
     }
-    if a.get("find").is_none() {
+    if a.get("find").is_none() && agent.hint_network {
         let hints = crate::netinfo::page_hints(&agent.tabs[ti]);
+        agent.hint_network = hints.is_empty() || agent.uses_network || agent.one_line;
         for h in hints.into_iter().take(2) {
             text.push('\n');
             text.push_str(&h);
@@ -625,10 +641,25 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     Ok(Out::text(text))
 }
 
+/// `snapshot ref="changes"`: what the reply of the last action left out.
+fn changes(agent: &Agent, ti: usize, max_tokens: usize) -> Result<Out, String> {
+    let lines = &agent.tabs[ti].changes;
+    if lines.is_empty() { return Err("the reply of the last action left out no changes".into()); }
+    let mut room = max_tokens.saturating_mul(4);
+    let shown = lines.iter().take_while(|line| {
+        let fits = line.chars().count() < room;
+        room = room.saturating_sub(line.chars().count() + 1);
+        fits
+    }).count();
+    let mut text = fence(&lines[..shown].join("\n"));
+    if shown < lines.len() { text.push_str(&format!("\n({} more changes; raise max_tokens)", lines.len() - shown)); }
+    Ok(Out::text(text))
+}
+
 fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     let ti = agent.tab_index()?;
     agent.ensure_loaded(ti)?;
-    let max_chars = n(a, "max_tokens").map(|x| x as usize).unwrap_or(4000).max(100) * 4;
+    let max_chars = n(a, "max_tokens").map(|x| x as usize).unwrap_or(READ_TOKENS).max(100) * 4;
     let offset = n(a, "offset").map(|x| x as usize).unwrap_or(0);
     let tab = &mut agent.tabs[ti];
     let (frame, root) = match s(a, "ref") {
@@ -656,10 +687,28 @@ fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     };
     let total = md.chars().count();
     let body: String = md.chars().skip(offset).take(max_chars).collect();
-    let mut text = format!("{}  ({} chars)\n", page.url, total);
+    let end = offset.saturating_add(max_chars);
+    let part = match (offset, end < total) {
+        (0, _) => String::new(),
+        (from, _) if from >= total => format!("offset={from} is past the end of the "),
+        (from, cut) => format!("{from}–{} of ", if cut { end } else { total }),
+    };
+    let articles = match crate::read::articles(page, root) { 0 | 1 => String::new(), n => format!(", {n} articles") };
+    let mut text = format!("{}  ({part}{total} chars{articles})\n", page.url);
     text.push_str(&fence(&body));
-    if offset + max_chars < total {
-        text.push_str(&format!("\n(continues: read offset={})", offset + max_chars));
+    if end < total {
+        // The rest of the same text: the offset counts in the text these
+        // arguments produce.
+        let mut same = String::new();
+        if let Some(r) = s(a, "ref") { same.push_str(&format!("ref={r} ")); }
+        for key in ["links", "cites"] {
+            if let Some(value) = b(a, key) { same.push_str(&format!("{key}={value} ")); }
+        }
+        let left = total - end;
+        // In one call, unless it would flood the client.
+        let budget = left.div_ceil(4);
+        let whole = if budget > max_chars / 4 && budget <= READ_WHOLE_TOKENS { format!(" max_tokens={budget}") } else { String::new() };
+        text.push_str(&format!("\n(continues: read {same}offset={end}{whole}; {left} chars left)"));
     }
     Ok(Out::text(text))
 }
@@ -966,6 +1015,9 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
     let mut lines = Vec::new();
     let mut total = 0;
     let mut omitted_links = 0;
+    // What follows a matching heading; all of it within three windows.
+    let mut section_room = context.saturating_mul(3);
+    let mut geometry: HashMap<usize, crate::ax::GeoMap> = HashMap::new();
     for (frame, node, role_name, passages, reference) in candidates {
         let ok_role = role.as_ref().map(|r| role_name == *r || (r == "textbox" && role_name == "searchbox")).unwrap_or(true);
         let ok_name = name.as_ref().map(|n| passages.iter().any(|p| p.to_lowercase().contains(n.as_str()))).unwrap_or(true);
@@ -1002,7 +1054,8 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
         } else { &passage_hits };
         let (snippet, shown) = search_snippet(&passages, snippet_hits, context);
         let mut line = format!("@e{reference} {role_name} \"{}\"{position}", esc(&snippet));
-        if let Some(terms) = terms {
+        // With one term, every result is a match of that term.
+        if let Some(terms) = terms.filter(|terms| terms.len() > 1) {
             let labels: Vec<_> = terms.iter().zip(&counts).filter(|(_, count)| **count > 0).map(|(term, _)| format!("\"{}\"", esc(term))).collect();
             line.push_str(&format!(" [text: {}]", labels.join(", ")));
         }
@@ -1013,13 +1066,25 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
         if terms.is_some() && context > 0 && own_len < context {
             let empty = HashSet::new();
             let page = &tab.frames[frame];
-            if let Some((text, link)) = match_container(page, node, own_len, context, matched.get(&frame).unwrap_or(&empty)) {
+            let others = matched.get(&frame).unwrap_or(&empty);
+            let mut section = String::new();
+            if role_name == "heading" && section_room > 0 {
+                let geo = geometry.entry(frame).or_insert_with(|| crate::ax::GeoMap::build(page));
+                section = crate::read::section_excerpt(page, geo, node, others, context.min(section_room));
+            }
+            let section_len = section.chars().count();
+            // Of a card, the whole card; not just the wrapper of a heading.
+            let container = match_container(page, node, own_len, context, others).filter(|(text, _)| text.chars().count() >= own_len + section_len);
+            if let Some((text, link)) = container {
                 line.push_str(&format!("  in: \"{}\"", esc(&text)));
                 if let Some(l) = link.filter(|&l| l != node) {
                     let label = clip_text(&crate::ax::content_text(page, l), 60);
                     let r = tab.refs.assign(frame, l, "link", &label);
                     line.push_str(&format!("  link @e{r}"));
                 }
+            } else if !section.is_empty() {
+                section_room -= section_len;
+                line.push_str(&format!("  section: \"{}\"", esc(&section)));
             }
         }
         lines.push(line);
@@ -1147,6 +1212,7 @@ fn type_(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         }
     };
     let frame = target.map(|t| t.0).unwrap_or(0);
+    agent.touched = target.into_iter().collect();
     let label = target.map(|(f, nd)| agent.describe_ref(ti, f, nd)).unwrap_or_else(|| "the page".into());
     let before = agent.before_state(ti);
     let engine=&agent.engine;
@@ -1352,6 +1418,7 @@ fn fill(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             }
         };
         frame = field_frame;
+        agent.touched.push((field_frame, fields[field_index].node));
         let document = agent.tabs[ti].frames[frame].doc.weak_identity();
         let result = agent.tabs[ti].frames.with_page(&agent.engine,frame,|page| crate::forms::set_field_with_outcome(&agent.engine,page,&fields,field_index,&operation.value)).and_then(|result|result);
         match result {
@@ -1542,11 +1609,23 @@ fn scroll(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         crate::actions::merge(&mut outcome, agent.engine.dispatch_window_event(page, "scroll"));
         let at_end = (y - max).abs() < 1.0 && dir != "up" && dir != "top";
         what = format!("Scrolled {dir} to {}/{}{}", y.round(), max.round(), if at_end { " (end of page)" } else { "" });
-        return Ok(Out::text(agent.finish_action(ti, 0, before, outcome, None, &what, None)?));
+        let mut text = agent.finish_action(ti, 0, before, outcome, None, &what, None)?;
+        // The end that was reached is not the end any more: more was loaded.
+        let page = &agent.tabs[ti].frames[0];
+        let now = (page.content_height() - page.viewport.height).max(0.0);
+        let stays = text.strip_prefix(&what).is_some_and(|rest| !rest.starts_with(" →"));
+        if at_end && stays && now > max + 1.0 {
+            text.replace_range(..what.len(), &format!("Scrolled {dir} to {}/{} (the page grew)", y.round(), now.round()));
+            if !agent.one_line && !std::mem::replace(&mut agent.feed_known, true) {
+                text.push_str("\nThis page loads more at its end: scroll load_more=true goes on to the last item in one call.");
+            }
+        }
+        return Ok(Out::text(text));
     }
     // Repeated scrolling: until a target is visible, or to load more.
     let mut steps = 0;
     let mut grew = 0;
+    let mut growing = false;
     let mut found = false;
     let mut last_height = agent.tabs[ti].frames[0].content_height();
     while steps < max_steps {
@@ -1574,7 +1653,8 @@ fn scroll(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         outcome.dialogs.extend(s.dialogs);
         outcome.new_windows.extend(s.new_windows);
         let h = page.content_height();
-        if h > last_height + 1.0 {
+        growing = h > last_height + 1.0;
+        if growing {
             grew += 1;
             last_height = h;
         } else if at_bottom {
@@ -1591,9 +1671,11 @@ fn scroll(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         if !found && visible_target(agent, ti, u)? {
             found = true;
         }
-        what = if found { format!("Scrolled until {u} is visible ({steps} steps)") } else { format!("Scrolled {steps} steps; {u} is still not visible") };
+        what = if found { format!("Scrolled until {u} is visible ({steps} steps)") } else { format!("Scrolled {steps} steps; {u} is still not visible: {}", whereabouts(agent, ti, u)) };
     } else {
-        what = format!("Scrolled to load more: page grew {grew} time(s) in {steps} steps");
+        agent.feed_known = true;
+        let more = if growing { "; it was still growing, repeat to go on" } else { "" };
+        what = format!("Scrolled to load more: page grew {grew} time(s) in {steps} steps{more}");
     }
     Ok(Out::text(agent.finish_action(ti, 0, before, outcome, None, &what, None)?))
 }
@@ -1619,6 +1701,29 @@ fn click_load_more(agent: &mut Agent, ti: usize, outcome: &mut ScriptOutcome) ->
     }
     crate::actions::merge(outcome, o);
     outcome.navigation.is_none()
+}
+
+/// Where a target that scrolling did not reach is, and how to get there.
+fn whereabouts(agent: &mut Agent, ti: usize, u: &str) -> String {
+    let needle = u.to_lowercase();
+    let mut target = None;
+    if u.starts_with('@') {
+        target = agent.resolve(ti, u).ok().map(|(_, node)| (node, String::new(), String::new()));
+    } else {
+        let (root, _, _) = agent.tree(ti, false);
+        root.visit(&mut |x, _| {
+            if target.is_none() && x.frame == 0 && x.rect.is_some() && x.name.to_lowercase().contains(&needle) {
+                target = Some((x.node, x.role.clone(), clip_text(&x.name, 60)));
+            }
+        });
+    }
+    let tab = &mut agent.tabs[ti];
+    let page = &tab.frames[0];
+    let place = target.and_then(|(node, role, name)| page.rect_of(node).map(|r| (node, role, name, r.y)));
+    let Some((node, role, name, y)) = place else { return "it is not in the visible text of the page".into() };
+    let way = if y < page.page_scroll.1 { "above" } else { "further down" };
+    let r = if u.starts_with('@') { u.to_string() } else { format!("@e{}", tab.refs.assign(0, node, &role, &name)) };
+    format!("it is {way}; scroll ref={r} goes there")
 }
 
 /// Is the target (a ref, or text) inside the viewport?
