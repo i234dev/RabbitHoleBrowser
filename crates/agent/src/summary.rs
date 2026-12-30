@@ -275,7 +275,8 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
     match main {
         Some(m) => {
             let r = m.reference.map(|r| format!(" @e{r}")).unwrap_or_default();
-            out.push(format!("main{r}: {}; whole page: {}", Counts::of(m).render(), all.render()));
+            let (main, all) = (Counts::of(m).render(), all.render());
+            out.push(if main == all { format!("main{r} = whole page: {all}") } else { format!("main{r}: {main}; whole page: {all}") });
         }
         None => out.push(format!("page: {}", all.render())),
     }

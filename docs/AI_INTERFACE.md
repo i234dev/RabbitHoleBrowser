@@ -165,7 +165,8 @@ next ones end with `Summary only.`
   6 fields each (label, type, ref, submit button), plus text inputs outside forms.
   Other forms are counted as `… +N formularios sin campos de texto`; `fill` still
   lists all forms and fields.
-* Counts of links, buttons and inputs in `main` and in the whole page, and of
+* Counts of links, buttons and inputs in `main` and in the whole page
+  (`main @e9 = whole page: 3 links` when they are the same), and of
   articles when there are two or more (`10 articles`, those inside another not
   counted). The snapshot says the same after `[main]` and `read` in its first
   line, because both leave out the boundaries between articles.
