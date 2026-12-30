@@ -193,7 +193,7 @@ impl Page {
         roots.sort_unstable();
         if !roots.is_empty() {
             let source_id = sheet.source_id.rotate_left(17) | 1;
-            self.sheets.push(Stylesheet { shadow_scopes: roots, source_id, ..sheet.clone() });
+            self.sheets.push(Stylesheet { shadow_scopes: roots, shadow_places: Vec::new(), source_id, ..sheet.clone() });
         }
         self.sheets.push(sheet);
     }
