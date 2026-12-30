@@ -385,14 +385,17 @@
   const nativeFetch = g.fetch;
   // Workers have no document: their URLs resolve against their location.
   const baseURL = () => (g.document ? g.document.baseURI : String(g.location && g.location.href));
-  hidden(g, 'fetch', function fetch(input, init) {
+  const timed = (send) => function fetch(input, init) {
     const start = nativeNow();
     let url;
     try { url = new URL(input instanceof g.Request ? input.url : String(input), baseURL()).href; } catch (e) { url = String(input); }
-    const p = nativeFetch.call(this, input, init);
+    const p = send.call(this, input, init);
     p.then((r) => { if (rtOn) rt().fetched(url, start, r); }, () => { if (rtOn) rt().fetched(url, start, null); });
     return p;
-  });
+  };
+  hidden(g, 'fetch', timed(nativeFetch));
+  // (What a FontFace asks for, under a directive of its own.)
+  hidden(N, 'fetchFont', timed(N.fetchFont));
   if (g.XMLHttpRequest) {
     const nativeOpen = g.XMLHttpRequest.prototype.open, nativeSend = g.XMLHttpRequest.prototype.send;
     hidden(g.XMLHttpRequest.prototype, 'open', function open(method, url) { hidden(this, S, { url: (() => { try { return new URL(url, baseURL()).href; } catch (e) { return String(url); } })() }); return nativeOpen.apply(this, arguments); });
