@@ -2300,7 +2300,7 @@ impl Drop for ScriptHost {
         let nodes: Vec<_> = self.state.borrow().wrappers.values().copied().collect();
         canvas2d::document_gone(self.agent.realm_mut(), self.serial, &nodes, alone);
         if !alone {
-            agent::release_document(&self.state);
+            agent::release_document(self.agent.realm_mut(), &self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }
         for pending in &mut self.state.borrow_mut().pending_fetches {

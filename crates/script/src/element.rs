@@ -135,7 +135,7 @@ fn set_attribute_inner(realm: &mut Realm, n: NodeRef, name: &str, value: Option<
     if let Some(ty) = name.strip_prefix("on") {
         // A new content attribute value replaces the compiled (or
         // deactivated) handler.
-        state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
+        crate::host::set_inline_handler(realm, n, ty, None);
         if value.is_some() && n.doc == 0 && with_doc(0, |doc| doc.is_connected(n.node)) {
             // Content Security Policy checks (and reports) the handler of a
             // connected element as it is set; others when first used.

@@ -1266,9 +1266,15 @@ pub(crate) fn move_frame_roots(realm: &mut Realm, from: NodeRef, to: NodeRef, wr
             realm.extra_roots.swap_remove(index);
         }
     }
+    let owner = wrapper.and_then(|wrapper| host_obj(realm, &Value::Object(wrapper)));
     for handler in handlers {
-        root_listener(realm, TargetKey::Node(to), handler);
-        unroot_listener(realm, TargetKey::Node(from), handler);
+        root_listener(realm, TargetKey::Node(to), None, handler);
+        match (old_roots, owner, handler.as_object()) {
+            (Some(roots), ..) => remove_root(realm, roots, handler),
+            // (The table does not lead from the old node to the wrapper any more.)
+            (None, Some(owner), Some(handler)) => realm.heap.unlink(owner, handler),
+            _ => {}
+        }
     }
 }
 
@@ -1278,24 +1284,84 @@ pub(crate) fn move_frame_reference(realm: &mut Realm, object: ObjectId, from: u3
     }
 }
 
-pub(crate) fn root_listener(realm: &mut Realm, target: TargetKey, cb: &Value) {
-    if let TargetKey::Node(node) = target {
-        if let Some(roots) = frame_roots(realm, node.doc) {
-            add_root(realm, roots, cb);
-            return;
-        }
-    }
-    root_value(realm, cb);
+/// The object that what belongs to `node` is linked to: its wrapper (or what
+/// that is a proxy of), if it has one that lives.
+fn node_owner(realm: &Realm, node: NodeRef) -> Option<ObjectId> {
+    let wrapper = crate::agent::wrapper_of(realm, node)?;
+    // (Those of a frame that is gone may be dead, not yet forgotten.)
+    if node.doc & FRAME_DOC != 0 && (realm.heap.try_get(wrapper).is_none() || node_of(realm, &Value::Object(wrapper)) != Some(node)) { return None; }
+    host_obj(realm, &Value::Object(wrapper))
 }
 
-pub(crate) fn unroot_listener(realm: &mut Realm, target: TargetKey, cb: &Value) {
-    if let TargetKey::Node(node) = target {
-        if let Some(roots) = frame_roots(realm, node.doc) {
-            remove_root(realm, roots, cb);
-            return;
-        }
+/// Keep `value` for as long as the wrapper of `node` lives. (A node of a
+/// bridged document has a group of roots for that instead.)
+/// `this` is what script called with, if it did: finding the wrapper costs a look into its table.
+pub(crate) fn keep_on_node(realm: &mut Realm, node: NodeRef, this: Option<&Value>, value: ObjectId) {
+    if let Some(owner) = this.and_then(|this| owner_at_hand(realm, node, this)) {
+        realm.heap.link(owner, value);
+        return;
     }
-    unroot_value(realm, cb);
+    let wrapper = wrap(realm, node);
+    if let Some(owner) = host_obj(realm, &wrapper) { realm.heap.link(owner, value); }
+}
+
+/// [`node_owner`] of `node`, when `this` is its wrapper.
+fn owner_at_hand(realm: &Realm, node: NodeRef, this: &Value) -> Option<ObjectId> {
+    let owner = host_obj(realm, this).filter(|&owner| realm.host_data::<HeldNode>(owner).is_some_and(|held| held.wrapper))?;
+    #[cfg(any(test, debug_assertions))]
+    assert_eq!(Some(owner), node_owner(realm, node), "a second wrapper of {node:?}");
+    let _ = node;
+    Some(owner)
+}
+
+/// The compiled handler of the `on<ty>` attribute of `node` is `handler` (null:
+/// none, until the attribute changes), or nothing is known of it (`None`).
+pub(crate) fn set_inline_handler(realm: &mut Realm, node: NodeRef, ty: &str, handler: Option<Value>) {
+    let key = (node, ty.to_string());
+    let old = match &handler {
+        Some(handler) => {
+            root_listener(realm, TargetKey::Node(node), None, handler);
+            state().borrow_mut().inline_handlers.insert(key, handler.clone())
+        }
+        None => state().borrow_mut().inline_handlers.remove(&key),
+    };
+    if let Some(old) = old.filter(Value::is_object) {
+        unroot_listener(realm, TargetKey::Node(node), None, &old);
+    }
+}
+
+/// Keep `cb` for as long as it listens on `target` and `target` lives: a
+/// function that uses its target goes with it.
+pub(crate) fn root_listener(realm: &mut Realm, target: TargetKey, this: Option<&Value>, cb: &Value) {
+    let Some(callback) = cb.as_object() else { return };
+    match target {
+        TargetKey::Node(node) => match frame_roots(realm, node.doc) {
+            Some(roots) => add_root(realm, roots, cb),
+            None => keep_on_node(realm, node, this, callback),
+        },
+        TargetKey::Object(object) => realm.heap.link(object, callback),
+        TargetKey::Window => root_value(realm, cb),
+    }
+}
+
+pub(crate) fn unroot_listener(realm: &mut Realm, target: TargetKey, this: Option<&Value>, cb: &Value) {
+    let Some(callback) = cb.as_object() else { return };
+    match target {
+        TargetKey::Node(node) => match frame_roots(realm, node.doc) {
+            Some(roots) => remove_root(realm, roots, cb),
+            None => if let Some(owner) = this.and_then(|this| owner_at_hand(realm, node, this)).or_else(|| node_owner(realm, node)) { realm.heap.unlink(owner, callback); },
+        },
+        TargetKey::Object(object) => realm.heap.unlink(object, callback),
+        TargetKey::Window => unroot_value(realm, cb),
+    }
+}
+
+/// The targets of `st` that are not nodes keep none of its listeners any more.
+pub(crate) fn unlink_listeners(realm: &mut Realm, st: &HostState) {
+    realm.heap.unlink_all(st.listeners.iter().filter_map(|(target, list)| match target {
+        TargetKey::Object(object) => Some((*object, list)),
+        _ => None,
+    }).flat_map(|(object, list)| list.iter().filter_map(move |listener| Some((object, listener.callback.as_object()?)))));
 }
 
 pub(crate) fn cached_child_list(realm: &mut Realm, n: NodeRef) -> Option<(ObjectId, u64, Option<NodeId>)> {
@@ -1303,6 +1369,9 @@ pub(crate) fn cached_child_list(realm: &mut Realm, n: NodeRef) -> Option<(Object
     let st = st.borrow();
     let cached = st.child_lists.get(&n).copied()?;
     if !is_bridged_doc(n.doc) {
+        // (That of a node of another realm goes with its wrapper, which this
+        // table does not hold: it may be dead, not yet swept or forgotten.)
+        if n.doc != 0 { realm.heap.upgrade_weak(cached.0)?; }
         return Some(cached);
     }
     let roots = st.frame_roots.get(&n.doc)?;
@@ -1371,7 +1440,7 @@ fn create_wrapper(realm: &mut Realm, n: NodeRef) -> Value {
     });
     let p = proto(proto_name);
     let id = realm.new_object_with_proto(Some(p));
-    hold_node(realm, id, n);
+    hold_node_as(realm, id, n, true);
     realm.set_class_name(id, class_name);
     let factory_name = match proto_name {
         "HTMLFormElement" => Some("formWrapper"),
@@ -1461,6 +1530,8 @@ pub(crate) struct HeldNode {
     /// The realm (serial, see [`crate::agent`]) whose documents `node` is
     /// relative to.
     pub(crate) serial: u64,
+    /// The object is the wrapper of the node (or what that is a proxy of), not another that names it.
+    wrapper: bool,
     /// A frame keeps its browsing-context id when it replaces its document.
     frame_document: Option<rabbithole_dom::DocumentWeak>,
     frame_arena: Option<FrameDocument>,
@@ -1474,7 +1545,12 @@ impl HeldNode {
     pub(crate) fn in_owner(node: NodeRef, serial: u64) -> Self {
         let frame_arena = FrameDocument::lookup(node.doc);
         let frame_document = if frame_arena.is_none() { frame_document_identity(node.doc) } else { None };
-        Self { node, serial, frame_document, frame_arena }
+        Self { node, serial, wrapper: false, frame_document, frame_arena }
+    }
+
+    /// The node moved to another document.
+    pub(crate) fn move_to(&mut self, node: NodeRef, serial: u64) {
+        *self = Self { wrapper: self.wrapper, ..Self::in_owner(node, serial) };
     }
 
     pub(crate) fn resolve(&self, realm: &Realm) -> Option<NodeRef> {
@@ -1509,7 +1585,12 @@ pub(crate) fn document_focused_node(doc: u32) -> Option<NodeId> {
 
 /// Attach a node of the running realm to an object.
 pub(crate) fn hold_node(realm: &mut Realm, obj: ObjectId, node: NodeRef) {
-    realm.set_host_data(obj, Box::new(HeldNode::new(node)), rabbithole_js::Holds::Node);
+    hold_node_as(realm, obj, node, false);
+}
+
+fn hold_node_as(realm: &mut Realm, obj: ObjectId, node: NodeRef, wrapper: bool) {
+    let held = HeldNode { wrapper, ..HeldNode::new(node) };
+    realm.set_host_data(obj, Box::new(held), rabbithole_js::Holds::Node);
     hold_frame_roots(realm, node.doc, obj);
 }
 
@@ -1616,34 +1697,22 @@ pub(crate) fn forget_objects(realm: &mut Realm, dead: &[ObjectId]) -> bool {
     }
     let dead: HashSet<ObjectId> = dead.iter().copied().collect();
     for state in states {
-        let mut callbacks: HashMap<ObjectId, usize> = HashMap::default();
-        let root_array = {
-            let mut st = state.borrow_mut();
-            for &object in &dead {
-                let key = TargetKey::Object(object);
-                if !st.listeners.contains_key(&key) { continue; }
-                for listener in st.listeners.remove(&key).into_iter().flatten() {
-                    listener.removed.set(true);
-                    if let Some(callback) = listener.callback.as_object() { *callbacks.entry(callback).or_default() += 1; }
-                    st.listener_counts.remove(&(key, listener.ty));
-                }
+        let mut st = state.borrow_mut();
+        for &object in &dead {
+            let key = TargetKey::Object(object);
+            if !st.listeners.contains_key(&key) { continue; }
+            for listener in st.listeners.remove(&key).into_iter().flatten() {
+                listener.removed.set(true);
+                st.listener_counts.remove(&(key, listener.ty));
             }
-            st.observers.retain(|reg| !dead.contains(&reg.observer) && !dead.contains(&reg.target_object));
-            st.element_toggle_tasks.retain(|wrapper, _| !dead.contains(wrapper));
-            st.pending_selectedcontent_updates.retain(|wrapper| !dead.contains(wrapper));
-            st.aria_references.retain(|owner, _| !dead.contains(owner));
-            for list in st.aria_references.values_mut().flat_map(|references| references.values_mut()) {
-                list.retain(|element| !dead.contains(element));
-            }
-            st.root_array
-        };
-        if callbacks.is_empty() || realm.heap.try_get(root_array).is_none() { continue; }
-        if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(root_array).kind {
-            elements.retain(|e| match e.as_object().and_then(|o| callbacks.get_mut(&o)) {
-                Some(left) if *left > 0 => { *left -= 1; false }
-                _ => true,
-            });
-            *length = elements.len() as u32;
+        }
+        st.observers.retain(|reg| !dead.contains(&reg.observer) && !dead.contains(&reg.target_object));
+        st.child_lists.retain(|_, (list, ..)| !dead.contains(list));
+        st.element_toggle_tasks.retain(|wrapper, _| !dead.contains(wrapper));
+        st.pending_selectedcontent_updates.retain(|wrapper| !dead.contains(wrapper));
+        st.aria_references.retain(|owner, _| !dead.contains(owner));
+        for list in st.aria_references.values_mut().flat_map(|references| references.values_mut()) {
+            list.retain(|element| !dead.contains(element));
         }
     }
     true

@@ -645,6 +645,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
             let from_e = NodeRef { doc: *doc, node: from.node };
             let Ok(mut st) = state.try_borrow_mut() else { continue };
             st.render.node_adopted(from_e);
+            st.child_lists.remove(&from_e);
             if let Some(obj) = st.wrappers.remove(&from_e) {
                 wrapper = Some((*index, obj));
             }
@@ -692,7 +693,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
             if let Some(h) = realm.host_data_mut::<HeldNode>(target) {
                 let changed_owner = h.serial != destination_serial;
                 let uses_realm_roots = !crate::host::is_bridged_doc(h.node.doc) && !crate::host::is_bridged_doc(dest_ref.doc);
-                *h = HeldNode::in_owner(dest_ref, destination_serial);
+                h.move_to(dest_ref, destination_serial);
                 if changed_owner {
                     // The creation realm's prototype stays on an adopted node.
                     // Trace its current owner separately, replacing any old edge.
@@ -817,11 +818,12 @@ pub(crate) use node_read;
 
 /// The document of a realm sharing an agent went away (its host is
 /// dropped while other realms live on): its listeners and timers are
-/// released (their callbacks stay rooted with the realm's other
-/// internals). The realm's objects stay usable, its nodes are those of
-/// its retired document.
-pub(crate) fn release_document(state: &Rc<RefCell<HostState>>) {
+/// released, also from the targets that keep them (what else calls back
+/// stays rooted with the realm). The realm's objects stay usable, its
+/// nodes are those of its retired document.
+pub(crate) fn release_document(realm: &mut Realm, state: &Rc<RefCell<HostState>>) {
     let Ok(mut st) = state.try_borrow_mut() else { return };
+    crate::host::unlink_listeners(realm, &st);
     st.focused = None;
     st.listeners.clear();
     st.listener_counts.clear();

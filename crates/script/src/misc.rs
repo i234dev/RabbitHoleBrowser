@@ -864,7 +864,7 @@ fn run_abort_steps(realm: &mut Realm, sig: ObjectId) {
             let capture = realm.get_str(r, "capture").map(|c| realm.to_boolean(&c)).unwrap_or(false);
             let keys: Vec<TargetKey> = state().borrow().listeners.keys().copied().collect();
             for k in keys {
-                crate::events::remove_listener(realm, k, &ty, &cb, capture);
+                crate::events::remove_listener(realm, k, &ty, &cb, capture, None);
             }
         }
     }

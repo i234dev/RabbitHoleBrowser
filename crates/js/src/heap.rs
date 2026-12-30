@@ -1404,6 +1404,8 @@ pub struct Heap {
     /// Slots freed by a sweep whose numbers the host still knows (see
     /// [`crate::Realm::set_host_keyed`]): not given again until it forgot them.
     withheld: Vec<u32>,
+    /// Pairs of an object and another that lives as long as it (see [`Heap::link`]).
+    links: Vec<(ObjectId, ObjectId)>,
     /// How many of them are from before the running sweep.
     withheld_before: usize,
     pub allocated_since_gc: usize,
@@ -1504,6 +1506,7 @@ impl Heap {
             sweep_end: 0,
             swept: Vec::new(),
             withheld: Vec::new(),
+            links: Vec::new(),
             withheld_before: 0,
             allocated_since_gc: 0,
             live_count: 0,
@@ -1673,6 +1676,35 @@ impl Heap {
         }
     }
 
+    /// Keep `value` for as long as `owner` lives, or until [`Heap::unlink`].
+    /// For what the host has in its own tables and only uses with `owner`.
+    pub fn link(&mut self, owner: ObjectId, value: ObjectId) {
+        self.links.push((owner, value));
+    }
+
+    /// Undo one [`Heap::link`].
+    pub fn unlink(&mut self, owner: ObjectId, value: ObjectId) {
+        if let Some(at) = self.links.iter().rposition(|&link| link == (owner, value)) {
+            self.links.swap_remove(at);
+            self.shade_value(&Value::Object(value));
+        }
+    }
+
+    /// Undo one [`Heap::link`] for each of `gone`.
+    pub fn unlink_all(&mut self, gone: impl Iterator<Item = (ObjectId, ObjectId)>) {
+        let mut left: std::collections::HashMap<(ObjectId, ObjectId), usize> = Default::default();
+        for link in gone {
+            *left.entry(link).or_default() += 1;
+            self.shade_value(&Value::Object(link.1));
+        }
+        if !left.is_empty() {
+            self.links.retain(|link| match left.get_mut(link) {
+                Some(n) if *n > 0 => { *n -= 1; false }
+                _ => true,
+            });
+        }
+    }
+
     /// Objects in use. A sweep under way has emptied the slots it freed but
     /// only takes them off `live_count` when it ends, so they are not counted.
     pub fn live_objects(&self) -> usize {
@@ -1838,6 +1870,7 @@ impl Heap {
         const QUEUE: usize = 16;
         const QUEUE_PARTS: usize = 8;
         let mut queue = [0u32; QUEUE];
+        let mut rounds = 0;
         loop {
             {
                 let Heap { objects, marks, grey, weak, ephemerons, weak_realms, .. } = self;
@@ -1914,7 +1947,7 @@ impl Heap {
             // WeakMap / WeakSet entries whose key is reachable keep their
             // value (which may make more keys reachable): repeat until
             // nothing new is marked.
-            let Heap { objects, marks, grey, weak, ephemerons, .. } = self;
+            let Heap { objects, marks, grey, weak, ephemerons, links, .. } = self;
             ephemerons.clear();
             for &w in weak.iter() {
                 if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = &objects[w as usize] {
@@ -1932,12 +1965,27 @@ impl Heap {
                     }
                 }
             }
+            // The same for links. (Most owners are marked by now, and the rest
+            // is dead: only a long chain is worth a table of who waits.)
+            rounds += 1;
+            for &(owner, value) in links.iter() {
+                if marks[value.0 as usize] == WHITE {
+                    if marks[owner.0 as usize] != WHITE {
+                        shade(marks, grey, value);
+                    } else if rounds > 3 {
+                        ephemerons.entry(owner.0).or_default().push(value.0);
+                    }
+                }
+            }
             if grey.is_empty() {
                 break;
             }
         }
         self.marking = false;
         self.phase = GcPhase::Sweeping;
+        let Heap { links, marks, .. } = self;
+        links.retain(|(owner, _)| marks[owner.0 as usize] != WHITE);
+        if links.capacity() > 4 * links.len() + 1024 { links.shrink_to(2 * links.len()); }
         // Weak realms whose functions were not reached.
         for (r, roots) in self.weak_realms.iter_mut().enumerate() {
             if roots.take().is_some() {
@@ -2555,6 +2603,46 @@ mod slot_tests {
         assert!(heap.slot_capacity() < before / 10, "{} of {before}", heap.slot_capacity());
         assert!(heap.slot_capacity() <= n + n / 4 + 8, "capacity {} for {n} slots", heap.slot_capacity());
         assert!(heap.marks.capacity() <= n + n / 4 + 8);
+    }
+
+    fn put(heap: &mut Heap, to: ObjectId, key: &str, value: ObjectId) {
+        heap.get_mut(to).props.insert(crate::PropertyKey::str(key), Property::data(Value::Object(value), ALL));
+    }
+
+    /// What the host links to an object goes with it, also when it leads back to it.
+    #[test]
+    fn links_go_with_their_owner() {
+        for budget in [1, 7, usize::MAX] {
+            let mut heap = Heap::new();
+            let ids: Vec<ObjectId> = (0..2006).map(|_| plain(&mut heap)).collect();
+            let [root, owner, value, dead, back, twice] = ids[..6] else { unreachable!() };
+            heap.link(owner, value);
+            put(&mut heap, value, "owner", owner);
+            heap.link(dead, back);
+            put(&mut heap, back, "owner", dead);
+            heap.link(owner, twice);
+            heap.link(owner, twice);
+            heap.unlink(owner, twice);
+            // A chain, the last link first.
+            let chain = &ids[6..];
+            for pair in chain.windows(2).rev() { heap.link(pair[0], pair[1]); }
+            let run = |heap: &mut Heap, roots: &[ObjectId]| {
+                heap.start_cycle(roots);
+                while !heap.mark_step(&mut GcBudget::units(budget)) {}
+                heap.finish_cycle()
+            };
+            assert_eq!(run(&mut heap, &[root, owner, chain[0]]), 2, "the two that lead to each other");
+            assert!([value, twice, chain[1999]].iter().all(|&id| heap.try_get(id).is_some()));
+            // A link that is undone while marking does not lose its value in this cycle.
+            heap.start_cycle(&[root, owner]);
+            heap.unlink(owner, twice);
+            assert_eq!(heap.finish_cycle(), 2000, "the chain");
+            assert!(heap.try_get(twice).is_some());
+            assert_eq!(run(&mut heap, &[root, owner]), 1);
+            heap.unlink_all([(owner, value)].into_iter());
+            assert_eq!(run(&mut heap, &[root, owner]), 1);
+            assert!(heap.links.is_empty());
+        }
     }
 
     /// The table grows by half (not double) and never by more than the cap

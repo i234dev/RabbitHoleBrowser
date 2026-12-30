@@ -615,10 +615,11 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
         let move_roots = is_bridged_doc(from.doc) || is_bridged_doc(to.doc);
         let mut moved_handlers = Vec::new();
         let wrapper = st.wrappers.remove(&from);
+        st.child_lists.remove(&from);
         if let Some(obj) = wrapper {
             let target = host_obj(realm, &Value::Object(obj)).unwrap_or(obj);
             if let Some(h) = realm.host_data_mut::<crate::host::HeldNode>(target) {
-                *h = crate::host::HeldNode::in_owner(to, h.serial);
+                h.move_to(to, h.serial);
             }
             if !move_roots {
                 crate::element::repoint_token_lists(realm, obj, from, to);
@@ -2160,7 +2161,12 @@ fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         }
         None => {
             let Some(arr) = node_list_from_values(realm, values).as_object() else { unreachable!() };
-            root_frame_wrapper(realm, n.doc, arr);
+            if is_bridged_doc(n.doc) {
+                root_frame_wrapper(realm, n.doc, arr);
+            } else {
+                keep_on_node(realm, n, Some(&this), arr);
+                realm.set_host_keyed(arr);
+            }
             arr
         }
     };

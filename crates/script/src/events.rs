@@ -1118,12 +1118,12 @@ fn et_add_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
             return Ok(Value::Undefined);
         }
     }
-    add_listener(realm, key, &ty, cb, capture, once, passive, signal);
+    add_listener(realm, key, &ty, cb, capture, once, passive, signal, &this);
     Ok(Value::Undefined)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Value, capture: bool, once: bool, passive: bool, signal: Option<ObjectId>) {
+pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Value, capture: bool, once: bool, passive: bool, signal: Option<ObjectId>, this: &Value) {
     if ty == "slotchange" {
         crate::shadow::note_slotchange_listener();
     }
@@ -1136,7 +1136,7 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
         }
         st.push_listener(key, Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
     }
-    root_listener(realm, key, &cb);
+    root_listener(realm, key, Some(this), &cb);
     if let Some(sig) = signal {
         // Register for removal on abort.
         let entry = realm.new_array_value(vec![]);
@@ -1190,7 +1190,7 @@ pub(crate) fn erase_listeners_and_handlers(realm: &mut Realm, d: u32) {
         st.listener_counts.retain(|(k, _), _| !keys.contains(k));
     }
     for (key, cb) in unrooted {
-        unroot_listener(realm, key, &cb);
+        unroot_listener(realm, key, None, &cb);
     }
     // IDL handlers (hidden `__on_<type>` properties) become null.
     for o in handler_objects {
@@ -1202,15 +1202,13 @@ pub(crate) fn erase_listeners_and_handlers(realm: &mut Realm, d: u32) {
     // Content attribute handlers are deactivated until the attribute is set.
     for n in attributes {
         let types: Vec<String> = with_doc(d, |doc| doc.element(n.node).map(|e| e.attrs.iter().filter_map(|(k, _)| k.strip_prefix("on").map(str::to_string)).collect()).unwrap_or_default());
-        let st = state();
-        let mut st = st.borrow_mut();
         for ty in types {
-            st.inline_handlers.insert((n, ty), Value::Null);
+            set_inline_handler(realm, n, &ty, Some(Value::Null));
         }
     }
 }
 
-pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &Value, capture: bool) {
+pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &Value, capture: bool, this: Option<&Value>) {
     let removed_cb = {
         let st = state();
         let mut st = st.borrow_mut();
@@ -1224,7 +1222,7 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
         }
     };
     if let Some(cb) = removed_cb {
-        unroot_listener(realm, key, &cb);
+        unroot_listener(realm, key, this, &cb);
     }
 }
 
@@ -1238,7 +1236,7 @@ fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> J
     let ty = arg_str(realm, args, 0)?;
     let cb = arg(args, 1);
     let capture = listener_capture(realm, &arg(args, 2))?;
-    remove_listener(realm, key, &ty, &cb, capture);
+    remove_listener(realm, key, &ty, &cb, capture, Some(&this));
     Ok(Value::Undefined)
 }
 
@@ -2033,7 +2031,7 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
         }
         let Some(owner) = listener_realm(realm, &l.callback, shared) else { continue };
         if l.once {
-            remove_listener(realm, key, ty, &l.callback, l.capture);
+            remove_listener(realm, key, ty, &l.callback, l.capture, None);
         }
         ran = true;
         let cb = l.callback.clone();
@@ -2135,7 +2133,7 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     if crate::csp::blocks_inline_handler(realm, n, &attr, &body) {
         // Blocked handlers stay uncompiled (and unreported again) until
         // the attribute changes.
-        state().borrow_mut().inline_handlers.insert((n, ty.to_string()), Value::Null);
+        set_inline_handler(realm, n, ty, Some(Value::Null));
         return None;
     }
     let compiled = if reflects_window {
@@ -2159,8 +2157,7 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     };
     match compiled {
         Ok(f) => {
-            root_listener(realm, key, &f);
-            state().borrow_mut().inline_handlers.insert((n, ty.to_string()), f.clone());
+            set_inline_handler(realm, n, ty, Some(f.clone()));
             Some(f)
         }
         Err(e) => {
@@ -2254,7 +2251,7 @@ fn handler_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
         let attr = format!("on{}", spec.ty);
         if crate::element::get_attribute(n, &attr).is_some() {
             with_doc(n.doc, |doc| doc.set_attr(n.node, &attr, None));
-            state().borrow_mut().inline_handlers.remove(&(n, spec.ty.to_string()));
+            set_inline_handler(realm, n, spec.ty, None);
         }
     }
     Ok(Value::Undefined)

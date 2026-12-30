@@ -365,3 +365,179 @@ fn event_lifetime_tasks_by_number() {
     let st = host.state.borrow();
     assert!(st.element_toggle_tasks.is_empty() && st.pending_selectedcontent_updates.is_empty());
 }
+
+/// A listener that uses its target does not keep it.
+#[test]
+fn event_lifetime_listener_that_uses_its_target() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, "var other = new EventTarget(), calls = 0;");
+    host.gc();
+    host.gc();
+    let before = kept(&host);
+    let live = host.realm().heap.live_count;
+    run(&mut env, &mut host, r#"
+        (() => { for (let i = 0; i < 500; i++) {
+            const t = new EventTarget(), f = () => t;
+            t.addEventListener('x', f); t.addEventListener('y', { handleEvent: f });
+        } })();
+    "#);
+    host.gc();
+    host.gc();
+    assert_eq!(kept(&host), before);
+    assert!(host.realm().heap.live_count < live + 500, "{} objects, {live} before", host.realm().heap.live_count);
+    // One that is reached keeps its listeners, each until it is removed.
+    run(&mut env, &mut host, r#"
+        (() => {
+            const f = () => { calls++; }, g = () => { calls += 10; };
+            other.addEventListener('x', f); other.addEventListener('x', g); other.addEventListener('x', () => { calls += 100; }, { once: true });
+            globalThis.stop = () => other.removeEventListener('x', f);
+        })();
+    "#);
+    host.gc();
+    host.gc();
+    assert_eq!(run(&mut env, &mut host, "other.dispatchEvent(new Event('x')); stop(); other.dispatchEvent(new Event('x')); console.log(calls, Object.getOwnPropertySymbols(other).length);"), ["121 0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// Whoever will send an event keeps the target, also when nothing else does
+/// but the listener itself.
+#[test]
+fn event_lifetime_targets_that_wait_for_an_event() {
+    let kinds = [
+        ("timeout", "const t = AbortSignal.timeout(50); t.addEventListener('abort', () => { console.log('timeout', t.aborted); });", ""),
+        ("port", "const c = new MessageChannel(), t = c.port2; globalThis.port = c.port1; t.addEventListener('message', () => { console.log('port', t instanceof MessagePort); }); t.start();", "port.postMessage(1);"),
+        ("channel", "const t = new BroadcastChannel('c'); t.addEventListener('message', () => { console.log('channel', t.name === 'c'); });", "new BroadcastChannel('c').postMessage(1);"),
+        ("xhr", "const t = new XMLHttpRequest(); t.addEventListener('load', () => { console.log('xhr', t.responseText === 'text'); }); t.open('GET', '/plain'); t.send();", ""),
+        ("reader", "const t = new FileReader(); t.addEventListener('load', () => { console.log('reader', t.result === 'a'); }); t.readAsText(new Blob(['a']));", ""),
+        ("worker", "const t = new Worker('/w.js'); t.addEventListener('message', () => { console.log('worker', t instanceof Worker); t.terminate(); });", ""),
+    ];
+    for (name, make, after) in kinds {
+        let (mut env, mut host) = setup("<body></body>");
+        env.fetches.insert("https://example.test/plain".into(), (200, "text/plain".into(), "text".into()));
+        env.fetches.insert("https://example.test/w.js".into(), (200, "text/javascript".into(), "postMessage(1)".into()));
+        run(&mut env, &mut host, &format!("(() => {{ {make} }})();"));
+        host.gc();
+        host.gc();
+        run(&mut env, &mut host, after);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while env.logs.is_empty() && Instant::now() < deadline {
+            env.now += 10.0;
+            let now = env.now;
+            host.run_timers(&mut env, now);
+            host.gc();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(env.logs.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), [format!("{name} true")]);
+    }
+}
+
+/// A target of a frame that is gone does not keep its listeners, though the page keeps the target.
+#[test]
+fn event_lifetime_listeners_of_a_gone_realm() {
+    let (mut env, mut host) = setup("<body></body>");
+    let mut frame_env = MockEnv::new("<body></body>");
+    let mut frame = ScriptHost::new_in_agent(&mut frame_env, &host.agent());
+    let made = frame.enter(&mut frame_env, |realm| {
+        let pair = realm.eval("(() => { const t = new EventTarget(), f = () => {}; t.addEventListener('x', f); return { t, f }; })()", "f.js").map_err(|e| realm.error_to_string(&e))?;
+        let pair = pair.as_object().unwrap();
+        let get = |realm: &rabbithole_js::Realm, name: &str| realm.obj(pair).props.get(&name.into()).unwrap().value.clone();
+        Ok([get(realm, "t"), get(realm, "f")])
+    }).unwrap();
+    let [target, listener] = made.map(|value| value.as_object().unwrap());
+    host.enter(&mut env, |realm| { realm.define_global("target", rabbithole_js::Value::Object(target)); Ok(()) }).unwrap();
+    host.gc();
+    assert!(host.realm().heap.try_get(listener).is_some());
+    drop(frame);
+    for _ in 0..4 {
+        run(&mut env, &mut host, "void 0");
+        host.gc();
+    }
+    assert!(host.realm().heap.try_get(target).is_some());
+    assert!(host.realm().heap.try_get(listener).is_none(), "the target keeps what listened on it");
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// The wrapper of a node keeps what listens on it and its list of children,
+/// also when the node moves to another document and back.
+#[test]
+fn event_lifetime_wrapper_keeps_its_own() {
+    let (mut env, mut host) = setup("<body><p id=p>a<b>b</b></p></body>");
+    run(&mut env, &mut host, "var calls = 0;");
+    let before = kept(&host).2;
+    run(&mut env, &mut host, r#"
+        (() => {
+            const p = document.getElementById('p'), f = () => { calls++; };
+            p.addEventListener('x', f);
+            p.addEventListener('x', { handleEvent() { calls += 10; } });
+            p.childNodes.mark = 'kept';
+            globalThis.stop = () => p.removeEventListener('x', f);
+        })();
+    "#);
+    host.gc();
+    host.gc();
+    assert_eq!(kept(&host).2, before, "roots of the page");
+    let look = "document.getElementById('p').dispatchEvent(new Event('x')); console.log(calls, document.getElementById('p').childNodes.mark, document.getElementById('p').childNodes.length);";
+    assert_eq!(run(&mut env, &mut host, look), ["11 kept 2"]);
+    run(&mut env, &mut host, "document.implementation.createHTMLDocument('').body.append(document.getElementById('p')); var p = null;");
+    host.gc();
+    host.gc();
+    assert_eq!(run(&mut env, &mut host, "console.log(document.getElementById('p'));"), ["null"]);
+    run(&mut env, &mut host, "var q = document.createElement('p'); q.id = 'p'; q.addEventListener('x', () => { calls = 'q'; }); var other = document.implementation.createHTMLDocument(''); other.body.append(q); q = null;");
+    host.gc();
+    host.gc();
+    run(&mut env, &mut host, "document.body.append(other.getElementById('p'));");
+    host.gc();
+    host.gc();
+    assert_eq!(run(&mut env, &mut host, "document.getElementById('p').dispatchEvent(new Event('x')); stop(); console.log(calls);"), ["q"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// The wrapper keeps the function of a handler attribute until the attribute changes.
+#[test]
+fn event_lifetime_handler_attributes() {
+    let (mut env, mut host) = setup("<body><p id=p onclick='calls++; this.own = (this.own || 0) + 1'></p></body>");
+    run(&mut env, &mut host, "var calls = 0, p = document.getElementById('p');");
+    let before = kept(&host).2;
+    run(&mut env, &mut host, "p.click();");
+    host.gc();
+    host.gc();
+    assert_eq!(kept(&host).2, before, "roots of the page");
+    let live = host.realm().heap.live_count;
+    assert_eq!(run(&mut env, &mut host, "p.click(); console.log(calls, p.own);"), ["2 2"]);
+    run(&mut env, &mut host, "for (let i = 0; i < 500; i++) { p.setAttribute('onclick', 'calls += 10'); p.click(); }");
+    host.gc();
+    host.gc();
+    assert!(host.realm().heap.live_count < live + 100, "{} objects, {live} before", host.realm().heap.live_count);
+    run(&mut env, &mut host, "p.setAttribute('onclick', 'p.removeAttribute(\"onclick\"); calls = \"last\"'); p.click(); p.click();");
+    assert_eq!(run(&mut env, &mut host, "console.log(calls);"), ["last"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// A signal ends listeners of targets that died and that the sweep under way
+/// has taken already, or not yet.
+#[test]
+fn event_lifetime_abort_while_sweeping() {
+    use rabbithole_js::heap::GcPhase;
+    // (With RH_GC_STRESS the collections come by themselves.)
+    for slices in 0..5 {
+        let (mut env, mut host) = setup("<body></body>");
+        run(&mut env, &mut host, r#"
+            var ended = 0, control = new AbortController(), kept = new EventTarget();
+            control.signal.addEventListener('abort', () => { ended++; });
+            kept.addEventListener('x', () => { ended += 10; }, { signal: control.signal });
+        "#);
+        host.gc();
+        run(&mut env, &mut host, "(() => { for (let i = 0; i < 20000; i++) new EventTarget().addEventListener('x', () => {}, { signal: control.signal }); })();");
+        host.realm().heap.finish_cycle();
+        host.realm().request_idle_gc();
+        let mut slice = |host: &mut ScriptHost| host.realm().gc_idle(std::time::Instant::now() + std::time::Duration::from_micros(400));
+        for _ in 0..100_000 {
+            if host.realm().heap.phase() == GcPhase::Sweeping || !slice(&mut host) { break; }
+        }
+        for _ in 0..slices { slice(&mut host); }
+        assert_eq!(run(&mut env, &mut host, "control.abort(); kept.dispatchEvent(new Event('x')); console.log(ended);"), ["1"], "{slices}");
+        host.gc();
+        host.gc();
+        assert!(env.errors().is_empty(), "{:?}", env.errors());
+    }
+}
