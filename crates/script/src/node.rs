@@ -1612,7 +1612,12 @@ pub(crate) fn poll_script_fetches(fetches: &mut [PendingScriptFetch]) {
 
 /// Run dynamically inserted scripts whose background download finished, a
 /// module's imports included. Returns whether any ran.
+///
+/// Each is a task of its own: after about one time slice the rest wait for
+/// the next call (input, rendering and timers get a turn in between).
 pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
+    let started = std::time::Instant::now();
+    state().borrow_mut().script_fetches_left = false;
     let mut any = false;
     let mut at = 0;
     // Ordered scripts wait for every earlier ordered script.
@@ -1692,6 +1697,13 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
         schedule_script_events(realm);
         realm.begin_task();
         realm.run_jobs();
+        if started.elapsed() >= crate::TICK_SLICE {
+            let st = state();
+            let mut st = st.borrow_mut();
+            // (Any with an answer: whether it may run is for the next call to see, which clears this.)
+            st.script_fetches_left = st.pending_script_fetches.iter().any(|f| f.result.is_some() || f.entry.is_some());
+            break;
+        }
     }
     any
 }

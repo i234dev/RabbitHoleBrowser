@@ -841,6 +841,7 @@ impl ScriptHost {
             looks: Default::default(),
             network_waiters: Vec::new(),
             pending_script_fetches: Vec::new(),
+            script_fetches_left: false,
             pending_fetches: Vec::new(),
             keepalive_bytes: None,
             pending_fetch_reads: Vec::new(),
@@ -1916,7 +1917,7 @@ impl ScriptHost {
             let r = r + st.time_origin;
             due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
-        if !st.workers.ops.is_empty() || st.last_hidden != media::page_hidden() {
+        if !st.workers.ops.is_empty() || st.last_hidden != media::page_hidden() || st.script_fetches_left {
             due = Some(st.last_tick);
         }
         if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_work) {

@@ -469,6 +469,8 @@ pub struct HostState {
     pub network_waiters: Vec<Value>,
     /// Dynamically inserted external scripts being downloaded in the background.
     pub pending_script_fetches: Vec<crate::node::PendingScriptFetch>,
+    /// The last call that ran them stopped after its time slice: there may be more to run at once.
+    pub script_fetches_left: bool,
     /// `fetch()` / async XHR requests running in the background.
     pub pending_fetches: Vec<crate::fetch::PendingFetch>,
     pub keepalive_bytes: Option<Rc<std::cell::Cell<usize>>>,
