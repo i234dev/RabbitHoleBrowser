@@ -451,7 +451,8 @@ The result of an action is:
   (`~ textbox "Email" @e5 value="a@example.test" focused`) unless its name
   changed, and the control that lost the focus is left out when another line says
   which one has it. Every other change shows both states. When
-  most of the page changed, a new snapshot is returned instead. When lines were
+  most of the page changed, a new snapshot is returned instead. Over 40 lines,
+  added texts of the middle go first (`… 7 added texts left out`). When lines were
   left out, `snapshot ref="changes"` lists all of them until the next action.
 
   `scroll brief=true` is for feeds whose older entries do not matter: of eight or

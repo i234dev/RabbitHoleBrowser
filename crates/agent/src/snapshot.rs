@@ -661,10 +661,30 @@ pub fn diff_touched(before: &Items, after: &Items, touched: &[(usize, NodeId)]) 
 const BRIEF_RUN: usize = 8;
 const BRIEF_KEEP: usize = 3;
 
+fn plain(line: &str) -> bool {
+    line.starts_with("+ text ")
+}
+
+fn left_out(count: usize) -> String {
+    format!("… {count} added texts left out")
+}
+
 impl Diff {
     pub(crate) fn cap(&mut self, max_lines: usize) {
         if self.lines.len() > max_lines {
             let extra = self.lines.len() - max_lines;
+            // Rather from the middle of a long run of added texts than the
+            // end: the last record and the changes ("40 of 60") come there.
+            let mut at = 0;
+            for run in self.lines.chunk_by(|a, b| plain(a) == plain(b)) {
+                let end = at + run.len();
+                if plain(&run[0]) && run.len() > extra + 1 + BRIEF_KEEP {
+                    let to = end - BRIEF_KEEP;
+                    drop(self.lines.splice(to - extra - 1..to, [left_out(extra + 1)]));
+                    return;
+                }
+                at = end;
+            }
             self.lines.truncate(max_lines);
             self.lines.push(format!("… and {extra} more changes"));
         }
@@ -673,11 +693,10 @@ impl Diff {
     /// Of each long run of added plain texts keep the last ones. Controls,
     /// headings, changes and removals stay.
     pub(crate) fn brief(&mut self) {
-        let plain = |line: &String| line.starts_with("+ text ");
         let mut lines = Vec::new();
         for run in self.lines.chunk_by(|a, b| plain(a) == plain(b)) {
             let out = if plain(&run[0]) && run.len() >= BRIEF_RUN { run.len() - BRIEF_KEEP } else { 0 };
-            if out > 0 { lines.push(format!("… {out} added texts left out")); }
+            if out > 0 { lines.push(left_out(out)); }
             lines.extend_from_slice(&run[out..]);
         }
         self.lines = lines;
@@ -720,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn a_brief_diff_keeps_the_last_texts_and_everything_else() {
+    fn a_shortened_diff_keeps_the_last_texts_and_everything_else() {
         let mut d = Diff { lines: (1..=9).map(|i| format!("+ text \"{i}\"")).collect(), ..Default::default() };
         d.lines.insert(0, "+ link \"Top\" @e1".into());
         d.lines.push("~ text \"10 records\" ⇒ text \"20 records\"".into());
@@ -728,6 +747,15 @@ mod tests {
         d.brief();
         assert_eq!(d.lines[..6], ["+ link \"Top\" @e1", "… 6 added texts left out", "+ text \"7\"", "+ text \"8\"", "+ text \"9\"", "~ text \"10 records\" ⇒ text \"20 records\""]);
         assert_eq!(d.lines.len(), 13, "a short run stays whole");
+        // Over the limit, the texts of the middle go before the last changes.
+        let mut d = Diff { lines: (1..=20).map(|i| format!("+ text \"{i}\"")).collect(), ..Default::default() };
+        d.lines.push("~ text \"10\" ⇒ text \"20\"".into());
+        d.cap(15);
+        assert_eq!(d.lines.len(), 15);
+        assert_eq!(d.lines[9..], ["+ text \"10\"", "… 7 added texts left out", "+ text \"18\"", "+ text \"19\"", "+ text \"20\"", "~ text \"10\" ⇒ text \"20\""]);
+        let mut d = Diff { lines: (1..=20).map(|i| format!("- text \"{i}\"")).collect(), ..Default::default() };
+        d.cap(15);
+        assert!(d.lines.len() == 16 && d.lines[15] == "… and 5 more changes");
     }
 
     #[test]
