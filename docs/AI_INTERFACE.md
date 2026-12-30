@@ -559,7 +559,10 @@ API hint: the new content (12 items) comes from GET /api/posts?page=2 — read i
 Bodies of API calls, documents and textual responses up to 2 MB are kept
 per tab. **API hints** correlate string values of JSON responses with text
 that appeared in the DOM after an action (or is on the page), so the agent
-can read the data directly instead of scraping it.
+can read the data directly instead of scraping it. `open` and the actions give
+such a hint once; they go on giving them only after `network` has been used,
+because the server cannot know which of its tools a client offers its model. The
+`network` listing always has them.
 
 ## Events
 

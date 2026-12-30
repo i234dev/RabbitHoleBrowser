@@ -1245,3 +1245,27 @@ fn a_navigation_states_its_destination_once_and_each_step_of_a_batch_keeps_it() 
     ]}));
     assert!(out.contains(&format!("navigated to {} (status 200)", srv.url("/a"))), "{out}");
 }
+
+/// A client may not offer `network` to its model: one hint, not one per batch.
+#[test]
+fn api_hints_come_once_until_the_network_tool_is_used() {
+    let srv = serve(Box::new(|p| match p.split('?').next().unwrap() {
+        "/" => html("<title>Feed</title><main><button id=more>More</button><div id=list></div></main><script>let n=0;more.onclick=async()=>{const r=await fetch('/api?p='+(++n));for(const t of await r.json()){const d=document.createElement('p');d.textContent=t;list.append(d)}}</script>"),
+        "/api" => {
+            let page = p.rsplit('=').next().unwrap();
+            Some((200, "application/json", format!("[\"First story {page}\",\"Second story {page}\"]").into_bytes(), vec![]))
+        }
+        _ => None,
+    }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let more = |a: &mut Agent| ok(a, "click", json!({"selector": "#more"}));
+    assert!(more(&mut a).contains("API hint: the new content (2 items) comes from GET /api?p=1"));
+    let second = more(&mut a);
+    assert!(second.contains("Second story 2") && !second.contains("API hint"), "{second}");
+    ok(&mut a, "network", json!({}));
+    for page in [3, 4] {
+        let out = more(&mut a);
+        assert!(out.contains(&format!("GET /api?p={page}")), "{out}");
+    }
+}

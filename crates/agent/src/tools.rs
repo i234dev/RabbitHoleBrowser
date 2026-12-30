@@ -391,6 +391,7 @@ fn dispatch(agent: &mut Agent, name: &str, a: &Value) -> Result<Out, String> {
         "scroll" => scroll(agent, a),
         "screenshot" => screenshot(agent, a),
         "network" => {
+            (agent.uses_network, agent.hint_network) = (true, true);
             let ti = agent.tab_index()?;
             let tab = &agent.tabs[ti];
             if let Some(id) = n(a, "id") {
@@ -623,8 +624,9 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     } else {
         text.push_str(&agent.summary_text(ti)?);
     }
-    if a.get("find").is_none() {
+    if a.get("find").is_none() && agent.hint_network {
         let hints = crate::netinfo::page_hints(&agent.tabs[ti]);
+        agent.hint_network = hints.is_empty() || agent.uses_network || agent.one_line;
         for h in hints.into_iter().take(2) {
             text.push('\n');
             text.push_str(&h);

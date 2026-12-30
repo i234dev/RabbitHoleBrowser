@@ -268,6 +268,10 @@ pub struct Agent {
     pub(crate) defer_settle: bool,
     /// The first summary of the session said how to go on from one.
     advised: bool,
+    /// Suggest `network` for content that came from an API: once, and then
+    /// only to a client that uses it. One without the tool cannot say so.
+    pub(crate) hint_network: bool,
+    pub(crate) uses_network: bool,
     /// The reply will be cut to its first line (an earlier step of a batch).
     pub(crate) one_line: bool,
 }
@@ -310,6 +314,8 @@ impl Agent {
             fonts_loaded,
             defer_settle: false,
             advised: false,
+            hint_network: true,
+            uses_network: false,
             one_line: false,
         };
         a.activate_ctx(0);
@@ -843,7 +849,7 @@ impl Agent {
         notes.extend(self.page_notes(ti));
         if summary {
             // The tool descriptions say it too: once per session is enough.
-            let advice = if std::mem::replace(&mut self.advised, true) { "" } else { ": find locates facts on it with context; read gives its text from the beginning, or the section of a heading ref; snapshot shows the full tree" };
+            let advice = if self.one_line || std::mem::replace(&mut self.advised, true) { "" } else { ": find locates facts on it with context; read gives its text from the beginning, or the section of a heading ref; snapshot shows the full tree" };
             notes.push(format!("Summary only{advice}."));
         }
         if !notes.is_empty() {
@@ -1127,8 +1133,11 @@ impl Agent {
             lines.push(fence(&d.lines.join("\n")));
         }
         // API hints for content that just appeared.
-        let hints = crate::netinfo::hints(&self.tabs[ti], &d.lines);
-        lines.extend(hints);
+        if self.hint_network {
+            let hints = crate::netinfo::hints(&self.tabs[ti], &d.lines);
+            self.hint_network = hints.is_empty() || self.uses_network || self.one_line;
+            lines.extend(hints);
+        }
         Ok(lines.join("\n"))
     }
 
