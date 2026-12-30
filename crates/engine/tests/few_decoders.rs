@@ -2,7 +2,8 @@
 //! lend their decoders, and neither the page nor who watches notices.
 
 use rabbithole_engine::net::Url;
-use rabbithole_engine::script::{perf::live_decoders, set_all_in_use, set_page_hidden, set_video_stream_limit};
+use rabbithole_engine::gfx::Canvas;
+use rabbithole_engine::script::{delay_video_pictures, perf::live_decoders, set_all_in_use, set_page_hidden, set_video_stream_limit};
 use rabbithole_engine::{Engine, Page, Viewport};
 
 const CLIP: &[u8] = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
@@ -262,6 +263,66 @@ fn a_hidden_tab_leaves_its_decoders() {
     settle(&mut e, &mut page, 1200);
     assert!(live_decoders() > 0);
     assert_eq!(eval(&e, &mut page, FIRST), "false,false,4,true,1,");
+}
+
+/// The new decoder takes a while to give a picture: the page hears of nothing
+/// and the last picture stays, whichever way the video comes back.
+#[test]
+fn nothing_shows_while_the_decoder_comes_back_slowly() {
+    struct Quick;
+    impl Drop for Quick {
+        fn drop(&mut self) {
+            delay_video_pictures(std::time::Duration::ZERO);
+        }
+    }
+    let _few = few(2);
+    let _quick = Quick;
+    for (playing, by_tab) in [(true, false), (false, false), (true, true), (false, true)] {
+        let what = format!("playing {playing}, by the tab {by_tab}");
+        let (mut e, mut page) = load(&feed(PLAIN, &format!("v.src = stream(); v.playbackRate = .0625; {HEARS} {EACH}"), ""));
+        buttons(&mut e, &mut page);
+        settle(&mut e, &mut page, 600);
+        if !playing { eval(&e, &mut page, "vs[0].pause(); 0"); }
+        settle(&mut e, &mut page, 100);
+        eval(&e, &mut page, "log.length = 0; 0");
+        let shown = |e: &mut Engine, page: &mut Page| {
+            e.flush_display_list(page);
+            let mut canvas = Canvas::new(400, 700);
+            e.render(page, &mut canvas, 0.0, page.page_scroll.1);
+            let at = eval(e, page, "(() => { const r = vs[0].getBoundingClientRect(); return [Math.round(r.left + 60), Math.round(r.top + 60)].join(); })()");
+            let (x, y) = at.split_once(',').unwrap();
+            canvas.data[y.parse::<usize>().unwrap() * 400 + x.parse::<usize>().unwrap()] & 0xff_ffff
+        };
+        let picture = shown(&mut e, &mut page);
+        assert!(picture != 0 && picture != 0xff_ffff, "{what}: {picture:06x}");
+        if by_tab {
+            set_page_hidden(true);
+            e.set_page_visibility(&mut page, true);
+            settle(&mut e, &mut page, 500);
+            assert_eq!(live_decoders(), 0, "{what}");
+        } else {
+            for at in [3.0, 6.0] {
+                to(&mut e, &mut page, at * POST, 700);
+                buttons(&mut e, &mut page);
+                settle(&mut e, &mut page, 400);
+            }
+        }
+        delay_video_pictures(std::time::Duration::from_millis(900));
+        if by_tab {
+            set_page_hidden(false);
+            e.set_page_visibility(&mut page, false);
+        } else {
+            e.set_page_scroll(&mut page, 0.0, 0.0);
+        }
+        let want = format!("{},false,4,true,1,", !playing);
+        for step in 0..30 {
+            settle(&mut e, &mut page, 50);
+            assert_eq!(eval(&e, &mut page, FIRST), want, "{what}, step {step}");
+            assert_eq!(shown(&mut e, &mut page), picture, "{what}, step {step}");
+        }
+        assert!(live_decoders() > 0, "{what}");
+        delay_video_pictures(std::time::Duration::ZERO);
+    }
 }
 
 /// The length of a file in fragments is known once it was read to its end: the
