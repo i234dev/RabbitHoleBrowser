@@ -186,3 +186,57 @@ fn a_wait_for_what_is_already_there_says_that_it_did_not_wait() {
     let changed = ok(&mut agent, "find", json!({"text": "1 of 2 boxes", "gone": true, "wait": 3000}));
     assert!(changed.contains("Wait satisfied (gone)"), "{changed}");
 }
+
+const STANDINGS: &str = r#"<!doctype html><title>Crops</title><main><h1>Crops</h1>
+<button id=b onclick="show(1)">Second field</button> <button id=c onclick="document.querySelector('#t tr:nth-child(2) td:nth-child(3)').textContent = '9'">Recount</button>
+<table id=t></table></main><script>
+const fields = [[['Barley', 8, 14], ['Oats', 7, 12]], [['Rye', 8, 14], ['Maize', 8, 12]]];
+function show(n) {
+  document.getElementById('t').innerHTML = '<tr><th>Crop</th><th>Plots</th><th>Sacks</th></tr>' + fields[n].map(([name, plots, sacks]) =>
+    `<tr><td><a href="/${name}">${name}</a></td><td>${plots}</td><td>${sacks}</td></tr>`).join('');
+}
+show(0);
+</script>"#;
+
+#[test]
+fn a_row_with_links_is_one_line() {
+    let tree = ok(&mut agent(STANDINGS), "snapshot", json!({}));
+    let at = tree.find("row \"Crop\" | \"Plots\" | \"Sacks\"\n").unwrap_or_else(|| panic!("{tree}"));
+    let rows: Vec<&str> = tree[at..].lines().skip(1).take(2).map(str::trim).collect();
+    assert!(rows[0].starts_with("row link \"Barley\" @e") && rows[0].ends_with(" | \"8\" | \"14\""), "{tree}");
+    assert!(rows[1].starts_with("row link \"Oats\" @e") && rows[1].ends_with(" | \"7\" | \"12\""), "{tree}");
+}
+
+#[test]
+fn a_table_that_was_replaced_is_told_row_by_row_with_every_number() {
+    let mut agent = agent(STANDINGS);
+    let button = reference(&ok(&mut agent, "snapshot", json!({})), "button \"Second field\"");
+    let reply = ok(&mut agent, "click", json!({"ref": button}));
+    // 8, 12 and 14 were on the page before too.
+    for (name, rest) in [("Rye", " | \"8\" | \"14\""), ("Maize", " | \"8\" | \"12\"")] {
+        assert!(reply.lines().any(|l| l.starts_with(&format!("+ row link \"{name}\" @e")) && l.ends_with(rest)), "{name}: {reply}");
+        assert!(!reply.contains(&format!("+ link \"{name}\"")), "said twice: {reply}");
+    }
+    assert!(!reply.contains("- link \"Barley\"") && reply.contains("- row link \"Barley\""), "{reply}");
+}
+
+#[test]
+fn a_cell_that_changes_shows_its_row_and_what_it_was() {
+    let mut agent = agent(STANDINGS);
+    let button = reference(&ok(&mut agent, "snapshot", json!({})), "button \"Recount\"");
+    let reply = ok(&mut agent, "click", json!({"ref": button}));
+    assert!(reply.lines().any(|l| l.starts_with("~ row link \"Barley\" @e") && l.ends_with(" | \"8\" | \"9\" (was \"14\")")), "{reply}");
+}
+
+#[test]
+fn the_controls_of_a_row_keep_their_state_and_a_layout_table_is_not_a_row() {
+    let mut agent = agent(r#"<!doctype html><title>Tables</title><main><h1>Tables</h1>
+        <table><tr><td>Rye</td><td><input type=checkbox aria-label="Take Rye"></td></tr></table>
+        <table><tr><td><a href=/1>One</a><br><a href=/2>Two</a><br><a href=/3>Three</a><br><a href=/4>Four</a><br><a href=/5>Five</a><br><a href=/6>Six</a><br><a href=/7>Seven</a></td>
+        <td><h2>Welcome</h2><p>Text of the page.</p></td></tr></table></main>"#);
+    let tree = ok(&mut agent, "snapshot", json!({}));
+    assert!(tree.lines().any(|l| l.trim().starts_with("row \"Rye\" | checkbox \"Take Rye\" @e") && l.ends_with(" unchecked")), "{tree}");
+    assert!(tree.contains("heading(2) \"Welcome\"") && tree.matches("row ").count() == 1, "{tree}");
+    let clicked = ok(&mut agent, "click", json!({"ref": reference(&tree, "checkbox \"Take Rye\"")}));
+    assert!(clicked.contains("checkbox \"Take Rye\" @e") && clicked.contains(" checked"), "{clicked}");
+}

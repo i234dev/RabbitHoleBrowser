@@ -143,6 +143,21 @@ pub enum Kind {
     Break,
 }
 
+/// One column of a table row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cell {
+    /// Which children of the row are in it.
+    Own(Vec<usize>),
+    /// The mark of a cell that comes from above or from the left.
+    Spanned(String),
+}
+
+impl Cell {
+    fn is_empty(&self) -> bool {
+        matches!(self, Cell::Own(items) if items.is_empty())
+    }
+}
+
 /// One node of the semantic tree.
 #[derive(Debug, Clone)]
 pub struct Ax {
@@ -164,8 +179,8 @@ pub struct Ax {
     pub hidden: Option<&'static str>,
     /// Ordinal among text items of the same element (diff key).
     pub ordinal: u16,
-    /// Of a table row: its text in each column, spanning cells marked.
-    pub cells: Vec<String>,
+    /// Of a table row: what it has in each column.
+    pub cells: Vec<Cell>,
 }
 
 impl Ax {
@@ -1258,32 +1273,30 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The texts of a table row, one per column up to the last with any.
-    fn row_cells(&mut self, frame: usize, row: NodeId, a: &Ax) -> Vec<String> {
+    /// The columns of a table row, up to the last with anything in it.
+    fn row_cells(&mut self, frame: usize, row: NodeId, a: &Ax) -> Vec<Cell> {
         let page = self.frames[frame].page;
         let doc = &page.doc;
         let table = doc.ancestor_or_self(row, |t| doc.is_element(t, "table")).unwrap_or(row);
         let rows = self.rows.entry((frame, table)).or_insert_with(|| table::rows(doc, table).into_iter().collect());
         let Some(slots) = rows.get(&row) else { return Vec::new() };
-        let mut texts: Vec<(NodeId, &str)> = Vec::new();
-        a.visit(&mut |x, _| if x.kind == Kind::Text && !x.name.is_empty() { texts.push((x.node, &x.name)); });
-        let mut cells: Vec<String> = Vec::new();
+        let mut cells: Vec<Cell> = Vec::new();
         for slot in slots {
             cells.push(match *slot {
                 Slot::Cell(cell) => {
                     if !crate::ax::displayed(page, cell) { continue; }
-                    let own: Vec<&str> = texts.iter().filter(|(n, _)| *n == cell || doc.is_ancestor(cell, *n)).map(|(_, t)| *t).collect();
-                    own.join(" ")
+                    let own = |c: &Ax| c.kind != Kind::Break && (c.node == cell || doc.is_ancestor(cell, c.node));
+                    Cell::Own(a.children.iter().enumerate().filter(|(_, c)| own(c)).map(|(i, _)| i).collect())
                 }
                 Slot::Above(cell) => {
                     let text = content_text(page, cell);
-                    if text.is_empty() { text } else { format!("{} {}", table::ABOVE, clip_text(&text, 60)) }
+                    if text.is_empty() { Cell::Own(Vec::new()) } else { Cell::Spanned(format!("{} {}", table::ABOVE, clip_text(&text, 60))) }
                 }
-                Slot::Left if cells.last().is_some_and(|c| !c.is_empty()) => table::LEFT.to_string(),
-                Slot::Left | Slot::Empty => String::new(),
+                Slot::Left if cells.last().is_some_and(|c| !c.is_empty()) => Cell::Spanned(table::LEFT.to_string()),
+                Slot::Left | Slot::Empty => Cell::Own(Vec::new()),
             });
         }
-        while cells.last().is_some_and(String::is_empty) { cells.pop(); }
+        while cells.last().is_some_and(Cell::is_empty) { cells.pop(); }
         cells
     }
 

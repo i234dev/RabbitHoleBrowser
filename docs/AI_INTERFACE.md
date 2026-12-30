@@ -353,7 +353,9 @@ earlier, had this URL and title and status 200.
   page (it takes the name of the control whose `aria-controls` or `aria-owns`
   names it) and when an option is scrolled out of the box of its list.
   `active` marks the part that `aria-activedescendant` points at.
-* **Table rows** have a text per column. In a row below a cell with `rowspan`
+* **Table rows** are one line, `row "a" | link "b" @e2 | "3"`, a column after
+  another; a table used for layout is not. A reply to an action gives a new row
+  whole and a changed one as `~ row … (was "4")`. In a row below a cell with `rowspan`
   that cell stands again as `"↑ text"`; `"←"` is a column that belongs to the
   cell on its left. `read` marks them the same way.
 * **iframes** (same- and cross-origin, `srcdoc`, up to depth 3) are loaded,
