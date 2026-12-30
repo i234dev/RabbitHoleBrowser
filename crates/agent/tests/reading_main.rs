@@ -303,3 +303,21 @@ fn a_page_of_records_says_how_many_articles_it_shows() {
     assert_eq!(read::articles(&page, None), 1);
     assert!(!overview(&page).contains("articles"));
 }
+
+#[test]
+fn a_summary_states_equal_counts_once() {
+    let same = overview(&load_page("<!doctype html><main><h1>One</h1><a href=/a>A</a></main>"));
+    assert!(same.contains(" = whole page: 1 links") && !same.contains("; whole page"), "{same}");
+    let more = overview(&load_page("<!doctype html><nav><a href=/n>N</a></nav><main><h1>One</h1><a href=/a>A</a></main>"));
+    assert!(more.contains(": 1 links; whole page: 2 links"), "{more}");
+}
+
+#[test]
+fn a_summary_lists_the_landmarks_unless_main_is_the_only_one() {
+    let main = overview(&load_page("<!doctype html><main><h1>One</h1></main>"));
+    assert!(!main.contains("landmarks:") && main.contains("main @e"), "{main}");
+    for page in ["<!doctype html><nav><a href=/n>N</a></nav><main><h1>One</h1></main>", "<!doctype html><main aria-label=Results><h1>One</h1></main>"] {
+        let text = overview(&load_page(page));
+        assert!(text.contains("landmarks:") && text.contains("[main"), "{text}");
+    }
+}
