@@ -158,7 +158,8 @@ fn a_task_that_only_waits_for_the_workers_is_stopped_at_the_limit() {
     // Limits far below and far above what the draws can take on any machine:
     // the time they took once says little about the next time on a busy one.
     let (short, long) = (Duration::from_millis(1), Duration::from_secs(3600));
-    let all = "for (let i = 0; i < 4; i++) paint(10); log.push('done');";
+    // (The short loop lets the watchdog look after the draws, as above.)
+    let all = "for (let i = 0; i < 4; i++) paint(10); for (let i = 0; i < 1000; i++) {} log.push('done');";
     let before = rabbithole_webgl::waited();
     page.host.realm().set_wait_limit(short);
     page.task(all);
