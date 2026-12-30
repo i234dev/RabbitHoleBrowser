@@ -660,11 +660,15 @@
   const STILL_MS = 400, PRESS_MS = 400;
   let pressAt = -Infinity;
   for (const type of ['pointerdown', 'pointerup', 'click', 'keydown']) g.addEventListener(type, (e) => { if (e.isTrusted) pressAt = performance.now(); }, true);
+  const inViewNow = new Set();
+  // The browser took away what the page had over itself, and the page may go
+  // on as if it were there: it asks for none of its videos.
+  let leftAlone = false;
   const inViewOf = g.IntersectionObserver && new g.IntersectionObserver((list) => {
     for (const { target, isIntersecting } of list) {
       const s = st(target);
       s.inView = isIntersecting;
-      if (isIntersecting) offerSoon(target, s); else withdraw(target, s);
+      if (isIntersecting) { inViewNow.add(target); offerSoon(target, s); } else { inViewNow.delete(target); withdraw(target, s); }
     }
   }, { threshold: 0.5 });
   const observe = inViewOf && inViewOf.observe.bind(inViewOf), unobserve = inViewOf && inViewOf.unobserve.bind(inViewOf);
@@ -692,7 +696,7 @@
   }
   function offer(el, s, tries = 0) {
     if (!s.inView || !el.isConnected || !waits(el, s) || N.mediaAutoplayAllowed()) return withdraw(el, s);
-    if (!s.asked && !hasAttr(el, 'autoplay')) return;
+    if (!s.asked && !leftAlone && !hasAttr(el, 'autoplay')) return;
     if (s.blockedPlay && !s.userGranted) return;
     const r = rectOf(el), x = r.left + r.width / 2, y = r.top + r.height / 2;
     if (!s.offer) {
@@ -868,6 +872,11 @@
   // `src` changes, <source> insertion and removal from the document reach
   // us through the native mutation hook.
   N.mediaSetMutationHook(function (el, what) {
+    if (what === 'alone' || what === 'not alone') {
+      leftAlone = what === 'alone';
+      for (const v of inViewNow) if (leftAlone) offerSoon(v, st(v)); else if (!st(v).asked) withdraw(v, st(v));
+      return;
+    }
     // A media element of another realm of the agent (moved into one of this
     // realm's documents) keeps its state, and its media element algorithms,
     // in its own realm.
@@ -898,7 +907,7 @@
     } else if (what === 'removed') {
       queueMicrotask(() => {
         if (el.isConnected) return;
-        if (unobserve && localName(el) === 'video') { unobserve(el); s.inView = false; withdraw(el, s); }
+        if (unobserve && localName(el) === 'video') { unobserve(el); inViewNow.delete(el); s.inView = false; withdraw(el, s); }
         if (!s.paused) el.pause();
         // A detached element keeps its player, and with it a platform
         // decoder (a scarce resource on phones), until it is collected, which
