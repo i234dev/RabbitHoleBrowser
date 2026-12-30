@@ -434,8 +434,15 @@ fn a_scroll_told_while_the_helper_is_stopped_is_not_forgotten() {
     let end_paint = || {
         helper.begin_paint();
         helper.end_paint(&frame, false, 600, (0.0, f32::MAX), Vec::new(), None);
-        std::thread::sleep(Duration::from_millis(250));
-        far::looks(tab)
+        // (Until it has rested for a while: a slow machine takes long over its looks.)
+        let end = Instant::now() + Duration::from_secs(20);
+        let (mut looked, mut since) = (far::looks(tab), Instant::now());
+        while since.elapsed() < Duration::from_millis(400) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = far::looks(tab);
+            if now != looked { (looked, since) = (now, Instant::now()); }
+        }
+        looked
     };
     helper.moved(frame.scroll);
     assert_eq!(end_paint(), 0, "nobody scrolled");
