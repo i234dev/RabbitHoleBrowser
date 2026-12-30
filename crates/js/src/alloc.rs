@@ -499,7 +499,6 @@ unsafe fn pop_batch(pool: &mut Pool, k: usize) -> *mut u8 {
 
 /// Call `f` with every block of a chain of batches and join them into one
 /// list with the same first block.
-#[cfg(not(windows))]
 unsafe fn join_batches(chain: *mut u8, mut f: impl FnMut(*mut u8)) {
     let mut batch = chain;
     while !batch.is_null() {
@@ -849,7 +848,6 @@ static LAST_RETURN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// The free blocks of each size class a round leaves in the pool, for what the
 /// threads allocate while it runs: more when the last one was long, none when
 /// it was short. In refills of a thread (see [`REFILL_BYTES`]).
-#[cfg(not(windows))]
 fn return_reserve(took_ms: u64) -> usize {
     (took_ms / 20).min(64) as usize
 }
@@ -878,7 +876,8 @@ fn mono_ms() -> u64 {
 /// thread's cache, at most every 2 s (30 s after a round that returned
 /// nothing, unless live bytes fell) and a twentieth of the time. Also answers a pending flush request and
 /// asks the other threads to flush for the next round. Returns whether a
-/// round started; `done` then runs on the reclaim thread.
+/// round started; `done` then runs on the reclaim thread. (On Windows a round
+/// returns nothing to the OS: it puts the free blocks in order, as elsewhere.)
 pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + Send + 'static) -> bool {
     flush_if_requested();
     let live = process_bytes_in_use();
@@ -899,9 +898,6 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
         LAST_RETURN_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
         done(st, took)
     };
-    #[cfg(windows)]
-    let started = reclaim_in_background(wrapped);
-    #[cfg(not(windows))]
     let started = bg::start(Box::new(wrapped), true, return_reserve(LAST_RETURN_TOOK_MS.load(Ordering::Relaxed)));
     if !started {
         return false;
@@ -932,8 +928,10 @@ pub fn background_reclaim_running() -> bool {
 /// Give a chunk back to the system allocator. The system allocator may keep
 /// the block (glibc serves 256 KiB aligned blocks from its heap and does not
 /// trim them), so the pages are returned to the kernel first.
-#[cfg(not(windows))]
 unsafe fn release_chunk(base: usize) {
+    if cfg!(windows) {
+        unreachable!("the chunks of an arena stay");
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         extern "C" {
@@ -955,7 +953,7 @@ unsafe fn release_chunk(base: usize) {
 /// step, to record the decommitted pages, and to give the surviving blocks
 /// back. Its bookkeeping is made of system memory (this allocator must
 /// not be entered while the lock is held, nor while sizing its own tables).
-#[cfg(not(windows))]
+#[cfg_attr(windows, allow(dead_code))]
 mod bg {
     use super::*;
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -1459,6 +1457,11 @@ mod bg {
                 if g < 2 { st.thread_free += total } else { st.pool_free += total }
             }
         }
+        let most = blocks.iter().copied().max().unwrap_or(0);
+        if cfg!(windows) {
+            give_back_in_order(&mut heads, most);
+            return st;
+        }
         let live = |slot: usize| -> bool {
             let base = CHUNKS[slot].load(Ordering::Relaxed);
             base != 0 && base != TOMB
@@ -1537,7 +1540,7 @@ mod bg {
         if let Some(pages) = pages.as_ref().filter(|_| marked != 0) {
             pages.decommit(&maybe, marked, &mut st);
         }
-        give_back_in_order(&mut heads, blocks.iter().copied().max().unwrap_or(0));
+        give_back_in_order(&mut heads, most);
         st
     }
 }
@@ -2040,7 +2043,6 @@ mod tests {
 
     /// A reclaim gives back what it keeps in the order of the addresses, in
     /// pieces a thread takes whole, and the next blocks served are neighbours.
-    #[cfg(not(windows))]
     #[test]
     fn a_reclaim_gives_the_blocks_back_in_order() {
         let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2055,7 +2057,10 @@ mod tests {
                 // Three of four are freed, in no order: no page is free as a whole.
                 let freed: Vec<usize> = (0..many).map(|i| i * 611_953 % many).filter(|i| i % 4 != 0).map(|i| blocks[i]).collect();
                 for &p in &freed { a.dealloc(p as *mut u8, layout); }
-                reclaim();
+                // (Not `reclaim`, which does nothing on Windows.)
+                assert!(bg::acquire(std::time::Duration::from_secs(10)));
+                bg::reclaim_job(&bg::detach(true));
+                bg::release();
                 let batches = pool_batches(k);
                 let all = batches.concat();
                 assert!(all.is_sorted_by(|a, b| a < b), "{size}: not in order, or listed twice");
