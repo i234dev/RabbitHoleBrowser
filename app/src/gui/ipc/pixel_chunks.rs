@@ -171,3 +171,29 @@ impl<T> Drop for ChunkImage<T> {
 
 pub(super) type FramePixels = ChunkImage<u32>;
 pub(super) type VideoPixels = ChunkImage<u8>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pixels arrive whole whatever the size of the fragments, also when
+    /// one ends or starts inside a pixel, and the storage serves the next image.
+    #[test]
+    fn fragments_of_any_size_make_the_same_pixels() {
+        let pixels: Vec<u32> = (0..257u32).map(|i| 0xff01_2345 ^ i.rotate_right(11)).collect();
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_ne_bytes()).collect();
+        let budget = ChunkBudget::new(bytes.len());
+        let mut grant = ChunkGrant::<u32>::new(&budget, bytes.len()).unwrap();
+        for size in [1, 2, 3, 4, 5, 7, 64, 1021, bytes.len()] {
+            let mut offset = 0;
+            for part in bytes.chunks(size) {
+                assert!(grant.push(bytes.len(), offset, part), "fragments of {size} bytes");
+                offset += part.len();
+            }
+            let image = grant.finish(bytes.len()).unwrap();
+            assert_eq!(image.as_slice(), pixels, "fragments of {size} bytes");
+        }
+        drop(grant);
+        assert_eq!(budget.used(), 0);
+    }
+}
