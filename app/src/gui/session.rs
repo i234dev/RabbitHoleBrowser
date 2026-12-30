@@ -1192,7 +1192,9 @@ mod process_tests {
     /// leave, and the thread that draws the window never sleeps for them.
     #[test]
     fn sandboxed_frames_that_keep_changing_do_not_hold_the_window() {
-        let _host = TestHost::new(ProcessModel::Site, 4);
+        let host = TestHost::new(ProcessModel::Site, 4);
+        // (A quick machine has them gone before anybody asks for the place.)
+        host.frames_leave_in(Duration::from_millis(40));
         let server = Server::start();
         let mut s = Session::new(None, false).unwrap();
         let sleeps = || sites::SLEEPS.with(std::cell::Cell::get);

@@ -851,6 +851,9 @@ pub(crate) struct Host {
     /// Includes renderers removed from `procs` when their last tab closed.
     #[cfg(windows)]
     pending: Mutex<Vec<std::sync::Weak<Process>>>,
+    /// Milliseconds that the process of a frame takes to leave the pool.
+    #[cfg(test)]
+    slow_leave: AtomicU64,
 }
 
 static HOST: OnceLock<Arc<Host>> = OnceLock::new();
@@ -1074,6 +1077,8 @@ impl Host {
             procs: Mutex::new(Vec::new()),
             #[cfg(windows)]
             pending: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            slow_leave: AtomicU64::new(0),
         }
     }
 
@@ -1601,6 +1606,8 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         process.leaving.begin(tab, epoch, &entry);
         process.send(&ToRenderer::ToTab { tab, epoch, msg: ToContent::Shutdown });
     }
+    #[cfg(test)]
+    if process.partition.is_some() { std::thread::sleep(Duration::from_millis(host.slow_leave.load(Ordering::SeqCst))); }
     let last = host.finish_tab(&process, tab, epoch);
     process.leaving.wait(tab, epoch);
     if !last {
@@ -3526,6 +3533,12 @@ pub(crate) mod tests {
             let host = Arc::new(Host::new(model, limit));
             WINDOW_HOST.with(|h| *h.borrow_mut() = Some(host.clone()));
             TestHost { host, _on: Multiprocess::on() }
+        }
+
+        /// The processes of frames keep their places this long after the
+        /// frames have gone, as on a slow machine.
+        pub(crate) fn frames_leave_in(&self, time: Duration) {
+            self.host.slow_leave.store(time.as_millis() as u64, Ordering::SeqCst);
         }
 
         /// Live processes (not closing).
