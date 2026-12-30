@@ -261,3 +261,27 @@ fn a_hidden_tab_leaves_its_decoders() {
     assert!(live_decoders() > 0);
     assert_eq!(eval(&e, &mut page, FIRST), "false,false,4,true,1,");
 }
+
+/// The length of a file in fragments is known once it was read to its end: the
+/// time of one that lends its decoder does not run past it.
+#[test]
+fn a_file_of_unknown_length_goes_on_where_it_was() {
+    const FILE: &[u8] = include_bytes!("../../media/tests/fixtures/count-av1-tone-frag.mp4");
+    let _few = few(2);
+    let bytes = FILE.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    let (mut e, mut page) = lent(&format!("if (vs.length === 1) v.src = URL.createObjectURL(new Blob([new Uint8Array([{bytes}])], {{ type: 'video/mp4' }}));"));
+    settle(&mut e, &mut page, 3000);
+    let t = number(&e, &mut page, "vs[0].currentTime");
+    assert!(t < 4.2, "{t}");
+    to(&mut e, &mut page, 0.0, 1200);
+    let count = "vs[0].getVideoPlaybackQuality().totalVideoFrames";
+    let before = number(&e, &mut page, count);
+    settle(&mut e, &mut page, 600);
+    assert!(number(&e, &mut page, count) > before);
+    assert_eq!(eval(&e, &mut page, "log.filter(l => /(error|emptied|abort|pause)0/.test(l)).join()"), "");
+    // A place after the end is the end.
+    eval(&e, &mut page, "vs[0].currentTime = 100; 0");
+    settle(&mut e, &mut page, 2000);
+    assert_eq!(eval(&e, &mut page, "[vs[0].paused, vs[0].readyState, vs[0].error, log.filter(l => /(error|emptied|abort|pause)0/.test(l)).join()].join()"), "false,4,,");
+    assert!(number(&e, &mut page, "vs[0].currentTime") < 4.2);
+}
