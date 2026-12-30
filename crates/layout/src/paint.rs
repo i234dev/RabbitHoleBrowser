@@ -11,6 +11,8 @@ use rabbithole_gfx::{Canvas, Color, FontContext, FontId, Matrix, Paint, Point, R
 use rabbithole_style::{BorderStyle, Shadow, TextDecorationStyle};
 use std::sync::OnceLock;
 
+mod filtered;
+pub use filtered::painting_twice;
 mod solid;
 mod prepass;
 pub use prepass::prepare_raster_fonts;
@@ -2313,7 +2315,7 @@ fn device_scale(m: &Matrix) -> f32 {
 /// `filter`: render the group over black and over white offscreen,
 /// recover its RGBA, filter it and composite the result.
 #[allow(clippy::too_many_arguments)]
-fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Option<&crate::filter::UrlFilters>, items: &[DisplayItem], canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, view: Rect) {
+fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Option<&std::sync::Arc<crate::filter::UrlFilters>>, items: &[DisplayItem], canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, view: Rect) {
     let local = bounds.translate(st.dx, st.dy);
     if !st.ext || local.intersect(&view).is_empty() && rabbithole_gfx::path::transform_rect_bounds(&canvas.transform(), local).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32)).is_empty() {
         if !st.ext {
@@ -2346,6 +2348,15 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
     }
     let origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
     let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
+    let place = filtered::Place { buffer: (x0, y0, w, h), origin: canvas.origin, transform: canvas.transform(), offset: (st.dx, st.dy), fixed_origin: st.fixed_origin };
+    if let Some(rgba) = filtered::remembered(bounds, filters, svg, items, &place) {
+        draw_device_pixels(canvas, rgba, x0, y0, w, h);
+        return;
+    }
+    let finish = |canvas: &mut Canvas, rgba: Vec<u8>| {
+        filtered::remember(bounds, filters, svg, items, &place, &rgba);
+        draw_device_pixels(canvas, rgba, x0, y0, w, h);
+    };
     // Without a canvas transform the offset goes into the painter's own
     // translation, so boxes snap to pixels exactly as on the page.
     let plain_base = plain_base(canvas);
@@ -2391,7 +2402,7 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
             let mut small = crate::filter::from_black_white(&black, &white, rw, rh);
             crate::filter::apply(&mut small, filters, scale / f as f32);
             let px = crate::filter::enlarged(&small, f, w as usize, h as usize);
-            draw_device_pixels(canvas, crate::filter::to_rgba(&px), x0, y0, w, h);
+            finish(canvas, crate::filter::to_rgba(&px));
             return;
         }
     }
@@ -2406,7 +2417,7 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
         }
         None => crate::filter::apply(&mut px, filters, device_scale(&canvas.transform())),
     }
-    draw_device_pixels(canvas, crate::filter::to_rgba(&px), x0, y0, w, h);
+    finish(canvas, crate::filter::to_rgba(&px));
 }
 
 /// The RGBA (premultiplied) painting of `items` within `bounds`, at the
@@ -2818,7 +2829,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
             }
         }
         DisplayItem::Filtered { bounds, filters, items, svg } => {
-            paint_filtered(*bounds, filters, svg.as_deref(), items, canvas, fonts, st, view);
+            paint_filtered(*bounds, filters, svg.as_ref(), items, canvas, fonts, st, view);
         }
         DisplayItem::BackdropFilter { rect, radii, filters, svg } => {
             paint_backdrop(*rect, *radii, filters, svg.as_deref(), canvas, fonts, st, view);
