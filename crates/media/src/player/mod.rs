@@ -652,6 +652,49 @@ fn file_seek_target(time: Time, audio_id: Option<u32>, video_id: Option<u32>, tb
     SeekTo::Time { time, track_id: audio_id }
 }
 
+/// Where to start reading a fragmented file for a picture at `t`: a key frame
+/// at or before it. There is no table of them, and a seek by time can land
+/// between two. Looks in growing steps back. True: another seek cut it short,
+/// and the reader has to be made again; None: it cannot be.
+#[allow(clippy::too_many_arguments)]
+fn fragment_key(shared: &Shared, gen: u64, mut format: Box<dyn FormatReader>, hint: &Hint, codec: &str, t: f64, audio: Option<u32>, video: u32, tb: TimeBase) -> Option<(Box<dyn FormatReader>, Option<SeekTo>, bool)> {
+    let other_seek = || shared.seek_gen.load(Ordering::SeqCst) != gen;
+    let mut back = 0.0;
+    loop {
+        let from = f64::max(t - back, 0.0);
+        let time = Time::try_from_secs_f64(from).unwrap_or(Time::ZERO);
+        if format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: audio }).is_err() {
+            return Some((format, None, other_seek()));
+        }
+        let mut key = None;
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            match format.next_packet() {
+                Ok(Some(p)) if p.track_id == video => {
+                    if tb.calc_time(p.pts).map_or(0.0, secs) > t + 0.001 {
+                        break;
+                    }
+                    if crate::video::is_key(codec, &p.data) {
+                        key = Some(SeekTo::Timestamp { ts: p.pts, track_id: video });
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ if other_seek() => return Some((format, None, true)),
+                _ => {
+                    format = reopen(shared, format, hint)?;
+                    break;
+                }
+            }
+        }
+        if key.is_some() || from == 0.0 || other_seek() {
+            return Some((format, key, false));
+        }
+        back = if back == 0.0 { 2.0 } else { back * 2.0 };
+    }
+}
+
 /// With widely spaced pictures the next video packet can be beyond the
 /// decoded audio high-water mark. While paused, read ahead for that
 /// picture without losing audio or expanding the PCM queue. Stop before
@@ -839,7 +882,15 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             } else {
                 None
             };
-            let position = webm_position.unwrap_or_else(|| file_seek_target(to, audio_id, video_id, video_tb, sample_times.as_ref()));
+            let mut position = webm_position.unwrap_or_else(|| file_seek_target(to, audio_id, video_id, video_tb, sample_times.as_ref()));
+            if let (Some(_), Some(id), Some(tb), None) = (&vtx, video_id, video_tb, &sample_times) {
+                if t > 0.0 && format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_ISOMP4 {
+                    let Some((f, key, cut_short)) = fragment_key(shared, gen, format, &hint, &vcodec, t, audio_id, id, tb) else { return };
+                    format = f;
+                    dirty = cut_short;
+                    position = key.unwrap_or(position);
+                }
+            }
             match format.seek(SeekMode::Accurate, position) {
                 Ok(_) => {}
                 Err(e) => {

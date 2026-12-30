@@ -162,3 +162,20 @@ fn a_streamed_video_put_back_after_a_while_goes_on() {
     settle(&mut e, &mut page, 1500);
     assert_eq!(eval(&e, &mut page, "[vs[0].paused, vs[0].readyState >= 3, vs[0].error, vs[0].getVideoPlaybackQuality().totalVideoFrames > 0].join()"), "false,true,,true");
 }
+
+/// A fragmented file with sound has no table of key frames: a paused video
+/// moved between two of them shows the picture there, as it is all it shows.
+#[test]
+fn a_place_between_key_frames_of_a_fragmented_file_has_its_picture() {
+    const FILE: &[u8] = include_bytes!("../../media/tests/fixtures/count-av1-tone-frag.mp4");
+    let bytes = FILE.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    for at in [0.5, 1.6, 2.4, 3.9] {
+        let (e, mut page) = load(&format!("<!doctype html><video muted playsinline style='width:300px;height:200px'></video><script>
+            const v = document.querySelector('video'), shown = () => v.getVideoPlaybackQuality().totalVideoFrames;
+            v.onloadeddata = () => {{ window.before = shown(); v.currentTime = {at}; }};
+            v.src = URL.createObjectURL(new Blob([new Uint8Array([{bytes}])], {{ type: 'video/mp4' }}));</script>"));
+        let mut e = e;
+        settle(&mut e, &mut page, 1200);
+        assert_eq!(eval(&e, &mut page, "[v.paused, v.seeking, v.currentTime, shown() > window.before, v.readyState, v.error && v.error.message].join()"), format!("true,false,{at},true,4,"));
+    }
+}
