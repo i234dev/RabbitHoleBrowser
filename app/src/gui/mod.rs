@@ -436,6 +436,9 @@ pub struct App {
     /// Headless tests observe the central clipboard path without using the OS.
     #[cfg(test)]
     pub(crate) clipboard_test: Option<Result<Vec<String>, ()>>,
+    /// The Downloads folder of a phone.
+    #[cfg(test)]
+    pub(crate) public_folder_test: Option<PathBuf>,
     pub(crate) start_urls: Vec<String>,
     pub(crate) ui_font: FontId,
     pub(crate) ui_font_bold: FontId,
@@ -723,6 +726,8 @@ impl App {
             touch: android::TouchState::default(),
             #[cfg(test)]
             clipboard_test: None,
+            #[cfg(test)]
+            public_folder_test: None,
             start_urls,
             ui_font,
             ui_font_bold,
@@ -1070,6 +1075,48 @@ impl App {
             let _ = std::fs::create_dir_all(&p);
             p
         }
+    }
+
+    /// On Android the folder of the app is out of the user's reach.
+    fn hands_files_over(&self) -> bool {
+        #[cfg(test)]
+        if self.public_folder_test.is_some() { return true; }
+        cfg!(target_os = "android")
+    }
+
+    /// Move a file the browser wrote to the Downloads folder of the phone, and
+    /// say where it is.
+    fn hand_over_file(&mut self, file: PathBuf) {
+        let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let said = move |file: &std::path::Path, saved: Result<String, String>| {
+            let _ = std::fs::remove_file(file);
+            match saved {
+                Ok(place) => format!("Saved {name} to {place}"),
+                Err(e) => format!("Export failed: {e}"),
+            }
+        };
+        #[cfg(test)]
+        if let Some(dir) = &self.public_folder_test {
+            let to = dir.join(file.file_name().unwrap());
+            let saved = std::fs::copy(&file, &to).map(|_| dir.display().to_string()).map_err(|e| e.to_string());
+            let said = said(&file, saved);
+            self.set_status(said);
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let Some(proxy) = self.proxy.clone() else { return };
+            let (id, private) = (self.next_download_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst), self.options.private);
+            // (Android 8 and 9 ask the user first; the copy waits for the answer.)
+            android::prepare_downloads(private);
+            std::thread::spawn(move || {
+                let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let said = said(&file, android::publish_download(id, &file, &name, private).map(|p| p.location));
+                let _ = proxy.send_event(UserEvent::Task(Box::new(move |app: &mut App| app.set_status(said))));
+            });
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = said;
     }
 
     pub(crate) fn download_prefs(&self) -> DownloadPrefs {
@@ -2413,6 +2460,10 @@ impl App {
                         if self.private_mobile() { let _ = std::fs::create_dir(&dir); }
                         let target = downloads::unique_path(&dir, "bookmarks.html");
                         notice = Some(match std::fs::write(&target, self.bookmarks.to_netscape_html()) {
+                            Ok(()) if self.hands_files_over() => {
+                                self.hand_over_file(target);
+                                format!("Exporting {} bookmarks to the Downloads folder", self.bookmarks.items.len())
+                            }
                             Ok(()) => format!("Exported {} bookmarks to {}", self.bookmarks.items.len(), target.display()),
                             Err(e) => format!("Export failed: {e}"),
                         });
@@ -5091,6 +5142,32 @@ pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, f
 /// press arriving twice (key repeat, key plus gesture): it must not also
 /// go back in history.
 const FULLSCREEN_BACK_GRACE: std::time::Duration = std::time::Duration::from_millis(700);
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn bookmarks_are_exported_where_the_user_can_open_them() {
+        for phone in [false, true] {
+            let mut app = snapshots::headless_app(if phone { "bookmarks-phone" } else { "bookmarks-desktop" });
+            let id = app.next_tab_id;
+            app.tabs.push(tab::Tab::new(id));
+            let idx = app.tabs.len() - 1;
+            let (own, public) = (app.profile.dir.join("own"), app.profile.dir.join("public"));
+            for dir in [&own, &public] { std::fs::create_dir_all(dir).unwrap(); }
+            app.settings.download_dir = own.display().to_string();
+            app.public_folder_test = phone.then(|| public.clone());
+            app.bookmarks.toggle("https://a.test/", "A page");
+            app.save_bookmarks();
+            app.handle_internal_action(idx, &Url::parse("rabbithole://bookmark/export").unwrap());
+            let (there, not) = if phone { (&public, &own) } else { (&own, &public) };
+            assert!(std::fs::read_to_string(there.join("bookmarks.html")).unwrap().contains("https://a.test/"));
+            assert_eq!(std::fs::read_dir(not).unwrap().count(), 0, "one copy, phone: {phone}");
+            if phone { assert!(app.status.as_ref().unwrap().0.starts_with("Saved bookmarks.html to ")); }
+        }
+    }
+}
 
 #[cfg(test)]
 mod back_step_tests {
