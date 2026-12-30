@@ -274,6 +274,8 @@ pub struct Agent {
     pub(crate) defer_settle: bool,
     /// The first summary of the session said how to go on from one.
     advised: bool,
+    /// The client knows `load_more`: it was told, or it used it.
+    pub(crate) feed_known: bool,
     /// The client asked for the added texts of this action to be shortened.
     pub(crate) brief: bool,
     /// The controls the current action is for (frame, node).
@@ -324,6 +326,7 @@ impl Agent {
             fonts_loaded,
             defer_settle: false,
             advised: false,
+            feed_known: false,
             brief: false,
             touched: Vec::new(),
             hint_network: true,

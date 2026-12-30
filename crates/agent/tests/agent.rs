@@ -1337,3 +1337,21 @@ fn the_end_of_a_feed_shows_its_last_record() {
     let rest = ok(&mut a, "snapshot", json!({"ref": expand, "max_tokens": 9000}));
     assert!(rest.contains("\"Entry 13\"") && rest.contains("\"Entry 99\"") && rest.contains("\"Entry 100\""), "{rest}");
 }
+
+#[test]
+fn a_scroll_that_makes_the_page_grow_says_so_and_points_to_load_more_once() {
+    let srv = feed_server(60);
+    let mut a = agent();
+    ok(&mut a, "open", json!({"url": srv.url("/")}));
+    let first = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!(first.starts_with("Scrolled bottom to ") && first.lines().next().unwrap().ends_with(" (the page grew)"), "{first}");
+    assert!(first.contains("\"Entry 20\"") && first.contains("load_more=true"), "{first}");
+    let second = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!(second.contains(" (the page grew)") && !second.contains("load_more"), "{second}");
+    let some = ok(&mut a, "scroll", json!({"load_more": true, "max_steps": 1}));
+    assert!(some.contains("page grew 1 time(s) in 1 steps; it was still growing"), "{some}");
+    let all = ok(&mut a, "scroll", json!({"load_more": true}));
+    assert!(all.contains("60 in all") && !all.contains("still growing"), "{all}");
+    let end = ok(&mut a, "scroll", json!({"direction": "bottom"}));
+    assert!(end.lines().next().unwrap().ends_with(" (end of page)"), "{end}");
+}

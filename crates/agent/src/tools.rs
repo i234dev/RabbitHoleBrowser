@@ -91,7 +91,7 @@ pub fn definitions() -> Vec<Value> {
                 "ref": r.clone(), "selector": selector, "values": { "type": "object", "description": "Name/label/@eN values; no ref: @eN keys or one form" },
                 "value": { "description": "Single field value" }, "submit": { "type": "boolean" }, "dialog": dialog, "until": until, "timeout": timeout
             } } }),
-        json!({ "name": "scroll", "description": "Scroll page or element into view; until=@eN|text scrolls until visible; load_more=true loads infinite lists; brief=true shortens added text.",
+        json!({ "name": "scroll", "description": "Scroll page or element into view; until=@eN|text scrolls until visible; load_more=true loads an infinite list to its end; brief=true shortens added text.",
             "inputSchema": { "type": "object", "properties": {
                 "ref": r.clone(), "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"] }, "pages": { "type": "number" },
                 "until": { "type": "string" }, "load_more": { "type": "boolean" }, "brief": { "type": "boolean" }, "max_steps": { "type": "integer" }
@@ -1609,11 +1609,23 @@ fn scroll(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         crate::actions::merge(&mut outcome, agent.engine.dispatch_window_event(page, "scroll"));
         let at_end = (y - max).abs() < 1.0 && dir != "up" && dir != "top";
         what = format!("Scrolled {dir} to {}/{}{}", y.round(), max.round(), if at_end { " (end of page)" } else { "" });
-        return Ok(Out::text(agent.finish_action(ti, 0, before, outcome, None, &what, None)?));
+        let mut text = agent.finish_action(ti, 0, before, outcome, None, &what, None)?;
+        // The end that was reached is not the end any more: more was loaded.
+        let page = &agent.tabs[ti].frames[0];
+        let now = (page.content_height() - page.viewport.height).max(0.0);
+        let stays = text.strip_prefix(&what).is_some_and(|rest| !rest.starts_with(" →"));
+        if at_end && stays && now > max + 1.0 {
+            text.replace_range(..what.len(), &format!("Scrolled {dir} to {}/{} (the page grew)", y.round(), now.round()));
+            if !agent.one_line && !std::mem::replace(&mut agent.feed_known, true) {
+                text.push_str("\nThis page loads more at its end: scroll load_more=true goes on to the last item in one call.");
+            }
+        }
+        return Ok(Out::text(text));
     }
     // Repeated scrolling: until a target is visible, or to load more.
     let mut steps = 0;
     let mut grew = 0;
+    let mut growing = false;
     let mut found = false;
     let mut last_height = agent.tabs[ti].frames[0].content_height();
     while steps < max_steps {
@@ -1641,7 +1653,8 @@ fn scroll(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         outcome.dialogs.extend(s.dialogs);
         outcome.new_windows.extend(s.new_windows);
         let h = page.content_height();
-        if h > last_height + 1.0 {
+        growing = h > last_height + 1.0;
+        if growing {
             grew += 1;
             last_height = h;
         } else if at_bottom {
@@ -1660,7 +1673,9 @@ fn scroll(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         }
         what = if found { format!("Scrolled until {u} is visible ({steps} steps)") } else { format!("Scrolled {steps} steps; {u} is still not visible: {}", whereabouts(agent, ti, u)) };
     } else {
-        what = format!("Scrolled to load more: page grew {grew} time(s) in {steps} steps");
+        agent.feed_known = true;
+        let more = if growing { "; it was still growing, repeat to go on" } else { "" };
+        what = format!("Scrolled to load more: page grew {grew} time(s) in {steps} steps{more}");
     }
     Ok(Out::text(agent.finish_action(ti, 0, before, outcome, None, &what, None)?))
 }
