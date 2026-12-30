@@ -124,6 +124,20 @@ pub fn check_url(policies: &[Policy], effective: &str, url: &Url, redirected: bo
     policies.iter().filter_map(|p| p.check_url(effective, url, redirected)).collect()
 }
 
+/// [`check_url`] for a request that `client` is about to make: a policy that
+/// only reports sees the address as it was written, and an enforced one the
+/// address that insecure images and media are upgraded to.
+pub fn check_request(policies: &[Policy], effective: &str, url: &Url, client: &crate::Initiator) -> Vec<Violation> {
+    let dest = match effective {
+        "img-src" => crate::Destination::Image,
+        "media-src" => crate::Destination::Video,
+        _ => return check_url(policies, effective, url, false),
+    };
+    let secure = crate::fetch::upgraded_url(url, dest, client);
+    let sent = secure.as_ref().unwrap_or(url);
+    policies.iter().filter_map(|p| p.check_url(effective, if p.report_only { url } else { sent }, false)).collect()
+}
+
 /// Check an external `<script>` element's request (CSP3 §6.7.1.1, the
 /// script-src pre-request check): a matching nonce allows it, so do
 /// integrity hashes listed as hash sources; with `'strict-dynamic'`, only
@@ -567,6 +581,25 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse_absolute(s).unwrap()
+    }
+
+    #[test]
+    fn an_enforced_policy_sees_the_address_after_the_upgrade() {
+        let page = Url::parse_absolute("https://a.test/").unwrap();
+        let policies = [parse_header("img-src https:; media-src https:; font-src https:", &page, false), parse_header("img-src https:; media-src https:", &page, true)].concat();
+        let found = |effective: &str, url: &str, client: &crate::Initiator| -> Vec<bool> {
+            check_request(&policies, effective, &Url::parse_absolute(url).unwrap(), client).iter().map(|v| v.report_only).collect()
+        };
+        let client = crate::Initiator::of(&page);
+        for effective in ["img-src", "media-src"] {
+            assert_eq!(found(effective, "http://b.test/x", &client), [true], "{effective}");
+            assert!(found(effective, "https://b.test/x", &client).is_empty());
+            // One that may be asked for as it is, with the permission.
+            assert_eq!(found(effective, "http://printer.local/x", &client), [false, true], "{effective}");
+        }
+        assert_eq!(found("font-src", "http://b.test/x", &client), [false], "a font is not upgraded");
+        let insecure = crate::Initiator::of(&Url::parse_absolute("http://a.test/").unwrap());
+        assert_eq!(found("img-src", "http://b.test/x", &insecure), [false, true]);
     }
 
     #[test]

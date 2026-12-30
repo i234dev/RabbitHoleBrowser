@@ -327,7 +327,11 @@ impl Arriving {
                     return None;
                 }
                 let choice = images::select_image(&self.doc, n, self.viewport, loader.device_pixel_ratio, loader.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url))?;
-                self.image_request(crate::encoding_join(&self.doc, self.base(), &choice.url)?, images::cors_credentials(&self.doc, n))
+                let url = crate::encoding_join(&self.doc, self.base(), &choice.url)?;
+                if images::is_blocked_set(&self.doc, n, &url, || rabbithole_net::Initiator::of(&self.url)) {
+                    return None;
+                }
+                self.image_request(url, images::cors_credentials(&self.doc, n))
             }
             "link" => {
                 let rel = attr("rel")?.to_ascii_lowercase();
@@ -372,7 +376,7 @@ impl Arriving {
     }
 
     fn image_request(&self, url: Url, cors: Option<bool>) -> Option<(Request, usize)> {
-        if csp::check_url(&self.policies, "img-src", &url, false).iter().any(|v| !v.report_only) {
+        if csp::check_request(&self.policies, "img-src", &url, &rabbithole_net::Initiator::of(&self.url)).iter().any(|v| !v.report_only) {
             return None;
         }
         self.early.timings.lock().unwrap().asked_by_element(&url);

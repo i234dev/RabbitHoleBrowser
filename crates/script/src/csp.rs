@@ -95,7 +95,10 @@ pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected_f
     if policies.is_empty() {
         return false;
     }
-    let violations = csp::check_url(&policies, effective, url, redirected_from.is_some());
+    let violations = match redirected_from {
+        None => csp::check_request(&policies, effective, url, &with_env(|env| env.client())),
+        Some(_) => csp::check_url(&policies, effective, url, true),
+    };
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
         report(realm, v, redirected_from.unwrap_or(url), target);

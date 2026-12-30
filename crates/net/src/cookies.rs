@@ -194,7 +194,7 @@ pub fn is_loopback_host(host: &str) -> bool {
     h == "localhost" || h.ends_with(".localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn is_ip_host(host: &str) -> bool {
+pub(crate) fn is_ip_host(host: &str) -> bool {
     host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok()
 }
 

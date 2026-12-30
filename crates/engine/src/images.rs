@@ -459,6 +459,18 @@ pub(crate) fn cors_credentials(doc: &Document, n: NodeId) -> Option<bool> {
     doc.attr(n, "crossorigin").map(|value| value.eq_ignore_ascii_case("use-credentials"))
 }
 
+/// Whether the address of an `<img>` is one of a set (`srcset`, `<picture>`).
+fn uses_set(doc: &Document, n: NodeId) -> bool {
+    doc.is_element(n, "img") && (doc.attr(n, "srcset").is_some() || doc.parent(n).is_some_and(|p| doc.is_element(p, "picture")))
+}
+
+/// Whether the image `url` of the element `n` is mixed content that is not
+/// upgraded (Mixed Content §4.1): the insecure address of a set, for a
+/// document whose requests are `client`'s.
+pub(crate) fn is_blocked_set(doc: &Document, n: NodeId, url: &Url, client: impl FnOnce() -> rabbithole_net::Initiator) -> bool {
+    url.scheme == "http" && uses_set(doc, n) && rabbithole_net::fetch::upgraded_url(url, rabbithole_net::Destination::Image, &client()).is_some()
+}
+
 /// Mask images use a separate layout namespace even when the network
 /// response can also serve a regular image.
 pub(crate) fn layout_key(source: &ImageUrl, mask: bool) -> std::borrow::Cow<'_, str> {
@@ -1718,8 +1730,7 @@ impl Engine {
             page.image_state.environment_reqs.remove(&n);
             let environment_update = environment_changed && !dom_changed && !script_nodes.contains(&n)
                 && existing.is_some_and(|r| matches!(r.status, Status::Loaded | Status::Failed))
-                && page.doc.is_element(n, "img")
-                && (page.doc.attr(n, "srcset").is_some() || page.doc.parent(n).is_some_and(|p| page.doc.is_element(p, "picture")));
+                && uses_set(&page.doc, n);
             if !self.loader.load_images {
                 page.image_state.detached.remove(&n);
                 page.image_state.skipped.insert(n);
@@ -1757,10 +1768,14 @@ impl Engine {
             page.resource_timings.lock().unwrap().asked_by_element(&url);
             let delays_load = !preload && !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.cors != cors || request.delays_load);
             let mut request = Req { url: key, cors, density, status: Status::Loading, delays_load, removed: false };
+            if is_blocked_set(&page.doc, n, &url, || page.client()) {
+                changed |= install(page, n, Some(None), request, false);
+                continue;
+            }
             // Content Security Policy (img-src): a refused request fails.
             let policies = csp.get_or_insert_with(|| crate::page_csp(page));
             if !policies.is_empty() {
-                let violations = rabbithole_net::csp::check_url(policies, "img-src", &url, false);
+                let violations = rabbithole_net::csp::check_request(policies, "img-src", &url, &page.client());
                 if !violations.is_empty() {
                     page.image_state.csp_violations.push((n, url.clone()));
                 }
