@@ -297,7 +297,7 @@ more       := "… +" INT " more items" [ " (" INT " below the viewport)" ] ", e
 REF        := "@e" INT                      ; forms: "@f" INT (in fill output)
 QUOTED     := '"' escaped-text '"'
 state      := "checked" | "unchecked" | "mixed" | "disabled" | "expanded" | "collapsed"
-            | "selected" | "pressed" | "current" | "required" | "readonly" | "invalid"
+            | "selected" | "active" | "pressed" | "current" | "required" | "readonly" | "invalid"
             | "focused" | "password" | "type=" WORD | 'value="' text '"'
             | "value=(" INT " chars hidden)" | "options=[" a "|" b … "]" | INT " options"
             | "selected=[" … "]"

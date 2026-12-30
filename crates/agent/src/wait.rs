@@ -50,7 +50,7 @@ pub fn dom_signature(page: &Page) -> u64 {
             t.hash(&mut h);
         } else if let Some(el) = doc.element(n) {
             for (k, v) in &el.attrs {
-                if matches!(k.as_str(), "value" | "checked" | "disabled" | "hidden" | "aria-expanded" | "open" | "selected") {
+                if matches!(k.as_str(), "value" | "checked" | "disabled" | "hidden" | "aria-expanded" | "aria-selected" | "aria-checked" | "aria-pressed" | "aria-activedescendant" | "open" | "selected") {
                     k.hash(&mut h);
                     v.hash(&mut h);
                 }

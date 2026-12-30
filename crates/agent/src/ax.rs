@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use rabbithole_engine::dom::{Document, NodeId};
 use rabbithole_engine::gfx::{Color, Rect};
 use rabbithole_engine::layout::LayoutBox;
-use rabbithole_engine::style::{ComputedStyle, Display, Position, Visibility};
+use rabbithole_engine::style::{ComputedStyle, Display, Overflow, Position, Visibility};
 use rabbithole_engine::{ControlKind, Page};
 
 use crate::refs::RefMap;
@@ -625,6 +625,11 @@ pub fn accessible_name(page: &Page, n: NodeId, role: &str) -> String {
             return collapse_ws(p);
         }
     }
+    if role == "listbox" && tag != "select" {
+        if let Some(owner) = popup_owner(doc, n) {
+            return accessible_name(page, owner, aria_role(doc, owner).as_deref().unwrap_or("textbox"));
+        }
+    }
     // Icon links/buttons: a tooltip or label on the icon inside.
     if matches!(role, "link" | "button" | "clickable") {
         let doc = &page.doc;
@@ -671,6 +676,56 @@ fn is_disabled(doc: &Document, n: NodeId) -> bool {
     false
 }
 
+/// The item the arrow keys are on while the focus stays in the field or list
+/// that has it (`aria-activedescendant`).
+fn active_descendant(page: &Page) -> Option<NodeId> {
+    let id = page.doc.attr(page.state.focused?, "aria-activedescendant")?;
+    page.doc.element_by_id(id.trim())
+}
+
+/// Items a composite widget is made of. Its own name does not say them.
+const PART_ROLES: &[&str] = &["option", "treeitem", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "button", "link", "checkbox", "radio", "switch", "textbox", "searchbox", "combobox", "listbox", "spinbutton", "slider"];
+
+/// Does a widget contain others that must be listed on their own?
+fn has_parts(doc: &Document, n: NodeId) -> bool {
+    fn walk(doc: &Document, n: NodeId) -> bool {
+        doc.flat_children(n).into_iter().any(|c| {
+            doc.element(c).is_some()
+                && (matches!(doc.tag(c), Some("input" | "select" | "textarea" | "button"))
+                    || doc.is_element(c, "a") && doc.attr(c, "href").is_some()
+                    || aria_role(doc, c).is_some_and(|r| PART_ROLES.contains(&r.as_str()))
+                    || walk(doc, c))
+        })
+    }
+    walk(doc, n)
+}
+
+/// Text of a widget without the pop-up list it may contain.
+fn own_content(page: &Page, n: NodeId) -> String {
+    let doc = &page.doc;
+    let popup = doc.descendants(n).skip(1).any(|d| aria_role(doc, d).is_some_and(|r| matches!(r.as_str(), "listbox" | "tree" | "grid" | "dialog")));
+    if popup { String::new() } else { content_text(page, n) }
+}
+
+/// The control a pop-up belongs to (`aria-controls`, `aria-owns`), wherever
+/// in the page the pop-up is.
+fn popup_owner(doc: &Document, n: NodeId) -> Option<NodeId> {
+    let id = doc.attr(n, "id").filter(|id| !id.is_empty())?;
+    doc.descendants(Document::ROOT).find(|&d| {
+        d != n && ["aria-controls", "aria-owns"].iter().any(|a| doc.attr(d, a).is_some_and(|ids| ids.split_whitespace().any(|x| x == id)))
+    })
+}
+
+/// Can a list be scrolled to an item that is now out of its box?
+fn scrolls_to(page: &Page, n: NodeId) -> bool {
+    let doc = &page.doc;
+    let scrolls = |a: NodeId| page.styles.get(a).is_some_and(|s| matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll));
+    let list = |a: NodeId| aria_role(doc, a).is_some_and(|r| matches!(r.as_str(), "listbox" | "menu" | "tree"));
+    // The box that scrolls is the list, something inside it or its frame.
+    let Some(root) = doc.ancestor_or_self(n, list) else { return false };
+    doc.ancestor_or_self(n, |a| scrolls(a)).is_some_and(|a| a == root || doc.is_ancestor(root, a) || doc.parent(root) == Some(a))
+}
+
 /// Inline states of a control/item.
 pub fn states_of(page: &Page, n: NodeId, role: &str, invalid: bool) -> Vec<String> {
     let doc = &page.doc;
@@ -703,6 +758,11 @@ pub fn states_of(page: &Page, n: NodeId, role: &str, invalid: bool) -> Vec<Strin
                     s.push(format!("value=\"{}\"", esc(&clip_text(&collapse_ws(&v), 80))));
                 }
             }
+        }
+        // A drop-down that is not a field shows its choice as its content.
+        "combobox" if !doc.descendants(n).skip(1).any(|d| matches!(doc.tag(d), Some("input" | "textarea"))) => {
+            let v = attr("aria-valuetext").map(collapse_ws).unwrap_or_else(|| own_content(page, n));
+            if !v.is_empty() { s.push(format!("value=\"{}\"", esc(&clip_text(&v, 60)))); }
         }
         "listbox" if doc.tag(n) == Some("select") => {
             let opts = page.select_options(n);
@@ -756,6 +816,9 @@ pub fn states_of(page: &Page, n: NodeId, role: &str, invalid: bool) -> Vec<Strin
     }
     if attr("aria-selected") == Some("true") || (doc.tag(n) == Some("option") && doc.is_option_selected(n)) {
         s.push("selected".into());
+    }
+    if active_descendant(page) == Some(n) {
+        s.push("active".into());
     }
     if attr("aria-current").is_some_and(|v| v != "false") {
         s.push("current".into());
@@ -1019,7 +1082,8 @@ impl<'a> Builder<'a> {
         }
         match kind {
             Kind::Control => {
-                let hidden = self.hidden_reason(frame, n, &style, &ctx, false);
+                let hidden = self.hidden_reason(frame, n, &style, &ctx, false)
+                    .filter(|why| *why != "clipped" || !scrolls_to(page, n));
                 if hidden.is_some() {
                     self.stats.hidden_items += 1;
                     if !self.opts.include_hidden {
@@ -1067,6 +1131,24 @@ impl<'a> Builder<'a> {
                         let mut inner = Vec::new();
                         self.children(frame, n, child_ctx, &mut inner);
                         a.children = finish(inner, self.search.then_some(doc));
+                    }
+                }
+                // The parts of list boxes, trees, menus and the like (ARIA):
+                // without them there is nothing to choose.
+                else if !matches!(tag, "input" | "select" | "textarea") && !matches!(role.as_str(), "textbox" | "searchbox") && has_parts(doc, n) {
+                    let mut inner = Vec::new();
+                    // Text of its own is already its name or its value.
+                    let ictx = Ctx { in_control: role != "listbox", ..child_ctx };
+                    self.children(frame, n, ictx, &mut inner);
+                    let inner = finish(inner, self.search.then_some(doc));
+                    let options = inner.iter().filter(|c| c.role == "option").count();
+                    if options > 1 && inner.iter().all(|c| c.role == "option" || c.kind == Kind::Break) {
+                        let mut list = Ax::new(frame, n, Kind::List, "list");
+                        list.rect = a.rect;
+                        list.children = inner;
+                        a.children = vec![list];
+                    } else {
+                        a.children = inner;
                     }
                 }
                 out.push(a);

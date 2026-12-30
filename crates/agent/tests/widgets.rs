@@ -1,0 +1,128 @@
+//! Widgets, tables, lists and waits that have to be told in full: what is
+//! missing from a reply cannot be chosen. Local fixtures only.
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::time::Duration;
+
+use rabbithole_agent::{call, Agent, Config};
+use serde_json::{json, Value};
+
+fn serve(html: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 { return; }
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 { return; }
+                    if line == "\r\n" || line == "\n" { break; }
+                }
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    url
+}
+
+fn ok(agent: &mut Agent, tool: &str, args: Value) -> String {
+    call(agent, tool, &args).unwrap_or_else(|e| panic!("{tool}: {e}")).text
+}
+
+fn body(output: &str) -> &str {
+    output.split_once("⟧\n").unwrap().1.rsplit_once("\n⟦/page ").unwrap().0
+}
+
+fn reference(output: &str, name: &str) -> String {
+    let rest = &output[output.find(name).unwrap_or_else(|| panic!("{name}: {output}")) + name.len()..];
+    let rest = &rest[rest.find('@').unwrap()..];
+    rest.chars().take_while(|c| *c == '@' || c.is_ascii_alphanumeric()).collect()
+}
+
+fn agent(html: &'static str) -> Agent {
+    let mut agent = Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), allow_local: true, ..Config::default() });
+    ok(&mut agent, "open", json!({"url": serve(html)}));
+    agent
+}
+
+/// An editable combobox whose list is drawn at the end of the page, has no
+/// name of its own and scrolls.
+const COMBOBOX: &str = r#"<!doctype html><title>Stops</title><main><h1>Stops</h1>
+<label for=stop>Stop</label><input id=stop role=combobox aria-expanded=false aria-controls=stops autocomplete=off>
+<p id=picked>None</p></main>
+<div class=portal><div role=listbox id=stops style="height:60px;width:300px;overflow-y:auto" hidden></div></div>
+<script>
+const input = document.getElementById('stop'), list = document.getElementById('stops');
+let at = -1;
+input.addEventListener('input', () => {
+  list.replaceChildren(); at = -1;
+  for (let i = 1; i <= 30; i++) {
+    const name = (i % 2 ? 'North ' : 'South ') + i;
+    if (!name.toLowerCase().includes(input.value.toLowerCase())) continue;
+    const o = document.createElement('div');
+    o.setAttribute('role', 'option'); o.id = 'o' + i; o.textContent = name; o.style.height = '20px';
+    o.addEventListener('click', () => { document.getElementById('picked').textContent = 'Picked ' + name; list.hidden = true; });
+    list.appendChild(o);
+  }
+  list.hidden = false; input.setAttribute('aria-expanded', 'true');
+});
+input.addEventListener('keydown', e => {
+  if (e.key !== 'ArrowDown') return;
+  e.preventDefault(); at++;
+  input.setAttribute('aria-activedescendant', list.children[at].id);
+});
+</script>"#;
+
+#[test]
+fn the_options_of_a_custom_list_can_be_seen_found_and_clicked() {
+    let mut agent = agent(COMBOBOX);
+    let field = reference(&ok(&mut agent, "snapshot", json!({})), "combobox \"Stop\"");
+    let typed = ok(&mut agent, "type", json!({"ref": field, "text": "south"}));
+    assert!(typed.contains("option \"South 2\" @e") && typed.contains("option \"South 30\" @e"), "{typed}");
+    let tree = ok(&mut agent, "snapshot", json!({}));
+    assert!(tree.contains("listbox \"Stop\" @e"), "the list takes the name of its field: {tree}");
+    assert!(tree.contains("option \"South 30\" @e"), "scrolled out of its box: {tree}");
+    let found = ok(&mut agent, "find", json!({"role": "option", "name": "South 12"}));
+    assert!(found.contains(" option \"South 12\""), "{found}");
+    let clicked = ok(&mut agent, "click", json!({"ref": reference(&found, "⟧")}));
+    assert!(clicked.contains("Picked South 12"), "{clicked}");
+}
+
+#[test]
+fn the_arrow_keys_of_a_custom_list_say_where_they_are() {
+    let mut agent = agent(COMBOBOX);
+    let field = reference(&ok(&mut agent, "snapshot", json!({})), "combobox \"Stop\"");
+    ok(&mut agent, "type", json!({"ref": field, "text": "south"}));
+    ok(&mut agent, "type", json!({"ref": field, "key": "ArrowDown"}));
+    let moved = ok(&mut agent, "type", json!({"ref": field, "key": "ArrowDown"}));
+    assert!(moved.lines().any(|l| l.contains("option \"South 4\"") && l.ends_with(" active")), "{moved}");
+    assert!(!moved.contains("no visible effect"), "{moved}");
+}
+
+#[test]
+fn a_long_custom_list_is_cut_like_any_other_list() {
+    let mut agent = agent(COMBOBOX);
+    let field = reference(&ok(&mut agent, "snapshot", json!({})), "combobox \"Stop\"");
+    ok(&mut agent, "type", json!({"ref": field, "text": "o"}));
+    let small = ok(&mut agent, "snapshot", json!({"max_tokens": 120}));
+    assert!(small.contains(" more items") && small.contains(", expand @e"), "{small}");
+    let rest = ok(&mut agent, "snapshot", json!({"ref": reference(&small, ", expand")}));
+    assert!(rest.contains("option \"South 30\" @e"), "{rest}");
+}
+
+#[test]
+fn a_drop_down_button_says_its_choice_and_a_tree_its_branches() {
+    let mut agent = agent(r#"<!doctype html><title>Parts</title><main><h1>Parts</h1>
+        <span id=l>Size</span><button role=combobox aria-labelledby=l aria-expanded=false aria-haspopup=listbox>Medium</button>
+        <ul role=tree aria-label=Files><li role=treeitem aria-expanded=true aria-label=Notes>Notes
+          <ul role=group><li role=treeitem aria-label=Spring>Spring</li><li role=treeitem aria-label=Autumn>Autumn</li></ul></li></ul></main>"#);
+    let tree = ok(&mut agent, "snapshot", json!({}));
+    assert!(tree.contains("combobox \"Size\"") && tree.contains("value=\"Medium\""), "{tree}");
+    assert!(tree.contains("treeitem \"Notes\"") && tree.contains("treeitem \"Autumn\" @e"), "{tree}");
+}
+
