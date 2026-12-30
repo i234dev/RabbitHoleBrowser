@@ -21,11 +21,11 @@ agents, and as an Android app.
 
 [See how it renders compared with Chrome](#rendering-compared-with-chrome).
 
-![RabbitHole 0.2.78 rendering its about:home page](docs/about-home.png)
+![RabbitHole 0.2.85 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
 
-<img alt="RabbitHole 0.2.78 on Android, about:home" src="docs/about-home-android.png" width="270">
+<img alt="RabbitHole 0.2.85 on Android, about:home" src="docs/about-home-android.png" width="270">
 
 _These images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer. The desktop captures are headless `screenshot` output on macOS (Apple silicon); the Android one is a screenshot of the app on a Samsung Galaxy A50 (4 GB)._
 [Home page capture](docs/about-home.capture.json) · [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Wikipedia capture](docs/wikipedia.capture.json)
