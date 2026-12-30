@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- A sheet nobody can close, in a shadow root (open), over a page whose body a class keeps from scrolling. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Sheet</title>
+<style>
+  body { margin: 0; font: 16px/20px sans-serif }
+  p { margin: 0 0 20px }
+  body.stop-scroll { overflow: hidden }
+</style>
+<main id="list"></main>
+<script>
+  for (let i = 1; i <= 60; i++) {
+    const p = document.createElement('p');
+    p.innerHTML = `<a href="#post${i}">Post ${i}</a>: what the people of the forum wrote about it today, in one line or two.`;
+    document.getElementById('list').append(p);
+  }
+</script>
+<app-sheet></app-sheet>
+<script>
+  const root = document.querySelector('app-sheet').attachShadow({ mode: 'open' });
+  root.innerHTML = `<style>
+    .dim { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); z-index: 100 }
+    .sheet { position: fixed; left: 0; right: 0; bottom: 0; height: 45%; background: #fff; z-index: 101 }
+  </style><div class="dim"></div><div class="sheet"><h2>Get the app to go on</h2><p>This page is better in the app.</p><button>Open the app</button></div>`;
+  document.body.classList.add('stop-scroll');
+</script>

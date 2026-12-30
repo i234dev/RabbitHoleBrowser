@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- An application that takes the whole window: the body never scrolls, a list in it does. -->
+<meta charset="utf-8">
+<title>Application</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font: 16px/20px sans-serif }
+  #app { position: fixed; inset: 0; display: flex; flex-direction: column }
+  #bar { height: 40px; background: #cde }
+  #rows { flex: 1; overflow-y: auto }
+</style>
+<div id="app"><div id="bar">Mail</div><div id="rows"></div></div>
+<script>
+  for (let i = 1; i <= 80; i++) {
+    const row = document.createElement('div');
+    row.textContent = `Message ${i} from somebody, with the first words of what it says`;
+    document.getElementById('rows').append(row);
+  }
+</script>

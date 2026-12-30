@@ -72,6 +72,14 @@ impl Profile {
     pub fn autoplay_sites_path(&self) -> PathBuf {
         self.dir.join("autoplay_sites.txt")
     }
+    /// Sites whose overlays are removed without being asked (the same).
+    pub fn overlay_sites_path(&self) -> PathBuf {
+        self.dir.join("overlay_sites.txt")
+    }
+    /// The user's rules for them (`rabbithole_engine::overlays::rules`).
+    pub fn overlay_rules_path(&self) -> PathBuf {
+        self.dir.join("overlays.txt")
+    }
     pub fn settings_path(&self) -> PathBuf {
         self.dir.join("settings.txt")
     }

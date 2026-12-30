@@ -48,6 +48,7 @@ pub(crate) mod auth;
 pub mod shortcut;
 pub mod loader;
 pub mod omnibox;
+mod overlays_ui;
 pub mod pages;
 pub mod reader_page;
 pub mod pdf;
@@ -276,6 +277,8 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         let _ = std::fs::copy(real.autocookies_sites_path(), p.autocookies_sites_path());
         let _ = std::fs::copy(real.adblock_sites_path(), p.adblock_sites_path());
         let _ = std::fs::copy(real.autoplay_sites_path(), p.autoplay_sites_path());
+        let _ = std::fs::copy(real.overlay_sites_path(), p.overlay_sites_path());
+        let _ = std::fs::copy(real.overlay_rules_path(), p.overlay_rules_path());
         p
     } else {
         Profile::locate()
@@ -331,6 +334,8 @@ pub struct App {
     pub(crate) adblock_sites: AdblockSites,
     /// Sites where video may start without a tap (blocked everywhere else).
     pub(crate) autoplay_sites: AdblockSites,
+    /// Where overlays are removed without being asked, and by which rules.
+    pub(crate) overlay_keep: overlays_ui::Kept,
     /// Profile directory holding the downloaded filter lists.
     pub(crate) lists_dir: PathBuf,
     /// Wakes the event loop from worker threads.
@@ -624,6 +629,7 @@ impl App {
         let zoom_levels = if options.private { ZoomLevels::default() } else { ZoomLevels::load(&profile.zoom_path()) };
         let adblock_sites = AdblockSites::load(&profile.adblock_sites_path());
         let autoplay_sites = AdblockSites::load(&profile.autoplay_sites_path());
+        let overlay_keep = overlays_ui::Kept::load(&profile);
         let profile_dir_copy = profile.dir.clone();
         let mut autocookies = AutoCookies::load(&profile.autocookies_path(), &profile.autocookies_sites_path());
         if options.private {
@@ -654,6 +660,7 @@ impl App {
             zoom_levels,
             adblock_sites,
             autoplay_sites,
+            overlay_keep,
             lists_dir: profile_dir_copy,
             proxy: None,
             adblock_updating: false,
@@ -1084,6 +1091,7 @@ impl App {
             block_trackers: self.settings.block_trackers,
             adblock_allowed: self.adblock_sites.sites.clone(),
             autoplay_allowed: self.autoplay_sites.sites.clone(),
+            overlays: self.overlay_keep.told(),
             accept_language: self.settings.accept_language.clone(),
             download_dir: self.download_dir(),
             ask_download: self.private_mobile() || self.settings.ask_download,
@@ -1294,6 +1302,8 @@ impl App {
         tab.keep_view();
         tab.drop_picture();
         tab.reset_page_state();
+        // (The next process answers for another page, maybe of another site.)
+        tab.overlays.new_document();
         tab.document = 0;
         tab.history_docs.clear();
         tab.consent = None;
@@ -1518,6 +1528,7 @@ impl App {
         self.tabs[idx].unpack_picture();
         self.tabs[idx].last_used = tab::next_use_stamp();
         if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
+        self.tabs[idx].overlays.seen();
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
@@ -2289,7 +2300,7 @@ impl App {
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
             "settings" | "preferences" => {
                 let folder = if self.private_mobile() { String::new() } else { self.profile.downloads_dir().display().to_string() };
-                pages::settings_page(&self.settings, &self.site_data(), &folder, notice, self.options.private, &self.adblock_section())
+                pages::settings_page(&self.settings, &self.site_data(), &folder, notice, self.options.private, &self.adblock_section(), &self.overlay_section())
             }
             "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
             "media" => pages::media_page(&rabbithole_engine::script::perf::about_text()),
@@ -2437,6 +2448,12 @@ impl App {
             "adblock" => {
                 let notice = self.adblock_action(&path, raw_q.as_deref());
                 self.show_about_page_with(idx, &about_page("settings"), false, notice.as_deref());
+            }
+            "overlays" => {
+                let notice = self.overlay_action(&path, raw_q.as_deref(), qv("path").as_deref(), qv("rules").as_deref());
+                self.show_about_page_with(idx, &about_page("settings"), false, notice.as_deref());
+                // (The page stays where it is, and its notice is at the top.)
+                if let Some(notice) = notice { self.set_status(notice); }
             }
             "settings" => {
                 let key = qv("key").unwrap_or_default();
@@ -3341,7 +3358,8 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history, source, opaque, .. } => {
+            FromContent::Committed { load, url, title, push_history, source, opaque } => {
+                self.tabs[idx].overlays.committed(epoch, load);
                 // The old picture may stay up: its touch areas are not the
                 // new document's.
                 if let Some(frame) = self.tabs[idx].frame.as_mut() {
@@ -3463,6 +3481,7 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 let _ = listening;
             }
+            FromContent::OverlaysDone { ask, done, rules } => self.overlays_done(idx, (epoch, ask), done, rules),
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {
                     let network = self.document_network(tab_id, epoch, &Initiator::of(&links.page)).cloned();

@@ -652,6 +652,54 @@ fn file_seek_target(time: Time, audio_id: Option<u32>, video_id: Option<u32>, tb
     SeekTo::Time { time, track_id: audio_id }
 }
 
+/// Where to start reading a fragmented file for a picture at `t`: a key frame
+/// at or before it. There is no table of them, and a seek by time can land
+/// between two. Looks in growing steps back. True: another seek cut it short,
+/// and the reader has to be made again; None: it cannot be.
+#[allow(clippy::too_many_arguments)]
+fn fragment_key(shared: &Shared, gen: u64, mut format: Box<dyn FormatReader>, hint: &Hint, codec: &str, t: f64, audio: Option<u32>, video: u32, tb: TimeBase) -> Option<(Box<dyn FormatReader>, Option<SeekTo>, bool)> {
+    let other_seek = || shared.seek_gen.load(Ordering::SeqCst) != gen;
+    let mut back = 0.0;
+    loop {
+        let from = f64::max(t - back, 0.0);
+        let time = Time::try_from_secs_f64(from).unwrap_or(Time::ZERO);
+        let mut key = None;
+        let mut found = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: audio }).is_ok();
+        if !found {
+            // (Beyond the end, for one.)
+            if other_seek() {
+                return Some((format, None, true));
+            }
+            format = reopen(shared, format, hint)?;
+        }
+        while found {
+            if shared.stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            match format.next_packet() {
+                Ok(Some(p)) if p.track_id == video => {
+                    if tb.calc_time(p.pts).map_or(0.0, secs) > t + 0.001 {
+                        break;
+                    }
+                    if crate::video::is_key(codec, &p.data) {
+                        key = Some(SeekTo::Timestamp { ts: p.pts, track_id: video });
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ if other_seek() => return Some((format, None, true)),
+                _ => {
+                    format = reopen(shared, format, hint)?;
+                    found = false;
+                }
+            }
+        }
+        if key.is_some() || from == 0.0 || other_seek() {
+            return Some((format, key, false));
+        }
+        back = if back == 0.0 { 2.0 } else { back * 2.0 };
+    }
+}
+
 /// With widely spaced pictures the next video packet can be beyond the
 /// decoded audio high-water mark. While paused, read ahead for that
 /// picture without losing audio or expanding the PCM queue. Stop before
@@ -724,7 +772,15 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
         }
         _ => (String::new(), Vec::new(), (0, 0)),
     };
-    let vtx = if crate::video::can_decode_video(&vcodec) { spawn_video(shared, None, vcodec.clone(), vconfig) } else { None };
+    let vtx = if crate::video::can_decode_video(&vcodec) {
+        match spawn_video(shared, None, vcodec.clone(), vconfig) {
+            Err(true) if video_element => {
+                shared.fail(ERR_SRC_NOT_SUPPORTED, crate::video::NONE_FREE.into());
+                return;
+            }
+            tx => tx.ok(),
+        }
+    } else { None };
     if video_element && video.is_some() && vtx.is_none() {
         shared.fail(ERR_SRC_NOT_SUPPORTED, format!("unsupported video track ({vcodec})"));
         return;
@@ -831,7 +887,15 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             } else {
                 None
             };
-            let position = webm_position.unwrap_or_else(|| file_seek_target(to, audio_id, video_id, video_tb, sample_times.as_ref()));
+            let mut position = webm_position.unwrap_or_else(|| file_seek_target(to, audio_id, video_id, video_tb, sample_times.as_ref()));
+            if let (Some(_), Some(id), Some(tb), None) = (&vtx, video_id, video_tb, &sample_times) {
+                if t > 0.0 && format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_ISOMP4 {
+                    let Some((f, key, cut_short)) = fragment_key(shared, gen, format, &hint, &vcodec, t, audio_id, id, tb) else { return };
+                    format = f;
+                    dirty = cut_short;
+                    position = key.unwrap_or(position);
+                }
+            }
             match format.seek(SeekMode::Accurate, position) {
                 Ok(_) => {}
                 Err(e) => {
@@ -1184,8 +1248,10 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
                 m.video_track().map(|(i, j)| &m.buffers[i].tracks[j].info).map(|t| (t.codec.clone(), t.codec_private.clone()))
             };
             if let Some((codec, config)) = decodable {
-                if !crate::video::can_decode_video(&codec) || spawn_video(shared, Some(mse.clone()), codec, config).is_none() {
-                    shared.fail(ERR_SRC_NOT_SUPPORTED, "unsupported video configuration".into());
+                let started = if crate::video::can_decode_video(&codec) { spawn_video(shared, Some(mse.clone()), codec, config) } else { Err(false) };
+                if let Err(none_free) = started {
+                    let why = if none_free { crate::video::NONE_FREE } else { "unsupported video configuration" };
+                    shared.fail(ERR_SRC_NOT_SUPPORTED, why.into());
                     return;
                 }
                 video_started = true;
@@ -1362,7 +1428,8 @@ fn video_codec_name(c: symphonia::core::codecs::video::VideoCodecId) -> String {
 /// Build on the decoder's own thread (COM and other platform decoders).
 /// Wait for a positive reply before publishing metadata for a direct file.
 /// Otherwise the element can commit to an unusable source and stall.
-fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, config: Vec<u8>) -> Option<std::sync::mpsc::SyncSender<VideoInput>> {
+/// Err: no decoder (true: only because all are in use).
+fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, config: Vec<u8>) -> Result<std::sync::mpsc::SyncSender<VideoInput>, bool> {
     let capacity = if codec == "h264" && crate::video::using_software_avc() { 8 } else { 120 };
     let (tx, rx) = std::sync::mpsc::sync_channel::<VideoInput>(capacity);
     let (ready, started) = std::sync::mpsc::sync_channel(0);
@@ -1372,7 +1439,10 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
     std::thread::Builder::new().name("rh-video".into()).spawn(move || {
         #[cfg(target_os = "android")]
         crate::android_avc::inherit(owner);
-        let Some(dec) = crate::video::new_decoder(&codec, &config) else { return };
+        let Some(dec) = crate::video::new_decoder(&codec, &config) else {
+            let _ = ready.send(Err(crate::video::none_free()));
+            return;
+        };
         // (A reader that waits for room sees that the queue is gone.)
         struct Gone(Arc<Shared>);
         impl Drop for Gone {
@@ -1382,12 +1452,12 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
         }
         let _gone = Gone(s2.clone());
         let _live = crate::perf::DecoderGuard::new();
-        if ready.send(()).is_ok() {
+        if ready.send(Ok(())).is_ok() {
             run_video(&s2, rx, mse, dec, (codec, config));
         }
-    }).ok()?;
-    started.recv_timeout(Duration::from_secs(10)).ok()?;
-    Some(tx)
+    }).map_err(|_| false)?;
+    started.recv_timeout(Duration::from_secs(10)).unwrap_or(Err(false))?;
+    Ok(tx)
 }
 
 mod file_av1;
@@ -1603,6 +1673,8 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                             shared.fail(ERR_DECODE, "failed to drain the previous video configuration".into());
                             return;
                         }
+                        // (First give the old one back: there may be few.)
+                        drop(dec);
                         let Some(d) = crate::video::new_decoder(&cfg.0, &cfg.1) else {
                             shared.fail(ERR_DECODE, "unsupported video configuration change".into());
                             return;

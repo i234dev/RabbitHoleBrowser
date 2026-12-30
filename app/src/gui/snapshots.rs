@@ -9,6 +9,7 @@ use rabbithole_engine::gfx::{Canvas, Color};
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Viewport};
 
+use super::chrome::Action;
 use super::content::{Frame, NodeDetails};
 use super::omnibox;
 use super::tab::Tab;
@@ -112,7 +113,7 @@ fn populate(app: &mut App) {
     }
     app.settings.show_bookmarks_bar = true;
     let area = app.chrome().page_area();
-    let mut page = render_html(&pages::settings_page(&Settings::default(), &[], "/home/user/Downloads", None, false, &pages::AdblockSection::default()), "about:settings", area.w as u32, area.h as u32);
+    let mut page = render_html(&pages::settings_page(&Settings::default(), &[], "/home/user/Downloads", None, false, &pages::AdblockSection::default(), &pages::OverlaySection::default()), "about:settings", area.w as u32, area.h as u32);
     app.tabs[2].frame = Some(frame_from(&mut page, area.h * 2.0));
 }
 
@@ -131,6 +132,16 @@ fn mobile_layout_renders() {
     app.open_main_menu();
     app.paint(1200, 800);
     save_png(&app.canvas, "chrome-mobile-menu.png");
+    // What is in the way of a page goes without scrolling the menu, on a
+    // small phone too.
+    app.paint(360, 640);
+    app.open_main_menu();
+    let menu = app.menu.as_ref().unwrap();
+    let at = |a: Action| menu.items.iter().position(|i| i.action == a);
+    assert!(menu.max_visible < menu.items.len() && at(Action::RemoveOverlays).unwrap() < menu.max_visible);
+    assert!(at(Action::CycleTheme) < at(Action::RemoveOverlays) && at(Action::OpenInDefaultBrowser) > at(Action::Find));
+    app.paint(360, 640);
+    save_png(&app.canvas, "chrome-phone-menu.png");
 }
 
 #[test]
@@ -405,6 +416,13 @@ fn cookie_menu_and_indicator() {
     assert!(m.items.iter().any(|i| i.label == "Cookie dialogs: Auto-reject"));
     assert!(m.items.iter().any(|i| i.label == "Handled cookie dialogs…"));
     assert!(m.items.len() <= m.max_visible, "menu fits without scrolling");
+    assert!(m.rect.bottom() <= 800.0 && m.rect.y >= 0.0);
+    // Nor with what there is to say of an overlay that was removed.
+    let idx = app.active;
+    app.tabs[idx].state.overlays_removed = true;
+    app.open_main_menu();
+    let m = app.menu.as_ref().unwrap();
+    assert!(m.items.len() <= m.max_visible && m.rect.y >= 0.0 && m.rect.bottom() <= 800.0, "{} rows, {:?}", m.items.len(), m.rect);
     app.menu = None;
 }
 
@@ -437,7 +455,7 @@ fn about_pages_render() {
     let cases: Vec<(&str, String)> = vec![
         ("about-autocookies.png", pages::autocookies_page(&ac, crate::autocookies::ConsentMode::Reject, "", None, false)),
         ("about-autocookies-search.png", pages::autocookies_page(&ac, crate::autocookies::ConsentMode::Reject, "rechazar", Some("elpais.example: Always reject"), false)),
-        ("about-settings.png", pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default())),
+        ("about-settings.png", pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default(), &pages::OverlaySection::default())),
         ("about-history.png", pages::history_page(&h, "")),
         ("about-bookmarks.png", pages::bookmarks_page(&b, None, true, None)),
         ("about-downloads.png", pages::downloads_page(&rows, "/home/user/Downloads", false)),
@@ -459,7 +477,7 @@ fn about_pages_render() {
     }
     // Dark variant of the settings page.
     pages::set_dark(true);
-    let html = pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default());
+    let html = pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default(), &pages::OverlaySection::default());
     pages::set_dark(false);
     let c = render_html(&html, "about:blank", 1000, 760);
     save_png(&c, "about-settings-dark.png");

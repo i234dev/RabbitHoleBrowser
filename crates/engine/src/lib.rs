@@ -39,6 +39,7 @@ pub mod timelines;
 mod deadpage;
 mod early;
 pub mod keyscroll;
+pub mod overlays;
 mod snap;
 pub mod pointer;
 pub mod touch;
@@ -573,6 +574,9 @@ pub struct Loader {
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
     pub xml_documents: bool,
+    /// The sites where the user wants what lies over the pages taken away
+    /// (`overlays`).
+    pub overlay_sites: Arc<overlays::Sites>,
     /// The document's requests made while it arrived (see [`early`]).
     early: Option<Arc<early::EarlyRequests>>,
     caches: Arc<Mutex<Caches>>,
@@ -1376,6 +1380,7 @@ impl Default for Loader {
             network_policy: Default::default(),
             blobs: Arc::default(),
             xml_documents: false,
+            overlay_sites: Arc::default(),
             early: None,
             caches: Arc::new(Mutex::new(Caches::default())),
         }
@@ -1997,13 +2002,14 @@ impl Loader {
         // Identical sources (the same `<style>` text twice) get distinct
         // ids: the style engine tells sheets apart by id.
         let mut occurrences: HashMap<Src, u32> = HashMap::new();
-        for (s, scope, elem) in sources {
+        for (place, (s, scope, elem)) in sources.into_iter().enumerate() {
             if elem.is_some_and(|n| unapplied.contains(&n)) {
                 continue;
             }
             if let Some(root) = scope {
                 if let Some(&i) = shadow_sheet_of.get(&s) {
                     sheets[i].shadow_scopes.push(root);
+                    sheets[i].shadow_places.push(place);
                     continue;
                 }
             }
@@ -2075,6 +2081,7 @@ impl Loader {
                 sheet.implicit_scope = elem.and_then(|e| doc.parent(e)).map(|p| if doc.is_shadow_root(p) { doc.shadow_host(p).unwrap_or(p) } else { p }).filter(|&p| p != Document::ROOT);
                 if let Some(root) = scope {
                     sheet.shadow_scopes = vec![root];
+                    sheet.shadow_places = vec![place];
                     shadow_sheet_of.insert(s, sheets.len());
                 }
                 sheets.push(sheet);
@@ -3357,6 +3364,12 @@ pub struct Page {
     /// built and again at the `load` event (never on other sheet
     /// collections, which append this cached copy).
     pub cosmetic_sheet: Option<Stylesheet>,
+    /// What the user had taken away from over the page.
+    pub(crate) overlays: overlays::State,
+    /// What of that goes on by itself: none in most pages.
+    pub(crate) standing: Option<Box<overlays::standing::Standing>>,
+    /// The host whose rules of the user's hold here, on a site the user chose.
+    pub(crate) overlay_host: Option<String>,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
     /// `history.scrollRestoration` is `manual`.
@@ -4008,6 +4021,9 @@ impl Engine {
             color_scheme_meta: None,
             cosmetic_rescan: false,
             cosmetic_sheet: None,
+            overlays: Default::default(),
+            standing: None,
+            overlay_host: frame.as_ref().and_then(|f| f.overlay_host.clone()),
             image_state: images::ImageState::default(),
             resources: Default::default(),
             svg_filters: Default::default(),
@@ -4111,6 +4127,8 @@ impl Engine {
         if let Some(sheet) = page.cosmetic_sheet.clone() {
             page.sheets.push(sheet);
         }
+        // (Before the first picture.)
+        self.set_overlay_site_of_new(&mut page);
         if let Some(fragment) = page.url.fragment.clone() {
             page.set_target(Some(&fragment));
         }
@@ -4508,7 +4526,9 @@ impl Engine {
 
     /// Whether `overscroll-behavior-y` on the root or the body keeps a scroll
     /// past the top of the page to the page. (Either: pages set it on both.)
+    /// Not on a page the user freed (`overlays`): that was part of the lock.
     pub fn overscroll_kept(&self, page: &Page) -> bool {
+        if page.overlays_freed() { return false; }
         [page.doc.html_element(), page.doc.body()].into_iter().flatten()
             .any(|n| page.styles.get(n).is_some_and(|s| s.overscroll_y != rabbithole_style::Overscroll::Auto))
     }
@@ -5320,7 +5340,7 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
     let vars = sheets.iter().any(|s| uses_custom_properties(&s.rules, &keep)) || (0..doc.node_count()).any(|n| {
         doc.attr(n, "style").is_some_and(|v| v.contains("var(") || (v.contains("--") && v.contains('(')))
     });
-    Some(sheets.iter().map(|s| Stylesheet { rules: Arc::new(filter(&s.rules, vars, &keep)), base_url: s.base_url.clone(), shadow_scopes: s.shadow_scopes.clone(), source_id: s.source_id, implicit_scope: s.implicit_scope }).collect())
+    Some(sheets.iter().map(|s| Stylesheet { rules: Arc::new(filter(&s.rules, vars, &keep)), base_url: s.base_url.clone(), shadow_scopes: s.shadow_scopes.clone(), shadow_places: s.shadow_places.clone(), source_id: s.source_id, implicit_scope: s.implicit_scope }).collect())
 }
 
 fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
@@ -5330,6 +5350,7 @@ fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
             base_url: sheet.base_url.clone(),
             rules: Arc::new(vec![Rule::Media { import_base: None, query: parse_media_query(m), rules: Arc::unwrap_or_clone(sheet.rules) }]),
             shadow_scopes: sheet.shadow_scopes,
+            shadow_places: sheet.shadow_places,
             source_id: sheet.source_id,
             implicit_scope: sheet.implicit_scope,
         },

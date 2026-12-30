@@ -101,6 +101,31 @@ pub fn can_decode_video(codec: &str) -> bool {
     }
 }
 
+/// How many videos can have a decoder at once in this process, if that is few.
+pub fn stream_limit() -> Option<usize> {
+    #[cfg(target_os = "android")]
+    { (crate::android_avc::capability() == Some(true)).then_some(crate::android_avc::MAX_STREAMS) }
+    #[cfg(not(target_os = "android"))]
+    { None }
+}
+
+/// What a player fails with when every decoder is in use: a later try can do.
+pub const NONE_FREE: &str = "no video decoder is free";
+
+static ALL_IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For tests: as if other pages had every decoder.
+pub fn set_all_in_use(on: bool) {
+    ALL_IN_USE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Did [`new_decoder`] just fail on this thread because all are in use?
+pub(crate) fn none_free() -> bool {
+    #[cfg(target_os = "android")]
+    if crate::android_avc::take_busy() { return true; }
+    ALL_IN_USE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Is a platform H.264 decoder usable? (Probed once per process.)
 #[cfg(windows)]
 fn h264_available() -> bool {
@@ -196,6 +221,7 @@ impl VideoDecoder for Av1Decoder {
 /// A decoder for `codec`; `config` is the container's codec configuration
 /// (avcC for H.264; unused by AV1 / VP9, whose headers are in-band).
 pub fn new_decoder(codec: &str, config: &[u8]) -> Option<Box<dyn VideoDecoder>> {
+    if ALL_IN_USE.load(std::sync::atomic::Ordering::SeqCst) { return None; }
     match codec {
         "av1" => Av1Decoder::new().map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         "vp9" => Some(Box::new(Vp9Decoder { dec: rusty_vp9::Vp9Decoder::new() })),

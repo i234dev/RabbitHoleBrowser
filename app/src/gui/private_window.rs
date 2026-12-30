@@ -336,6 +336,7 @@ mod tests {
         normal.settings.homepage = visible.into();
         normal.autoplay_sites.sites.insert("normal.test".into());
         normal.adblock_sites.sites.insert("normal.test".into());
+        normal.overlay_keep.turn_on("normal.test", "normal.test", &[".wall".to_string()]);
         normal.autocookies.set_rule("normal.test", Some(SiteRule::Accept));
         let url = Url::parse_absolute(visible).unwrap();
         normal.cookies.lock().unwrap().store_from_script(&url, "k=normal");
@@ -351,7 +352,7 @@ mod tests {
             assert_eq!(private.start_urls, ["about:home"]);
             assert!(private.history.entries.is_empty() && private.downloads.items.is_empty());
             assert!(private.autoplay_sites.sites.is_empty() && private.adblock_sites.sites.is_empty());
-            assert!(private.autocookies.sites.is_empty());
+            assert!(private.autocookies.sites.is_empty() && private.overlay_keep == Default::default());
             assert!(private.cookies.lock().unwrap().is_empty());
             assert!(private.engine.service_workers.cache_storage().path().is_none());
             assert!(private.engine.indexed_db.origins().is_empty());

@@ -20,6 +20,7 @@
 
 mod cosmetic;
 mod network;
+pub mod overlay;
 mod table;
 
 pub use cosmetic::{selector_key, DocKeys, INCLUDE_UNKEYED_GENERIC, MAX_UNKEYED_GENERIC};

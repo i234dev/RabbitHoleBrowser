@@ -23,7 +23,7 @@ mod attr_origin;
 #[path = "font_cycles.rs"]
 mod font_cycles;
 
-use custom_functions::{DeclarationTree, FunctionEvaluation, FunctionSite};
+use custom_functions::{slots_of, DeclarationTree, FunctionEvaluation, FunctionSite};
 
 fn ua_sheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
@@ -123,6 +123,8 @@ pub(crate) struct IndexedRule {
     /// Some declaration is `revert` / `revert-layer`.
     pub(crate) uses_rollback: bool,
     uses_custom_function: bool,
+    /// A rule of the user's ([`rabbithole_css::RULE_USER_HIDES`]).
+    user_hides: bool,
     /// Inside `@starting-style`: matches only while [`with_starting_rules`].
     pub(crate) starting: bool,
 }
@@ -513,6 +515,7 @@ impl RuleIndex {
                     uses_attr,
                     uses_rollback,
                     uses_custom_function,
+                    user_hides: rule.flags & rabbithole_css::RULE_USER_HIDES != 0,
                 });
                 if is_slotted_selector(sel) {
                     self.slotted.push(idx);
@@ -628,15 +631,12 @@ pub(crate) struct Matched<'a> {
 
 impl Matched<'_> {
     fn cascade_order(&self, other: &Matched) -> std::cmp::Ordering {
-        // (`::part()` rules of several trees: the outer one is the context
-        // that wins, before specificity.)
-        let context = |m: &Matched| match m.tree {
-            DeclarationTree::Part(depth) if m.rank == Rank::PartImportant => u8::MAX - depth,
-            DeclarationTree::Part(depth) => depth,
-            _ => 0,
-        };
+        // (Rules of several trees: the outer one is the context that wins,
+        // before specificity.)
         self.rank.cmp(&other.rank)
-            .then_with(|| if matches!(self.rank, Rank::PartNormal | Rank::PartImportant) { context(self).cmp(&context(other)) } else { std::cmp::Ordering::Equal })
+            .then_with(|| if matches!(self.rank, Rank::ShadowNormal | Rank::PartNormal | Rank::PartImportant | Rank::ShadowImportant) {
+                self.tree.context(self.rank).cmp(&other.tree.context(other.rank))
+            } else { std::cmp::Ordering::Equal })
             .then_with(|| self.specificity.cmp(&other.specificity))
             .then_with(|| other.proximity.cmp(&self.proximity))
             .then_with(|| self.order.cmp(&other.order))
@@ -878,10 +878,12 @@ impl ScopeIndex {
     /// Groups of sheets indexed before are reused; returns the indices of
     /// the groups that were added.
     pub(crate) fn rebuild_shadow(&mut self, author: &[Stylesheet], env: &MediaEnv) -> Vec<usize> {
-        let mut per_root: std::collections::BTreeMap<NodeId, Vec<usize>> = std::collections::BTreeMap::new();
+        // The sheets of each root, in the order of that root: components that
+        // share sheets need not have them in the same one.
+        let mut per_root: std::collections::BTreeMap<NodeId, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
         for (i, sheet) in author.iter().enumerate() {
-            for &r in &sheet.shadow_scopes {
-                per_root.entry(r).or_default().push(i);
+            for (n, &r) in sheet.shadow_scopes.iter().enumerate() {
+                per_root.entry(r).or_default().push((sheet.shadow_places.get(n).copied().unwrap_or(usize::MAX), i));
             }
         }
         let mut ua_rules = Vec::new();
@@ -895,7 +897,9 @@ impl ScopeIndex {
         self.by_root.clear();
         self.root_sources.clear();
         let mut added = Vec::new();
-        for (root, list) in per_root {
+        for (root, mut list) in per_root {
+            list.sort_unstable();
+            let list: Vec<usize> = list.into_iter().map(|(_, i)| i).collect();
             let key: Vec<u64> = list.iter().map(|&i| if unknown { i as u64 } else { author[i].source_id }).collect();
             let gi = match self.groups.get(&key) {
                 Some(&g) => g,
@@ -1034,6 +1038,8 @@ pub(crate) struct ElementOut {
     /// `sibling-count()`, so it must be restyled whenever its parent's list
     /// of child elements changes.
     pub(crate) sibling_dep: bool,
+    /// A rule of the user's hides it.
+    pub(crate) user_hides: bool,
     /// The custom properties its declarations (and those of its pseudo-elements) name.
     pub(crate) reads: crate::vars::Names,
 }
@@ -1365,7 +1371,76 @@ pub(crate) fn compute_element<'a>(
             crate::props::misc::apply_content_auto(Rc::make_mut(&mut out.style), skipped);
         }
     }
+    if let Some(mark) = doc.browser_mark(node) {
+        apply_browser_mark(&mut out, mark);
+    }
+    if out.user_hides { apply_user_rule(doc, node, &mut out); }
     out
+}
+
+/// An element that a rule of the user's matched when it was styled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserHidden {
+    pub node: NodeId,
+    /// Without the rule it would be seen.
+    pub shown: bool,
+}
+
+rabbithole_tls::thread_local! {
+    static USER_HIDDEN: std::cell::RefCell<Vec<UserHidden>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What rules of the user's matched on this thread since the last time.
+pub fn take_user_hidden() -> Vec<UserHidden> {
+    USER_HIDDEN.take()
+}
+
+#[cold]
+fn apply_user_rule(doc: &Document, node: NodeId, out: &mut ElementOut) {
+    use rabbithole_dom::BrowserMark;
+    // (No rule takes the page itself away.)
+    if Some(node) == doc.html_element() || Some(node) == doc.body() { return; }
+    let shown = !out.style.display.is_none() && out.style.visibility == Visibility::Visible && out.style.opacity > 0.0;
+    USER_HIDDEN.with_borrow_mut(|all| all.push(UserHidden { node, shown }));
+    if doc.browser_mark(node) != Some(BrowserMark::Keep) { apply_browser_mark(out, BrowserMark::Hide); }
+}
+
+/// What the user had the browser do to this element, over any rule.
+#[cold]
+fn apply_browser_mark(out: &mut ElementOut, mark: rabbithole_dom::BrowserMark) {
+    use rabbithole_dom::BrowserMark;
+    match mark {
+        BrowserMark::Hide => {
+            let style = Rc::make_mut(&mut out.style);
+            style.display = Display::None;
+            style.computed_display = None;
+            // (Nor does it go slowly.)
+            style.transitions = Vec::new();
+            // (The backdrop of a modal is in the marker's place.)
+            (out.before, out.after, out.marker, out.first_letter, out.first_line) = (None, None, None, None, None);
+        }
+        BrowserMark::Free => {
+            let style = Rc::make_mut(&mut out.style);
+            if matches!(style.position, Position::Fixed | Position::Absolute) {
+                style.position = Position::Static;
+                style.inset = Edges { top: Length::Auto, right: Length::Auto, bottom: Length::Auto, left: Length::Auto };
+            }
+            for overflow in [&mut style.overflow_x, &mut style.overflow_y] {
+                if matches!(overflow, Overflow::Hidden | Overflow::Clip) { *overflow = Overflow::Visible; }
+            }
+            (style.height, style.max_height) = (Length::Auto, Length::Auto);
+            if style.pointer_events == PointerEvents::None { style.pointer_events = PointerEvents::Auto; }
+        }
+        BrowserMark::Scroll => {
+            let style = Rc::make_mut(&mut out.style);
+            if matches!(style.overflow_y, Overflow::Hidden | Overflow::Clip) { style.overflow_y = Overflow::Auto; }
+            // (One axis cannot scroll and the other show what is outside.)
+            if style.overflow_x == Overflow::Clip { style.overflow_x = Overflow::Hidden; }
+            if style.pointer_events == PointerEvents::None { style.pointer_events = PointerEvents::Auto; }
+        }
+        BrowserMark::Press => Rc::make_mut(&mut out.style).pointer_events = PointerEvents::Auto,
+        BrowserMark::Reach | BrowserMark::Keep => {}
+    }
 }
 
 #[cfg(test)]
@@ -1394,6 +1469,7 @@ fn compute_element_shared<'a>(
     let mut rollback = false;
     let mut need_functions = false;
     let mut scoped_rules = false;
+    let mut hidden = false;
     matched.clear();
     let index = scopes.for_scope(doc.containing_shadow_root(node));
     let index_id = index as *const RuleIndex as usize;
@@ -1408,6 +1484,10 @@ fn compute_element_shared<'a>(
         #[cfg(test)]
         RULES_TRIED.with(|n| n.set(n.get() + 1));
         if let Some(proximity) = r.match_proximity(doc, node, cx) {
+            if r.user_hides {
+                hidden = true;
+                continue;
+            }
             need_attrs |= r.uses_attr;
             rollback |= r.uses_rollback;
             need_functions |= r.uses_custom_function;
@@ -1468,9 +1548,14 @@ fn compute_element_shared<'a>(
             matched.push(Matched { rank: rank.important(d.important), specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
         }
     });
-    // `::slotted()` rules of the shadow tree this element is slotted into.
-    if let Some(slot) = doc.assigned_slot(node) {
+    // `::slotted()` rules of the shadow trees this element is slotted into.
+    for (depth, slot) in slots_of(doc, node).enumerate() {
+        let depth = depth as u8;
         let ix = scopes.for_scope(doc.containing_shadow_root(slot));
+        if depth > 0 && !ix.slotted.is_empty() {
+            // (Two of the trees can share an index.)
+            rules.push((usize::from(depth), u32::MAX));
+        }
         for &si in &ix.slotted {
             let r = &ix.rules[si];
             let Some((scoped, proximity)) = r.scoped_state(doc, slot, opts.state) else { continue };
@@ -1482,7 +1567,7 @@ fn compute_element_shared<'a>(
                 rules.push((ix as *const RuleIndex as usize | 2, si as u32));
                 for d in r.decls.iter() {
                     let rank = if d.important { Rank::ShadowImportant } else { Rank::ShadowNormal };
-                        matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Slotted });
+                    matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Slotted(depth) });
                 }
             }
         }
@@ -1522,7 +1607,7 @@ fn compute_element_shared<'a>(
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc, node));
-    let share = if need_attrs || scoped_rules || functions.is_some() || sample_attr { None } else { share };
+    let share = if need_attrs || scoped_rules || functions.is_some() || sample_attr || hidden { None } else { share };
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
         cq: (cq_w.to_bits(), cq_h.to_bits()),
@@ -1561,6 +1646,7 @@ fn compute_element_shared<'a>(
     let mut out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     // (Such a style is not shared: the scope is there only with `need_attrs`.)
     out.reads = reads;
+    out.user_hides = hidden;
     out.sibling_dep = need_attrs && TREE_POS_READ.with(std::cell::Cell::get);
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
@@ -2210,7 +2296,7 @@ fn cascade_matched(
     }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false, reads: Default::default() };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false, user_hides: false, reads: Default::default() };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
@@ -2372,7 +2458,8 @@ fn rollback_removes(winner: &Matched, other: &Matched, kind: Rollback) -> bool {
     match kind {
         Rollback::Origin => true,
         // !important reverses layer precedence but not the rollback boundary.
-        Rollback::Layer => layer_index(other) >= layer_index(winner),
+        // (Each tree has layers of its own.)
+        Rollback::Layer => other.tree == winner.tree && layer_index(other) >= layer_index(winner),
         Rollback::Rule => other.order == winner.order && other.tree == winner.tree,
     }
 }
@@ -8301,6 +8388,28 @@ mod tests {
         assert_eq!(style_of(&doc, &t, "button").computed_display(), Display::Inline);
         assert_eq!(style_of(&doc, &t, "fieldset").display, Display::InlineBlock);
         assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
+    }
+
+    #[test]
+    fn the_browsers_marks_win_over_any_rule_and_touch_no_other_element() {
+        use rabbithole_dom::BrowserMark;
+        let html = "<body><div id=a class=x style='display:flex!important'><i>1</i></div><div class=x>2</div></body>";
+        let css = "body { position: fixed; top: -300px; height: 100%; overflow: hidden } .x { display: block !important } .x::before { content: 'b' }";
+        let mut doc = rabbithole_html::parse(html);
+        let sheets = [parse_stylesheet(css)];
+        let (a, body) = (doc.element_by_id("a").unwrap(), doc.body().unwrap());
+        let plain = style_tree(&doc, &sheets, &env());
+        assert_eq!((plain.get(a).unwrap().display, plain.get(body).unwrap().position), (Display::Flex, Position::Fixed));
+        doc.set_browser_mark(a, Some(BrowserMark::Hide));
+        doc.set_browser_mark(body, Some(BrowserMark::Free));
+        let marked = style_tree(&doc, &sheets, &env());
+        assert!(marked.get(a).unwrap().display.is_none() && marked.before[a].is_none());
+        let twin = doc.next_sibling(a).unwrap();
+        assert!(marked.get(twin).unwrap().display == Display::Block && marked.before[twin].is_some());
+        let b = marked.get(body).unwrap();
+        assert_eq!((b.position, b.overflow_y, b.height, b.inset.top), (Position::Static, Overflow::Visible, Length::Auto, Length::Auto));
+        doc.set_browser_mark(a, None);
+        assert_eq!(style_tree(&doc, &sheets, &env()).get(a).unwrap().display, Display::Flex);
     }
 
     #[test]

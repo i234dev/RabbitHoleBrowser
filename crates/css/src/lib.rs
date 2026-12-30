@@ -128,6 +128,20 @@ pub const RULE_USES_ROLLBACK: u8 = 2;
 pub const RULE_USES_CUSTOM_FUNCTION: u8 = 4;
 /// The rule is inside `@starting-style`.
 pub const RULE_STARTING_STYLE: u8 = 8;
+/// A rule of the user and not of the page, whose declarations are not read:
+/// what it matches is not rendered, over anything the page says. (No text
+/// says so: see [`user_hides`].)
+pub const RULE_USER_HIDES: u8 = 16;
+
+/// A sheet of the user's with which what any of `selectors` matches is not
+/// rendered.
+pub fn user_hides(selectors: &[String]) -> Stylesheet {
+    let mut sheet = parse_stylesheet(&selectors.iter().map(|s| format!("{s}{{display:none}}\n")).collect::<String>());
+    for rule in std::sync::Arc::make_mut(&mut sheet.rules) {
+        if let Rule::Style(rule) = rule { rule.flags |= RULE_USER_HIDES; }
+    }
+    sheet
+}
 
 /// Whether a value calls a custom function or `ident()` / `if()` / `inherit()`, which
 /// evaluate against the element at computed-value time. (An `if()` with
@@ -340,6 +354,10 @@ pub struct Stylesheet {
     /// Shadow roots this sheet is scoped to (`<style>` inside a shadow tree
     /// or adopted by a shadow root). Empty: a document stylesheet.
     pub shadow_scopes: Vec<usize>,
+    /// The place of the sheet in each of [`Self::shadow_scopes`]: only the
+    /// order counts, among the sheets of one root (each has its own). One
+    /// without a place comes after those that have it.
+    pub shadow_places: Vec<usize>,
     /// Identity of the sheet's source (text / URL, media, base) assigned by
     /// the embedder when it collects sheets; 0 = unknown. Lets the style
     /// engine tell which sheets changed between two collections.
@@ -794,6 +812,7 @@ pub fn parse_stylesheet_in(src: &str, quirks: bool) -> Stylesheet {
         rules: std::sync::Arc::new(p.parse_rules(true)),
         base_url: None,
         shadow_scopes: Vec::new(),
+        shadow_places: Vec::new(),
         source_id: 0,
         implicit_scope: None,
     }

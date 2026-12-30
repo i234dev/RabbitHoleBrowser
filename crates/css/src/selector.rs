@@ -2596,6 +2596,11 @@ pub fn matches_slotted(sel: &Selector, doc: &Document, node: NodeId, slot: NodeI
     if !arg.iter().any(|s| matches_with(s, doc, node, state)) {
         return false;
     }
+    // Alone (`::slotted(a)`), it asks nothing of the slot.
+    if sel.compounds.len() == 1 && last.pseudos.len() == 1 && last.tag.is_none() && last.namespace.is_none()
+        && last.id.is_none() && last.classes.is_empty() && last.attrs.is_empty() {
+        return true;
+    }
     let mut host_part = sel.clone();
     if let Some(c) = host_part.compounds.last_mut() {
         c.pseudos = c.pseudos.iter().filter(|p| !matches!(p, Pseudo::Slotted(_))).cloned().collect();

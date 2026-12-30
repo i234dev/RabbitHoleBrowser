@@ -682,6 +682,7 @@ impl Engine {
             rescan = fresh.as_ref().map(|s| s.source_id) != page.cosmetic_sheet.as_ref().map(|s| s.source_id);
             page.cosmetic_sheet = fresh;
         }
+        rescan |= page.overlay_rules_changed();
         if side_changed || touched || arrived || rescan {
             // Only the sheets outside the tree changed (adopted sheets,
             // shadow roots attached): collect again without hashing every
@@ -717,6 +718,7 @@ impl Engine {
                 if let Some(sheet) = page.cosmetic_sheet.clone() {
                     page.sheets.push(sheet);
                 }
+                page.push_overlay_sheets();
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Reuse the style engine for changes it can invalidate locally.
                 if !page.incr.style.as_mut().is_some_and(|se| se.set_sheets_for_document(&page.sheets, &page.doc)) && page.incr.style.take().is_some() {
@@ -772,6 +774,11 @@ impl Engine {
         // list are out of date (a restyle that changed nothing, such as a
         // `:hover` move between elements no rule tells apart, leaves them).
         let mut damaged = fresh;
+        // What came or changed, for a page the user freed from an overlay.
+        let standing = page.standing.is_some();
+        // (What styles asked for one by one, here or in another page, found.)
+        if standing { rabbithole_style::cascade::take_user_hidden(); }
+        let mut came: Vec<(NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>)> = Vec::new();
         if fresh {
             let mut se = StyleEngine::new(&page.sheets, &env);
             previous_styles = std::mem::replace(&mut page.styles, se.full(&page.doc, &page.sheets, &opts)).styles;
@@ -800,6 +807,7 @@ impl Engine {
                 }
             }
             anim_full = out.full;
+            if standing { came.extend(out.changes.iter().map(|c| (c.node, c.old.clone(), c.new.clone()))); }
             // A removed subtree can disappear without per-element changes.
             check_css_images = check_css_images && (out.full || !out.flat_changed.is_empty()
                 || out.changes.iter().any(crate::images::css_images_changed)
@@ -1074,9 +1082,22 @@ impl Engine {
         page.script.focus_fixup_pending = page.state.focused.filter(|&node| {
             page.doc.is_connected(node) && !page.focus_target_is_rendered(node)
         });
+        let mut again = false;
+        if standing {
+            let hidden = rabbithole_style::cascade::take_user_hidden();
+            again = self.overlays_ruled(page, hidden, &log);
+            if anim_full {
+                came = page.styles.styles.iter().enumerate().filter_map(|(n, new)| {
+                    let old = previous_styles.get(n).cloned().flatten();
+                    let same = match (&old, new) { (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b), (None, None) => true, _ => false };
+                    (!same).then(|| (n, old, new.clone()))
+                }).collect();
+            }
+            page.overlays_restyled(came.iter().map(|(n, old, new)| (*n, old.as_deref(), new.as_deref())));
+        }
         // Fonts added by this flush: restyle what names them now, before
         // layout uses the new fonts with styles computed for the old ones.
-        if std::mem::take(&mut page.incr.fonts_restyle) {
+        if std::mem::take(&mut page.incr.fonts_restyle) || again {
             self.flush_style(page);
         }
     }

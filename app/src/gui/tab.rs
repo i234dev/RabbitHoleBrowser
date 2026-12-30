@@ -97,6 +97,8 @@ pub struct Tab {
     pub presses: Arc<Presses>,
     /// Windows of the document that were blocked.
     pub popup_notice: Option<super::popup::Notice>,
+    /// What the user had taken away from over the document.
+    pub(super) overlays: super::overlays_ui::Overlays,
     /// The press that led to the document shown, or to the one on its way:
     /// a redirect to another program is that press's.
     pub led: Option<Instant>,
@@ -296,6 +298,7 @@ impl Tab {
             pinned: false,
             presses: super::popup::own(),
             popup_notice: None,
+            overlays: Default::default(),
             led: None,
             app_ask: None,
             pressed: Cell::new(None),
@@ -694,6 +697,7 @@ impl Tab {
     pub fn new_document(&mut self) {
         self.document += 1;
         self.popup_notice = None;
+        self.overlays.new_document();
         // A page starts unzoomed; what was still on its way to the content
         // thread about the last one must not zoom this one.
         self.pinching = false;

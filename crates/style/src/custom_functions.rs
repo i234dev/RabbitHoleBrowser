@@ -1,7 +1,7 @@
 //! Evaluation of CSS custom functions. A call has two
 //! independent contexts: its lexical tree scope and its styled element.
 
-use super::{substitute_value, MatchCtx, Matched, ScopeIndex, StyledSoFar, Vars};
+use super::{substitute_value, MatchCtx, Matched, Rank, ScopeIndex, StyledSoFar, Vars};
 use crate::ComputedStyle;
 use crate::values::{number_f64, parse_color_component, parse_length, LengthValue, Lin};
 use rabbithole_css::container::{self, StyleSource};
@@ -20,7 +20,24 @@ pub(super) enum DeclarationTree {
     Host,
     /// A `::part()` rule, so many `exportparts` hops out from the part.
     Part(u8),
-    Slotted,
+    /// The tree of the slot the element is assigned to (0), or of the slot
+    /// that this slot is itself assigned to (1), and so on inwards.
+    Slotted(u8),
+}
+
+impl DeclarationTree {
+    /// Where the tree comes among those of its rank, from the one that loses:
+    /// the outer context wins for normal declarations and the inner one for
+    /// `!important` ones (CSS Cascade 4 §6.1). The element's own shadow tree
+    /// is the innermost.
+    pub(super) fn context(self, rank: Rank) -> u8 {
+        let outward = match self {
+            DeclarationTree::Element | DeclarationTree::Host => 0,
+            DeclarationTree::Part(depth) => depth,
+            DeclarationTree::Slotted(depth) => u8::MAX - depth,
+        };
+        if matches!(rank, Rank::PartImportant | Rank::ShadowImportant) { u8::MAX - outward } else { outward }
+    }
 }
 
 pub(super) fn body_queries_size(body: &[FunctionStatement]) -> bool {
@@ -29,6 +46,15 @@ pub(super) fn body_queries_size(body: &[FunctionStatement]) -> bool {
         FunctionStatement::Media(_, nested) | FunctionStatement::Supports(nested) => body_queries_size(nested),
         FunctionStatement::Container(query, nested) => query.uses_size() || body_queries_size(nested),
     })
+}
+
+/// The slot `node` is assigned to, the slot that one is assigned to when a
+/// component hands its slot on to another, and so on: `node` is slotted into
+/// all of them (CSS Scoping 1: `::slotted()` stands for the flattened content).
+/// A slot of a shadow tree is not content: its nodes take its place.
+pub(super) fn slots_of(doc: &Document, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let first = doc.assigned_slot(node).filter(|_| !doc.is_element(node, "slot") || doc.containing_shadow_root(node).is_none());
+    std::iter::successors(first, move |&slot| doc.assigned_slot(slot)).take(usize::from(u8::MAX))
 }
 
 pub(super) fn declaration_scope(doc: &Document, node: NodeId, tree: DeclarationTree) -> Option<NodeId> {
@@ -42,7 +68,7 @@ pub(super) fn declaration_scope(doc: &Document, node: NodeId, tree: DeclarationT
             }
             root
         }
-        DeclarationTree::Slotted => doc.assigned_slot(node).and_then(|slot| doc.containing_shadow_root(slot)),
+        DeclarationTree::Slotted(depth) => slots_of(doc, node).nth(depth as usize).and_then(|slot| doc.containing_shadow_root(slot)),
     }
 }
 

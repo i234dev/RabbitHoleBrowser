@@ -306,16 +306,18 @@ fn renderer_sees_only_site_preferences_and_no_download_path() {
     original.download_dir = "/private/app/downloads".into();
     for host in ["child.test", "other.test", "child.test.foreign.test"] {
         original.adblock_allowed.insert(host.into());
+        original.overlays.insert(host.into(), format!("{host}##.wall\n"));
         original.consent.sites.insert(format!("sub.{host}"), SiteRule::Never);
     }
     let allowed = settings_for_site(original.clone(), Some(SITE));
     assert!(allowed.download_dir.as_os_str().is_empty());
     assert_eq!(allowed.adblock_allowed.iter().collect::<Vec<_>>(), ["child.test"]);
+    assert_eq!(allowed.overlays.into_iter().collect::<Vec<_>>(), [("child.test".to_string(), "child.test##.wall\n".to_string())]);
     assert_eq!(allowed.consent.sites.keys().collect::<Vec<_>>(), ["sub.child.test"]);
     assert_eq!(original.consent.sites.len(), 3);
     for key in [None, Some("internal:"), Some("file://"), Some("opaque:")] {
         let other = settings_for_site(original.clone(), key);
-        assert!(other.adblock_allowed.is_empty() && other.consent.sites.is_empty());
+        assert!(other.adblock_allowed.is_empty() && other.consent.sites.is_empty() && other.overlays.is_empty());
     }
 }
 

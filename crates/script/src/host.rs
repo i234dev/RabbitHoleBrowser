@@ -55,6 +55,9 @@ pub struct Listener {
     pub capture: bool,
     pub once: bool,
     pub passive: bool,
+    /// It was on the document when the user freed the page from what stops
+    /// its scroll: see [`HostState::yielding`].
+    pub demoted: bool,
     pub signal: Option<ObjectId>,
     pub removed: Rc<std::cell::Cell<bool>>,
     /// Placeholder for the `onX` IDL handler, inserted where it was first
@@ -166,11 +169,37 @@ fn touch_type(ty: &str) -> bool {
 }
 
 impl HostState {
+    /// Are handlers of this type on this target unable to stop the scroll?
+    pub(crate) fn yields(&self, key: TargetKey, ty: &str) -> bool {
+        !self.yielding.is_empty() && matches!(ty, "touchstart" | "touchmove" | "wheel" | "mousewheel") && match key {
+            TargetKey::Window => true,
+            TargetKey::Node(n) => n.doc == 0 && self.yielding.contains(&n.node),
+            TargetKey::Object(_) => false,
+        }
+    }
+
+    /// May this listener of `key` cancel its event?
+    fn cancels(&self, key: TargetKey, l: &Listener) -> bool {
+        !l.passive && !l.demoted && !(l.is_handler && self.yields(key, &l.ty))
+    }
+
+    /// Can something `key` has for `ty` cancel the event?
+    pub(crate) fn any_cancels(&self, key: TargetKey, ty: &str) -> bool {
+        let (mut registered, mut cancels) = (0, false);
+        for l in self.listeners.get(&key).into_iter().flatten().filter(|l| l.ty == ty && !l.removed.get()) {
+            registered += 1;
+            cancels |= self.cancels(key, l);
+        }
+        // (The rest are handlers in attributes.)
+        let counted = self.listener_counts.get(&(key, ty.to_string())).copied().unwrap_or(0);
+        cancels || counted > registered && !matches!(key, TargetKey::Window) && !self.yields(key, ty)
+    }
+
     /// Add `listener` to the ones of `key`. What [`HostState::listened`] keeps follows, so that a
     /// page that adds listeners all the time does not have all of them read at every step.
     pub(crate) fn push_listener(&mut self, key: TargetKey, listener: Listener) {
         let before = self.listener_revision();
-        let (ty, blocking) = (listener.ty.clone(), !listener.passive);
+        let (ty, blocking) = (listener.ty.clone(), self.cancels(key, &listener));
         self.listeners.entry(key).or_default().push(listener);
         *self.listener_counts.entry((key, ty.clone())).or_insert(0) += 1;
         let at = self.listener_revision();
@@ -199,7 +228,7 @@ impl HostState {
             if *count.get() <= 1 { count.remove(); } else { *count.get_mut() -= 1; }
         }
         let at = self.listener_revision();
-        let (ty, blocking) = (&listener.ty, !listener.passive);
+        let (ty, blocking) = (&listener.ty, self.cancels(key, &listener));
         self.keep_listened(before, at, |l| {
             // (What is left of the touch listeners is read again.)
             if !counted || dropped == 0 || touch_type(ty) { return false; }
@@ -245,8 +274,8 @@ impl HostState {
 
     fn read_listened(&self) -> Listened {
         let mut out = Listened::default();
-        for l in self.listeners.values().flatten() {
-            if l.passive || l.removed.get() { continue; }
+        for (key, l) in self.listeners.iter().flat_map(|(key, list)| list.iter().map(move |l| (*key, l))) {
+            if l.removed.get() || !self.cancels(key, l) { continue; }
             match out.blocking.get_mut(&l.ty) {
                 Some(n) => *n += 1,
                 None => { out.blocking.insert(l.ty.clone(), 1); }
@@ -269,9 +298,9 @@ impl HostState {
             let (mut registered, mut cancels) = (0, false);
             for l in self.listeners.get(key).into_iter().flatten().filter(|l| l.ty == *ty && !l.removed.get()) {
                 registered += 1;
-                cancels |= !l.passive;
+                cancels |= self.cancels(*key, l);
             }
-            if cancels || *count > registered && !matches!(key, TargetKey::Window) {
+            if cancels || *count > registered && !matches!(key, TargetKey::Window) && !self.yields(*key, ty) {
                 blocking = true;
                 match key {
                     TargetKey::Node(n) if n.doc == 0 => { out.touch_nodes.insert(n.node); }
@@ -341,6 +370,12 @@ pub struct HostState {
     /// Traced arguments exposed by ErrorEvent to global error handlers.
     pub error_event_arguments: rabbithole_js::SymbolId,
     pub listeners: Revised<HashMap<TargetKey, Vec<Listener>>>,
+    /// The user freed the page from what stops its scroll: the document, its
+    /// root and its body, whose handlers and [`Listener::demoted`] listeners
+    /// (and those of the window) cannot cancel a touch or a wheel. Else empty.
+    pub(crate) yielding: Vec<NodeId>,
+    /// But for this touch, which began on something of the page's to drag.
+    pub(crate) touch_owned: bool,
     /// Count of listeners per (node, type) for fast existence checks.
     pub listener_counts: Revised<HashMap<(TargetKey, String), usize>>,
     /// What the whole tables say, for the revisions it was read at.

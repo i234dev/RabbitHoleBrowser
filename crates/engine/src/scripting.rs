@@ -2149,6 +2149,9 @@ impl HostEnv for EngineEnv<'_> {
     fn canvas_near_viewport(&mut self, node: NodeId) -> bool {
         self.page.canvas_near_viewport(node)
     }
+    fn video_button_drawn(&mut self, node: NodeId) -> bool {
+        self.page.video_button_target(node).is_some()
+    }
     fn video_button_hit(&mut self, node: NodeId, x: f32, y: f32) -> bool {
         self.page.video_button_visible_at(node, x, y)
     }

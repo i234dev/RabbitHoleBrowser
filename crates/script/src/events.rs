@@ -1132,7 +1132,7 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
         if st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, &cb))) {
             return;
         }
-        st.push_listener(key, Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
+        st.push_listener(key, Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, demoted: false, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
     }
     root_listener(realm, key, &cb);
     if let Some(sig) = signal {
@@ -1975,7 +1975,7 @@ fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, 
             Ok(v) => {
                 if matches!(v.v(), V::Bool(cancel) if cancel == special_error) && ty != "mouseover" {
                     if let Some(d) = realm.host_data_mut::<EventData>(eid) {
-                        if d.cancelable {
+                        if d.cancelable && !d.in_passive {
                             d.default_prevented = true;
                         }
                     }
@@ -1991,19 +1991,33 @@ fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, 
     true
 }
 
+/// [`run_inline_handler`]; with `yields`, one that cannot cancel the event.
+fn run_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, checkpoint: bool, yields: bool) -> bool {
+    if yields {
+        if let Some(d) = realm.host_data_mut::<EventData>(eid) { d.in_passive = true; }
+    }
+    let ran = run_inline_handler(realm, entry, eid, ty, checkpoint);
+    if yields {
+        if let Some(d) = realm.host_data_mut::<EventData>(eid) { d.in_passive = false; }
+    }
+    ran
+}
+
 /// Run the listeners of one target for the event type in the given phase.
 /// Returns whether any ran.
 fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, capture: bool, checkpoint: bool) -> bool {
     let key = entry.key;
     let mut ran = false;
     let ev = Value::Object(eid);
-    let snapshot: Vec<Listener> = {
+    let (snapshot, yields, owned): (Vec<Listener>, bool, bool) = {
         let st = state();
         let st = st.borrow();
-        match st.listeners.get(&key) {
+        let listeners = match st.listeners.get(&key) {
             Some(list) => list.iter().filter(|l| l.ty == ty && l.capture == capture).cloned().collect(),
             None => Vec::new(),
-        }
+        };
+        let owned = st.touch_owned && ty.starts_with("touch");
+        (listeners, !owned && st.yields(key, ty), owned)
     };
     // A previous listener can move the current target to another document.
     // Resolve its owner each time while keeping the original listener list.
@@ -2013,7 +2027,7 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
     if !capture && !snapshot.iter().any(|l| l.is_handler)
         && (!shared || listener_target_fully_active(realm, entry))
     {
-        ran |= run_inline_handler(realm, entry, eid, ty, checkpoint);
+        ran |= run_handler(realm, entry, eid, ty, checkpoint, yields);
     }
     for l in snapshot {
         if l.removed.get() {
@@ -2026,7 +2040,7 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
             continue;
         }
         if l.is_handler {
-            ran |= run_inline_handler(realm, entry, eid, ty, checkpoint);
+            ran |= run_handler(realm, entry, eid, ty, checkpoint, yields);
             continue;
         }
         let Some(owner) = listener_realm(realm, &l.callback, shared) else { continue };
@@ -2035,7 +2049,7 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
         }
         ran = true;
         let cb = l.callback.clone();
-        if l.passive {
+        if l.passive || l.demoted && !owned {
             if let Some(d) = realm.host_data_mut::<EventData>(eid) {
                 d.in_passive = true;
             }
@@ -2243,7 +2257,7 @@ fn handler_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
             let st = state();
             let mut st = st.borrow_mut();
             if !st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.is_handler && l.ty == spec.ty)) {
-                st.push_listener(key, Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true, builtin: false });
+                st.push_listener(key, Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, demoted: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true, builtin: false });
             }
         }
     }

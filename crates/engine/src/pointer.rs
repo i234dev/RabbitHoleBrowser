@@ -1206,7 +1206,13 @@ impl Engine {
     /// `visible` (CSS Overflow 3 §3.3): `hidden` and `clip` there stop
     /// scrolling by the user, not by scripts (e.g. a consent dialog that
     /// locks the page behind it).
+    /// A page the user freed (`overlays`) scrolls down whatever it says.
     pub fn viewport_scroll_lock(&self, page: &Page) -> (bool, bool) {
+        let (x, y) = self.declared_scroll_lock(page);
+        (x, y && !page.overlays_freed())
+    }
+
+    pub(crate) fn declared_scroll_lock(&self, page: &Page) -> (bool, bool) {
         use rabbithole_style::Overflow::{Clip, Hidden};
         let doc = &page.doc;
         let Some(html) = doc.child_elements(rabbithole_dom::Document::ROOT).find(|&c| doc.tag(c) == Some("html")) else { return (false, false) };
@@ -1539,7 +1545,10 @@ impl Engine {
                 } else {
                     ClickTarget::Element(c)
                 };
+                let over = (page.frame_depth == 0).then(|| self.over_page(page));
+                page.overlays_pressed(c);
                 let (a, o) = self.click_element_depth(page, target, Some((x, y)), m, 0, count.max(1), &mut dispatched);
+                if let Some(over) = over.filter(|_| document.is_for(&page.doc)) { self.note_opened(page, over); }
                 // mouseup may have disabled the candidate. Report an actual
                 // click, not merely the common press/release ancestor.
                 if !dispatched { clicked = None; }

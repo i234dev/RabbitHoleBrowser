@@ -433,7 +433,7 @@ fn kids(doc: &Document, n: NodeId) -> Vec<NodeId> {
 }
 
 /// Is `a` an inclusive flat-tree ancestor of `b`?
-fn contains(doc: &Document, a: NodeId, b: NodeId) -> bool {
+pub(crate) fn contains(doc: &Document, a: NodeId, b: NodeId) -> bool {
     let mut cur = Some(b);
     while let Some(c) = cur {
         if c == a {
@@ -473,7 +473,7 @@ fn flat_text(doc: &Document, n: NodeId, limit: usize) -> String {
 
 /// Text of the rendered part of the flat subtree (`display:none`
 /// descendants skipped; bounded to `limit` bytes).
-fn visible_text(page: &Page, n: NodeId, limit: usize) -> String {
+pub(crate) fn visible_text(page: &Page, n: NodeId, limit: usize) -> String {
     fn walk(page: &Page, n: NodeId, out: &mut String, limit: usize) {
         let doc = &page.doc;
         if out.len() >= limit {
@@ -504,7 +504,7 @@ fn visible_text(page: &Page, n: NodeId, limit: usize) -> String {
 
 /// Is the element rendered (no `display:none`/`visibility:hidden`/zero
 /// opacity on it or an ancestor)?
-fn rendered(page: &Page, n: NodeId) -> bool {
+pub(crate) fn rendered(page: &Page, n: NodeId) -> bool {
     let doc = &page.doc;
     let Some(st) = page.styles.get(n) else { return false };
     if st.visibility == Visibility::Hidden || st.display == Display::None {
@@ -538,7 +538,7 @@ fn in_fixed(page: &Page, n: NodeId) -> bool {
 }
 
 /// Viewport rect of an element of `page`.
-fn viewport_rect(page: &Page, n: NodeId) -> Option<rabbithole_gfx::Rect> {
+pub(crate) fn viewport_rect(page: &Page, n: NodeId) -> Option<rabbithole_gfx::Rect> {
     let r = page.rect_of(n)?;
     if r.w < 1.0 || r.h < 1.0 {
         return None;
@@ -592,7 +592,7 @@ fn is_dialog_el(doc: &Document, n: NodeId) -> bool {
 
 /// Raised above the page: fixed, sticky, absolutely positioned with a
 /// z-index, or a dialog.
-fn raised(page: &Page, n: NodeId) -> bool {
+pub(crate) fn raised(page: &Page, n: NodeId) -> bool {
     let Some(st) = page.styles.get(n) else { return false };
     matches!(st.position, Position::Fixed | Position::Sticky) || (st.position == Position::Absolute && st.z_index.unwrap_or(0) >= 10) || is_dialog_el(&page.doc, n)
 }
@@ -657,7 +657,7 @@ pub fn accessible_name(doc: &Document, n: NodeId) -> String {
     doc.attr(n, "title").map(collapse).unwrap_or_default()
 }
 
-fn is_button_like(doc: &Document, n: NodeId) -> bool {
+pub(crate) fn is_button_like(doc: &Document, n: NodeId) -> bool {
     let Some(el) = doc.element(n) else { return false };
     match el.tag.as_str() {
         "button" => true,

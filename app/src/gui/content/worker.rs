@@ -674,6 +674,8 @@ struct Worker {
     /// Order whose progress the installed document reports. The next
     /// navigation can be pending while the old page finishes its scripts.
     document_load: u32,
+    /// The number the document on screen was committed with.
+    committed_load: u32,
     view: ViewSize,
     active: bool,
     /// Offscreen embedded document (see `ToContent::Throttle`).
@@ -938,6 +940,7 @@ impl Worker {
             load_phase: None,
             loads: 0,
             document_load: 0,
+            committed_load: 0,
             view,
             active: false,
             throttled: false,
@@ -1183,6 +1186,7 @@ impl Worker {
                 }
             }
             self.consent_tick();
+            self.overlays_tick();
             self.send_session_changes();
             let t3 = Instant::now();
             if !held && t3 - t0 >= LONG_STRETCH {
@@ -1503,6 +1507,10 @@ impl Worker {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
         }
+        if let Some(at) = self.overlays_due() {
+            let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if let Some(at) = self.quiet_due {
             let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0 + 1.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
@@ -1686,6 +1694,8 @@ impl Worker {
         let console_lines = lines;
         let (zoom, manual_scroll) = (self.engine.pinch_zoom_limits(page), page.manual_scroll_restoration);
         let wide_viewport = page.wide_viewport();
+        let overlays_removed = self.engine.overlays_removed(page);
+        if overlays_removed && (touch_blocking || wheel_blocking) { page.note_overlay_listeners(); }
         let state = PageState {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1700,6 +1710,7 @@ impl Worker {
             zoom_layout: zoom.layout,
             wide_viewport,
             manual_scroll,
+            overlays_removed,
             double_tap: !zoom.for_phones,
             closable,
         };
@@ -2061,6 +2072,22 @@ impl Worker {
                     self.send(FromContent::ShortcutLinks(links));
                 }
             }
+            // (The page went while the wish was on its way.)
+            ToContent::RemoveOverlays { load, .. } | ToContent::ShowOverlays { load } if load != self.committed_load => {}
+            ToContent::RemoveOverlays { ask, anyway, .. } => {
+                let removed = self.page.as_mut().map(|page| self.engine.remove_overlays(page, anyway)).unwrap_or_default();
+                self.dirty = true;
+                if let Some(y) = removed.scroll_to { self.set_scroll(self.scroll.0, y); }
+                let done = super::OverlaysDone { hidden: removed.hidden > 0, freed: removed.freed, consent: removed.consent, once: removed.once, left: removed.left };
+                // (What says of cookies is for the user to answer each time.)
+                let rules = self.page.as_ref().filter(|_| (done.hidden || done.freed) && !done.once).map(|page| self.engine.overlay_rules(page)).unwrap_or_default();
+                self.send(FromContent::OverlaysDone { ask, done, rules });
+            }
+            ToContent::ShowOverlays { .. } => {
+                let at = self.page.as_mut().and_then(|page| self.engine.show_overlays(page));
+                self.dirty = true;
+                if let Some((x, y)) = at { self.set_scroll(x, y); }
+            }
             ToContent::ShowText { push_history } => {
                 let (u, t) = self.page.as_ref().map(|p| (p.url.to_string(), p.text())).unwrap_or_default();
                 let html = pages::text_page(&u, &t);
@@ -2155,6 +2182,14 @@ impl Worker {
         self.engine.loader.load_images = s.images;
         self.engine.loader.fetcher.accept_language = s.accept_language.clone();
         let policy_changed = s.consent != self.config.settings.consent;
+        let overlays = rabbithole_engine::overlays::Sites::new(&s.overlays);
+        if overlays != *self.engine.loader.overlay_sites {
+            self.engine.loader.overlay_sites = Arc::new(overlays);
+            if let Some(page) = self.page.as_mut() {
+                self.engine.overlay_sites_changed(page);
+                self.dirty = true;
+            }
+        }
         self.config.settings = s;
         let current = self.page.as_ref().map(|p| p.url.clone()).or_else(|| self.pending.as_ref().map(|nav| nav.url.clone()));
         match current {
@@ -2826,7 +2861,8 @@ impl Worker {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
-        self.send(FromContent::Committed { load: self.document_load, url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
+        self.committed_load = self.document_load;
+        self.send(FromContent::Committed { load: self.committed_load, url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));
@@ -2872,6 +2908,23 @@ impl Worker {
             return None;
         }
         self.config.settings.consent.choice_for(&host)
+    }
+
+    /// When to look for what came over the page. Not while it is loading its
+    /// scripts, nor before its cookie dialog had its answer.
+    fn overlays_due(&self) -> Option<Instant> {
+        if !self.active || self.awaiting_scripts || self.running_scripts.is_some() || self.consent.as_ref().is_some_and(|d| !d.finished() && d.next.is_some()) { return None; }
+        self.page.as_ref()?.overlay_look_due()
+    }
+
+    fn overlays_tick(&mut self) {
+        let now = Instant::now();
+        if self.overlays_due().is_none_or(|at| at > now) { return; }
+        let Some(page) = self.page.as_mut() else { return };
+        if let Some(removed) = self.engine.look_for_overlays(page, now) {
+            self.dirty = true;
+            if let Some(y) = removed.scroll_to { self.set_scroll(self.scroll.0, y); }
+        }
     }
 
     /// Run the consent driver when due.

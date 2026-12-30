@@ -168,7 +168,8 @@ impl App {
         let over_tab = tab_rects.iter().any(|r| r.contains(x, y)) || plus.contains(x, y);
         let over_hang_button = self.hang_bar().map(|(_, w, s)| w.contains(x, y) || s.contains(x, y)).unwrap_or(false)
             || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false)
-            || self.popup_bar(chrome.page_area()).and_then(|(_, open)| open).is_some_and(|r| r.contains(x, y));
+            || self.popup_bar(chrome.page_area()).and_then(|(_, open)| open).is_some_and(|r| r.contains(x, y))
+            || self.overlay_bar(chrome.page_area()).is_some_and(|b| b.buttons.iter().any(|(r, _)| r.contains(x, y)));
         let over_bookmark = self.bookmark_at(x, y).is_some();
         let (pf, _, _) = chrome.prompt_controls();
         if chrome.url_text().contains(x, y) || (chrome.find_open && chrome.find_field().contains(x, y)) || (chrome.prompt_open && pf.contains(x, y)) {
@@ -239,7 +240,8 @@ impl App {
         }
         let popup_open = self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some();
         let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false) || self.crash_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false)
-            || self.popup_bar(self.chrome().page_area()).is_some_and(|(b, _)| b.contains(x, y));
+            || self.popup_bar(self.chrome().page_area()).is_some_and(|(b, _)| b.contains(x, y))
+            || self.overlay_bar(self.chrome().page_area()).is_some_and(|b| b.bar.contains(x, y));
         match self.to_css(self.cursor) {
             Some(css) if !popup_open && !over_hang && self.page_hover_allowed() && self.scrollbar_drag.is_none() && !self.page_scrollbar().is_some_and(|bar| bar.track.contains(x, y)) => {
                 let mods = self.pointer_modifiers();
@@ -522,8 +524,8 @@ impl App {
             return;
         }
 
-        // "Pop-up blocked" and its button.
-        if self.press_popup_bar(x, y, button == MouseButton::Left) {
+        // "Pop-up blocked" and "Overlay removed", with their buttons.
+        if self.press_popup_bar(x, y, button == MouseButton::Left) || self.press_overlay_bar(x, y, button == MouseButton::Left) {
             return;
         }
 
@@ -817,18 +819,17 @@ impl App {
             MenuItem::new(if self.settings.javascript { "Disable JavaScript" } else { "Enable JavaScript" }, Action::ToggleJavaScript).sep(),
             self.ads_menu_item(),
             self.autoplay_menu_item(),
+        ];
+        items.extend(self.overlay_menu_items());
+        items.extend([
             MenuItem::new(&format!("Cookie dialogs: {}", self.settings.cookie_consent.label()), Action::CycleCookieConsent).key("click to change").sep(),
             MenuItem::new("Handled cookie dialogs…", Action::AutoCookies),
             MenuItem::new(&format!("Theme: {}", self.settings.theme.name()), Action::CycleTheme).key("click to change").sep(),
             MenuItem::new("Settings", Action::Settings).key("Ctrl+,"),
             MenuItem::new("About RabbitHole", Action::About),
             MenuItem::new("Quit", Action::Quit).key("Ctrl+Q").sep(),
-        ];
+        ]);
         if chrome.mobile {
-            if cfg!(target_os = "android") {
-                // On Android the entry sits after "Open with…" instead.
-                items.retain(|i| i.action != Action::OpenInDefaultBrowser);
-            }
             // On a phone the end of the menu is a long way down.
             if let Some(at) = items.iter().position(|i| i.action == Action::CycleTheme) {
                 let theme = items.remove(at);
@@ -841,12 +842,12 @@ impl App {
             if cfg!(target_os = "android") {
                 items.insert(7, MenuItem::new("Share…", Action::SharePage));
                 items.insert(8, MenuItem::new("Open with…", Action::OpenWith));
-                items.insert(9, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
                 if !self.options.private {
-                    items.insert(10, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                    items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
                 }
                 android_window_items(&mut items, self.options.private);
             }
+            overlays_near_the_top(&mut items);
         }
         let m = if chrome.mobile {
             let mut m = self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.y);
@@ -1132,6 +1133,9 @@ impl App {
             Action::ToggleTrackerBlocking => self.toggle_tracker_blocking(),
             Action::ToggleSiteAds => self.toggle_site_ads(),
             Action::ToggleSiteAutoplay => self.toggle_site_autoplay(),
+            Action::RemoveOverlays => self.remove_overlays(false),
+            Action::ShowOverlays => self.show_overlays(),
+            Action::ToggleSiteOverlays => self.toggle_site_overlays(),
             Action::AddToHomeScreen => self.add_to_home_screen(),
             Action::CycleCookieConsent => self.cycle_cookie_consent(),
             Action::AutoCookies => self.navigate_tab(idx, "about:autocookies", true),
@@ -2104,6 +2108,16 @@ fn android_window_items(items: &mut Vec<MenuItem>, private: bool) {
     }
 }
 
+/// On a phone what is in the way is taken away without scrolling the menu: the
+/// entry is with those that are about the page. (To take it back, or for
+/// always, stays further down.)
+fn overlays_near_the_top(items: &mut Vec<MenuItem>) {
+    let Some(at) = items.iter().position(|i| i.action == Action::RemoveOverlays) else { return };
+    let item = items.remove(at);
+    let after = [Action::OpenWith, Action::ToggleBookmark].into_iter().find_map(|a| items.iter().position(|i| i.action == a));
+    items.insert(after.map_or(at, |i| i + 1), item);
+}
+
 #[cfg(test)]
 mod link_menu_tests {
     use super::*;
@@ -2129,6 +2143,15 @@ mod link_menu_tests {
                 assert_eq!(items[2].action, Action::Quit);
             }
         }
+    }
+
+    #[test]
+    fn overlays_go_below_what_opens_the_page_elsewhere() {
+        let item = |a: Action| MenuItem::new("", a);
+        let mut items = vec![item(Action::ToggleBookmark), item(Action::SharePage), item(Action::OpenWith), item(Action::Downloads), item(Action::RemoveOverlays), item(Action::ShowOverlays), item(Action::ToggleSiteOverlays)];
+        overlays_near_the_top(&mut items);
+        let order: Vec<Action> = items.into_iter().map(|i| i.action).collect();
+        assert_eq!(order, [Action::ToggleBookmark, Action::SharePage, Action::OpenWith, Action::RemoveOverlays, Action::Downloads, Action::ShowOverlays, Action::ToggleSiteOverlays]);
     }
 
     #[test]

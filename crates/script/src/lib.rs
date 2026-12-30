@@ -51,7 +51,8 @@ pub use live::SharedRange;
 pub use host::{AuxiliaryDocument, FrameDocument};
 pub use frames::FrameProxyDocument;
 mod media;
-pub use media::{set_autoplay_allowed, set_page_hidden};
+pub use media::{set_autoplay_allowed, set_page_hidden, set_video_stream_limit};
+pub use rabbithole_media::video::set_all_in_use;
 /// Test hook: a slow video decoder.
 #[doc(hidden)]
 pub use rabbithole_media::player::delay_pictures as delay_video_pictures;
@@ -775,6 +776,8 @@ impl ScriptHost {
             error_event_arguments: realm.new_private_symbol(rabbithole_js::JsStr::new("ErrorEvent.arguments")),
             listeners: Default::default(),
             listener_counts: Default::default(),
+            yielding: Vec::new(),
+            touch_owned: false,
             listened: Default::default(),
             listened_reads: Default::default(),
             timers: Vec::new(),
@@ -2045,6 +2048,66 @@ impl ScriptHost {
     pub fn touch_targets(&self) -> (bool, Vec<NodeId>, Vec<NodeId>) {
         let l = self.state.borrow().listened();
         (l.touch_anywhere, l.touch_nodes.iter().copied().collect(), l.touch_start_nodes.iter().copied().collect())
+    }
+
+    /// Does a listener of the window or of one of `roots` (the document, its
+    /// root and its body) cancel touches or wheels?
+    pub fn root_stops_scroll(&self, roots: &[NodeId]) -> bool {
+        let st = self.state.borrow();
+        let l = st.listened();
+        if !l.touch_anywhere && !l.touch_nodes.iter().any(|n| roots.contains(n)) && !l.blocking.contains_key("wheel") { return false; }
+        std::iter::once(TargetKey::Window).chain(roots.iter().map(|&n| TargetKey::Node(NodeRef::main(n)))).any(|key| {
+            ["touchmove", "wheel"].into_iter().any(|ty| st.any_cancels(key, ty))
+        })
+    }
+
+    /// Something the page put over itself is gone (or is back) and the page
+    /// does not know: a video it leaves still has to say that it waits for a
+    /// tap. None is started.
+    pub fn videos_left_alone(&mut self, env: &mut dyn HostEnv, alone: bool) {
+        self.enter(env, |realm| media::left_alone(realm, alone));
+    }
+
+    /// From now on the listeners there are on the window and on `roots`
+    /// cannot keep the page from scrolling; with none, all can again.
+    /// Listeners added later can: a page adds those of a drag as it begins.
+    pub fn set_yielding(&mut self, roots: &[NodeId]) {
+        let mut st = self.state.borrow_mut();
+        st.yielding = roots.to_vec();
+        st.touch_owned = false;
+        let yielding = st.yielding.clone();
+        for (key, list) in st.listeners.iter_mut() {
+            let root = matches!(key, TargetKey::Window) || matches!(key, TargetKey::Node(n) if n.doc == 0 && yielding.contains(&n.node));
+            for l in list.iter_mut() {
+                l.demoted = root && !yielding.is_empty() && !l.passive && !l.is_handler && matches!(&*l.ty, "touchstart" | "touchmove" | "wheel" | "mousewheel");
+            }
+        }
+    }
+
+    /// Is there a listener that could keep the page from scrolling and no
+    /// longer can?
+    pub fn has_demoted(&self) -> bool {
+        self.state.borrow().listeners.values().flatten().any(|l| l.demoted && !l.removed.get())
+    }
+
+    /// The touch that begins is on something of the page's to drag: whoever
+    /// hears it may cancel it.
+    pub fn set_touch_owned(&self, owned: bool) {
+        self.state.borrow_mut().touch_owned = owned;
+    }
+
+    pub fn touch_owned(&self) -> bool {
+        self.state.borrow().touch_owned
+    }
+
+    /// Can a listener or handler of this element cancel events of type `ty`?
+    pub fn cancels(&self, node: NodeId, ty: &str) -> bool {
+        self.state.borrow().any_cancels(TargetKey::Node(NodeRef::main(node)), ty)
+    }
+
+    /// Does this element of the document have a listener or handler for `ty`?
+    pub fn listens(&self, node: NodeId, ty: &str) -> bool {
+        self.state.borrow().listener_counts.get(&(TargetKey::Node(NodeRef::main(node)), ty.to_string())).is_some_and(|&n| n > 0)
     }
 
     /// Changes whenever a listener or handler was added or removed.

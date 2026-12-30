@@ -70,6 +70,8 @@ pub(crate) struct MockEnv {
     pub(crate) video_images: u32,
     /// Touch targets of the play buttons of blocked videos (viewport coordinates).
     pub(crate) button_hits: Vec<(NodeId, Rect)>,
+    /// The page was not painted since they were asked for.
+    pub(crate) buttons_not_drawn: bool,
     /// Layout viewport, device pixel ratio and display size the page sees.
     pub(crate) viewport: (f32, f32),
     pub(crate) dpr: f32,
@@ -114,6 +116,7 @@ impl MockEnv {
             service_worker_registry: None,
             video_images: 0,
             button_hits: Vec::new(),
+            buttons_not_drawn: false,
             viewport: (1000.0, 800.0),
             dpr: 1.0,
             screen: None,
@@ -152,6 +155,9 @@ impl HostEnv for MockEnv {
     /// Every `<link>` of the mock document has a loaded, readable sheet.
     fn linked_sheet(&mut self, _frame: Option<u64>, node: NodeId) -> crate::LinkedSheet {
         if self.doc.is_element(node, "link") { crate::LinkedSheet::Text("".into()) } else { crate::LinkedSheet::NotLoaded }
+    }
+    fn video_button_drawn(&mut self, _node: NodeId) -> bool {
+        !self.buttons_not_drawn
     }
     fn video_button_hit(&mut self, node: NodeId, x: f32, y: f32) -> bool {
         self.button_hits.iter().any(|(n, r)| *n == node && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)

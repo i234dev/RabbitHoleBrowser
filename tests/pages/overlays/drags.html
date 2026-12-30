@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- What a finger drags in a page: a map with listeners of its own, a slider that listens on the document while the finger is down, a carousel that always does. A sheet is over the end of the page and the document cancels touchmove. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Drags</title>
+<style>
+  body { margin: 0; font: 16px/20px sans-serif }
+  p { margin: 0 0 20px }
+    .dim { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); z-index: 100 }
+    .sheet { position: fixed; left: 0; right: 0; bottom: 0; height: 45%; background: #fff; z-index: 101 }
+  #map, #slider, #rail { position: absolute; left: 0; width: 300px; height: 60px; background: #cde }
+  #map { top: 0 } #slider { top: 80px } #rail { top: 160px }
+</style>
+<main id="list"></main>
+<script>
+  for (let i = 1; i <= 60; i++) {
+    const p = document.createElement('p');
+    p.innerHTML = `<a href="#post${i}">Post ${i}</a>: what the people of the forum wrote about it today, in one line or two.`;
+    document.getElementById('list').append(p);
+  }
+</script>
+<div id="map"></div><div id="slider"></div><div id="rail"></div>
+<div class="dim"></div><div class="sheet"><h2>Get the app to go on</h2><p>This page is better in the app.</p><button>Open the app</button></div>
+<script>
+  var log = [];
+  const el = id => document.getElementById(id), stop = { passive: false };
+  document.addEventListener('touchmove', e => e.preventDefault(), stop);
+  el('map').addEventListener('touchmove', e => { log.push('map'); e.preventDefault(); }, stop);
+  el('slider').addEventListener('touchstart', () => {
+    const move = e => { log.push('slider'); e.preventDefault(); };
+    document.addEventListener('touchmove', move, stop);
+    document.addEventListener('touchend', () => document.removeEventListener('touchmove', move), { once: true });
+  });
+  let held = false;
+  el('rail').addEventListener('pointerdown', () => { held = true; });
+  document.addEventListener('pointerup', () => { held = false; });
+  document.addEventListener('touchmove', e => { if (held) { log.push('rail'); e.preventDefault(); } }, stop);
+</script>

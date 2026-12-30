@@ -152,6 +152,13 @@ fn open_with_url(realm: &mut Realm, d: u32, url: Option<Url>) -> JsResult<()> {
         ap.borrow_mut().parser.abort();
     }
     crate::events::erase_listeners_and_handlers(realm, d);
+    if d == 0 {
+        // (What the user freed was the document before.)
+        let st = state();
+        let mut st = st.borrow_mut();
+        st.yielding.clear();
+        st.touch_owned = false;
+    }
     with_doc(d, |doc| doc.replace_identity());
     let root = NodeRef { doc: d, node: Document::ROOT };
     let removed = crate::node::children_of(root);

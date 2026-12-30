@@ -552,6 +552,10 @@ pub trait HostEnv {
     fn video_button_hit(&mut self, _node: NodeId, _x: f32, _y: f32) -> bool {
         false
     }
+    /// The play button of the blocked video `node` was painted.
+    fn video_button_drawn(&mut self, _node: NodeId) -> bool {
+        true
+    }
     /// Render 2D surface `surface` (`width`×`height`) for `node`; the
     /// embedder takes its pixels when it shows them
     /// ([`ScriptHost::canvas_pixels`]). False: not supported (the caller

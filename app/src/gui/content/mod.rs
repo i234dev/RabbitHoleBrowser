@@ -174,6 +174,9 @@ pub struct ContentSettings {
     pub adblock_allowed: std::collections::BTreeSet<String>,
     /// Sites where video may start without a tap (registrable domains).
     pub autoplay_allowed: std::collections::BTreeSet<String>,
+    /// Sites whose overlays are removed without being asked, with the rules
+    /// of each.
+    pub overlays: std::collections::BTreeMap<String, String>,
     /// `Accept-Language` header.
     pub accept_language: String,
     /// Where downloads go.
@@ -197,6 +200,7 @@ impl ContentSettings {
             block_trackers,
             adblock_allowed: Default::default(),
             autoplay_allowed: Default::default(),
+            overlays: Default::default(),
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             download_dir: std::env::temp_dir(),
             ask_download: false,
@@ -387,6 +391,14 @@ pub enum ToContent {
     ShowText { push_history: bool },
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
+    /// The user wants what lies over the page away from it, answered with
+    /// `FromContent::OverlaysDone` under the same number. `load`: the document
+    /// it is said of, by the number of its `FromContent::Committed`; another
+    /// is left alone, without an answer. `anyway`: also what cannot be looked
+    /// at whole.
+    RemoveOverlays { ask: u32, load: u32, anyway: bool },
+    /// The user wants it back, in document `load`.
+    ShowOverlays { load: u32 },
     /// Show the reader view (about:reader?url=source) of the page at `source`.
     /// `client`: who asked, the user only when the browser's own UI did.
     ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
@@ -503,6 +515,8 @@ pub struct PageState {
     /// The page scrolls itself when it is gone back to
     /// (`history.scrollRestoration`).
     pub manual_scroll: bool,
+    /// Something the page has is not shown (`overlays`).
+    pub overlays_removed: bool,
     /// The viewport meta does not rule out double-tap zoom.
     pub double_tap: bool,
     /// Something in the page closes when the user asks (`CloseRequest`).
@@ -562,6 +576,20 @@ impl OrientationLock {
             _ => Self::None,
         }
     }
+}
+
+/// What came of a wish to remove what lies over the page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlaysDone {
+    pub hidden: bool,
+    /// The page could not be scrolled and now can.
+    pub freed: bool,
+    /// A cookie dialog was hidden, without an answer to it.
+    pub consent: bool,
+    /// What was hidden is to be asked about each time.
+    pub once: bool,
+    /// Why nothing was done, when there is something.
+    pub left: Option<rabbithole_engine::overlays::Left>,
 }
 
 /// Messages from a content thread to the UI thread.
@@ -687,6 +715,10 @@ pub enum FromContent {
     Crashed(String),
     /// Answer to `ToContent::ShortcutLinks`.
     ShortcutLinks(crate::gui::shortcut::PageLinks),
+    /// Answer to `ToContent::RemoveOverlays`.
+    /// `rules` would have done the same: they are offered to the user, for
+    /// the site the browser knows this to be.
+    OverlaysDone { ask: u32, done: OverlaysDone, rules: Vec<String> },
     /// The history entry the UI is on is another document after all: load
     /// it as the UI recorded it.
     ReloadEntry(Url),

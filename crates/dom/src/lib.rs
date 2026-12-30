@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod adoption;
+mod browser_mark;
 pub mod input_value;
 mod details;
 mod form;
@@ -21,6 +22,7 @@ mod templates;
 mod user_entry;
 mod xmlser;
 pub use adoption::{AdoptedTree, AdoptionSnapshot};
+pub use browser_mark::BrowserMark;
 pub use details::DetailsToggle;
 pub use history::{EditMutation, EditReplay};
 pub use selection::{CustomHighlight, DocSelection, HighlightRange, SelectionRange};
@@ -530,6 +532,8 @@ pub struct Document {
     /// Fullscreen elements that were modal dialogs before (they stay in the
     /// top layer when they leave fullscreen).
     fullscreen_modal: std::collections::HashSet<NodeId>,
+    /// What the user had the browser do to elements (`browser_mark`).
+    browser_marks: HashMap<NodeId, BrowserMark>,
     /// The types of the document's active view transition (`None`: no
     /// active transition), for `:active-view-transition(-type)`.
     view_transition_types: Option<Vec<String>>,
@@ -679,6 +683,7 @@ impl Document {
             top_layer: Vec::new(),
             fullscreen: Vec::new(),
             fullscreen_modal: Default::default(),
+            browser_marks: HashMap::new(),
             view_transition_types: None,
             pending_pointer_capture: None,
             pointer_over: None,
@@ -733,6 +738,7 @@ impl Document {
     /// Ordinary DOM mutations preserve this identity.
     pub fn replace_identity(&mut self) {
         self.identity = DocumentIdentity::new();
+        self.forget_browser_marks();
         self.history = history::History::default();
     }
 
@@ -1303,14 +1309,14 @@ impl Document {
     pub fn last_open_dialog(&self) -> Option<(NodeId, u64)> {
         self.close_order.iter().filter(|(&node, _)| {
             self.is_element(node, "dialog") && self.attr(node, "open").is_some()
-                && self.is_connected(node) && !self.is_inert(node)
+                && self.is_connected(node) && !self.is_inert(node) && !self.hidden_by_browser(node)
         })
             .map(|(&node, &sequence)| (node, sequence))
             .max_by_key(|&(_, sequence)| sequence)
     }
 
     pub fn last_close_request_target(&self) -> Option<(NodeId, u64)> {
-        let popover = self.light_dismiss_popovers().rev().find(|&node| !self.is_inert(node))
+        let popover = self.light_dismiss_popovers().rev().find(|&node| !self.is_inert(node) && !self.hidden_by_browser(node))
             .map(|node| (node, self.close_order.get(&node).copied().unwrap_or_default()));
         self.last_open_dialog().into_iter().chain(popover).max_by_key(|&(_, sequence)| sequence)
     }
@@ -1319,11 +1325,12 @@ impl Document {
     /// document inert and escapes inertness inherited above the dialog.
     pub fn is_inert(&self, node: NodeId) -> bool {
         let modal = self.top_layer.iter().rev().copied().find(|&node| {
-            !self.popover_open(node) && !self.is_fullscreen(node) && self.is_connected(node)
+            !self.popover_open(node) && !self.is_fullscreen(node) && self.is_connected(node) && !self.hidden_by_browser(node)
         });
         let mut current = Some(node);
         while let Some(node) = current {
-            if self.element(node).is_some_and(|e| e.ns == Namespace::Html && e.attr("inert").is_some()) {
+            if self.element(node).is_some_and(|e| e.ns == Namespace::Html && e.attr("inert").is_some())
+                && self.browser_mark(node) != Some(BrowserMark::Reach) {
                 return true;
             }
             if Some(node) == modal {
