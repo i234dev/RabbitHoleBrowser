@@ -94,3 +94,18 @@ fn a_frame_of_a_secure_page_asks_for_nothing_in_clear() {
         }
     }
 }
+
+#[test]
+fn an_insecure_address_of_a_set_is_not_asked_for() {
+    for prefetch in [true, false] {
+        for (html, call) in [
+            ("<img srcset=H/i.png>", NoCall),
+            ("<img srcset='H/i.png 1x' src=H/j.png>", NoCall),
+            ("<picture><source srcset=H/i.png><img></picture>", NoCall),
+            ("<picture><img src=H/i.png></picture>", NoCall),
+            ("<span><img src=H/i.png></span>", Secure),
+        ] {
+            assert_eq!(load(prefetch, "", html).0, call, "prefetch {prefetch}: {html}");
+        }
+    }
+}

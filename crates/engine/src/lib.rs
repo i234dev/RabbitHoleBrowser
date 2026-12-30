@@ -2289,7 +2289,7 @@ impl Loader {
             }
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
             let Some(url) = encoding_join(doc, base, &choice.url) else { continue };
-            if url.scheme == "javascript" || !self.may_use(&url) {
+            if url.scheme == "javascript" || !self.may_use(&url) || images::is_blocked_set(doc, n, &url, || self.font_client()) {
                 continue;
             }
             if let Some(timings) = &self.timings {
