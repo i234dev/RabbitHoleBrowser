@@ -305,7 +305,7 @@ impl CompoundNames {
             None => Feature::any_of(c).unwrap_or_default(),
         };
         features.into_iter().map(|feature| {
-            let mut also: Vec<Feature> = c.classes.iter().map(|c| Feature::Class(c.to_string())).filter(|f| *f != feature).collect();
+            let mut also: Vec<Feature> = c.classes.iter().filter(|c| !matches!(&feature, Feature::Class(f) if *f == ***c)).map(|c| Feature::Class(c.to_string())).collect();
             if own.is_some() && !matches!(feature, Feature::Tag(_)) {
                 also.extend(tag_of(c).map(|t| Feature::Tag(t.to_ascii_lowercase())));
             }
@@ -382,6 +382,22 @@ fn named_by<'a>(c: &'a Compound, same: &[Compound]) -> std::borrow::Cow<'a, Comp
 /// The type a compound names.
 fn tag_of(c: &Compound) -> Option<&std::sync::Arc<str>> {
     c.tag.as_ref().filter(|t| &***t != "*")
+}
+
+/// Does anything ask what is around the element of `c`? With an id or a class
+/// of its own it is found by that; then only a `:has()` does, or the siblings
+/// in a selector nested in it. (Most rules of a page need not work it out.)
+fn asks_around(c: &Compound) -> bool {
+    fn nested(c: &Compound) -> bool {
+        let within = |s: &Selector| s.compounds.len() > 1 || s.compounds.iter().any(nested);
+        c.pseudos.iter().any(|p| match p {
+            Pseudo::Has(_) => true,
+            Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(within),
+            Pseudo::Nesting(list) => list.iter().any(within),
+            _ => false,
+        })
+    }
+    c.id.is_none() && c.classes.is_empty() || nested(c)
 }
 
 fn crosses_trees(c: &Compound) -> bool {
@@ -633,9 +649,10 @@ impl InvalidationMap {
             // What is around the element is only asked for pseudo-classes and after `+` and `~`.
             let asks = !in_has && !crosses_trees(c)
                 && (!c.pseudos.is_empty() || i > 0 && matches!(sel.combinators[i - 1], Combinator::NextSibling | Combinator::SubsequentSibling));
-            self.above = if asks { Above::of(sel, i) } else { Vec::new() };
+            let around = asks && asks_around(c);
+            self.above = if around { Above::of(sel, i) } else { Vec::new() };
             let beside = sel.combinators[i..last].iter().all(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling));
-            if asks && self.above.is_empty() && beside {
+            if around && self.above.is_empty() && beside {
                 self.above.clone_from(&outer_above);
             }
             self.child = if !asks {
@@ -750,7 +767,8 @@ impl InvalidationMap {
         if c.pseudos.is_empty() {
             return;
         }
-        let (above, child) = (self.above.clone(), self.child.clone());
+        // (Only the selectors nested in it read them again.)
+        let (above, child) = if nests { (self.above.clone(), self.child.clone()) } else { (std::mem::take(&mut self.above), std::mem::take(&mut self.child)) };
         let named = named_by(c, same);
         for p in &c.pseudos {
             if matches!(p, Pseudo::Default | Pseudo::Indeterminate | Pseudo::Valid | Pseudo::Invalid | Pseudo::UserValid | Pseudo::UserInvalid) {
