@@ -3661,14 +3661,26 @@ fn platform_name() -> &'static str {
 /// content) and blocked otherwise. Top-level navigations are not mixed
 /// content.
 fn mixed_content(url: &mut Url, dest: Destination) -> Result<(), FetchError> {
-    if url.scheme == "http" && matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
-        url.scheme = "https".into();
-        if url.port == Some(80) {
-            url.port = None;
-        }
-        return Ok(());
+    *url = upgraded(url, dest).ok_or_else(|| FetchError::Other(format!("Mixed Content: insecure request to {url} blocked")))?;
+    Ok(())
+}
+
+/// The address asked for instead of an insecure one, for upgradeable content.
+fn upgraded(url: &Url, dest: Destination) -> Option<Url> {
+    if url.scheme != "http" || !matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
+        return None;
     }
-    Err(FetchError::Other(format!("Mixed Content: insecure request to {url} blocked")))
+    let port = url.port.filter(|port| *port != 80);
+    Some(Url { scheme: "https".into(), port, ..url.clone() })
+}
+
+/// The address a request of `client` for `url` will be sent to, when it is
+/// upgraded: what the enforced policies of the document are asked about
+/// (Fetch §4.1, main fetch). Not for a host that declares itself local: that
+/// request may go as it is, with the permission.
+pub fn upgraded_url(url: &Url, dest: Destination, client: &Initiator) -> Option<Url> {
+    let mixed = client.is_secure() && !crate::cookies::is_secure_url(url) && !crate::local_network::declared_local(url);
+    mixed.then(|| upgraded(url, dest)).flatten()
 }
 
 /// Should a response with `headers` be blocked for a script-like

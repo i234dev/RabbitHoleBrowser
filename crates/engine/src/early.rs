@@ -372,7 +372,7 @@ impl Arriving {
     }
 
     fn image_request(&self, url: Url, cors: Option<bool>) -> Option<(Request, usize)> {
-        if csp::check_url(&self.policies, "img-src", &url, false).iter().any(|v| !v.report_only) {
+        if csp::check_request(&self.policies, "img-src", &url, &rabbithole_net::Initiator::of(&self.url)).iter().any(|v| !v.report_only) {
             return None;
         }
         self.early.timings.lock().unwrap().asked_by_element(&url);

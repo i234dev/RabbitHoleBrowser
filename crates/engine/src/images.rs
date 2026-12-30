@@ -1711,7 +1711,7 @@ impl Engine {
             // Content Security Policy (img-src): a refused request fails.
             let policies = csp.get_or_insert_with(|| crate::page_csp(page));
             if !policies.is_empty() {
-                let violations = rabbithole_net::csp::check_url(policies, "img-src", &url, false);
+                let violations = rabbithole_net::csp::check_request(policies, "img-src", &url, &page.client());
                 if !violations.is_empty() {
                     page.image_state.csp_violations.push((n, url.clone()));
                 }
