@@ -23,6 +23,13 @@ pub(super) struct Level {
     pub texels: Vec<[u32; 4]>,
 }
 
+impl Level {
+    /// Size and format, without the texels.
+    fn shape(&self) -> Level {
+        Level { texels: Vec::new(), ..*self }
+    }
+}
+
 /// Pixel-store state for uploads (WebGL 1 §5.14.8, WebGL 2 §5.36).
 #[derive(Clone, Copy, Debug)]
 pub struct Unpack {
@@ -187,19 +194,31 @@ impl Texture {
     }
     /// Rebuilds the byte mirror of level 0 for framebuffers.
     fn refresh_surface(&mut self) {
-        let Some(l) = self.level(0, 0).cloned() else {
-            self.pixels.clear();
-            self.width = 0;
-            self.height = 0;
-            return;
-        };
-        self.width = l.w;
-        self.height = l.h;
-        if !self.mirrored(&l) {
-            self.pixels.clear();
-            return;
+        let mut pixels = std::mem::take(&mut self.pixels);
+        (self.width, self.height) = self.level(0, 0).map_or((0, 0), |l| (l.w, l.h));
+        match self.level(0, 0).filter(|l| self.mirrored(l)) {
+            Some(l) => {
+                pixels.resize(l.texels.len() * 4, 0);
+                mirror_texels(&l.texels, &mut pixels);
+            }
+            None => pixels.clear(),
         }
-        self.pixels = l.texels.iter().flat_map(|t| t.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+        self.pixels = pixels;
+    }
+    /// The same after a change in one rectangle of level 0 alone.
+    fn refresh_surface_region(&mut self, at: [usize; 2], size: [usize; 2]) {
+        let whole = self.width as usize * self.height as usize * 4;
+        if self.level(0, 0).is_none_or(|l| !self.mirrored(l) || l.texels.len() * 4 != whole) || self.pixels.len() != whole {
+            return self.refresh_surface();
+        }
+        let mut pixels = std::mem::take(&mut self.pixels);
+        if let Some(l) = self.level(0, 0) {
+            for y in at[1]..at[1] + size[1] {
+                let from = y * l.w as usize + at[0];
+                mirror_texels(&l.texels[from..from + size[0]], &mut pixels[from * 4..(from + size[0]) * 4]);
+            }
+        }
+        self.pixels = pixels;
     }
     pub(super) fn refresh_surface_public(&mut self) {
         self.refresh_surface();
@@ -294,6 +313,15 @@ impl Texture {
     }
 }
 
+/// Canonical texels as the bytes of the mirror.
+fn mirror_texels(texels: &[[u32; 4]], bytes: &mut [u8]) {
+    for (t, b) in texels.iter().zip(bytes.chunks_exact_mut(4)) {
+        for (c, b) in t.iter().zip(b) {
+            *b = (f32::from_bits(*c).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
 fn target_slot(target: u32) -> Option<usize> {
     match target {
         gl::TEXTURE_2D => Some(0),
@@ -338,6 +366,15 @@ fn rgba8_texels(w: u32, h: u32, d: u32, rgba: &[u8]) -> Result<usize> {
         return Err(Error::InvalidOperation);
     }
     Ok(n)
+}
+
+/// The texel of a pixel of a DOM source, its color multiplied by its alpha.
+fn premultiplied(p: [u8; 4], fmt: &Format) -> [u32; 4] {
+    let mut v = format::rgba8_to_float(&p);
+    for c in 0..3 {
+        v[c] *= v[3];
+    }
+    format::from_framebuffer_rgba(v, fmt)
 }
 
 /// ES 3.0 §3.8.5: integer copies to the same signedness, float to float, with
@@ -712,7 +749,10 @@ impl Context {
             levels.resize(level as usize + 1, None);
         }
         levels[level as usize] = Some(l);
-        t.refresh_surface();
+        // (The mirror is of level 0 alone.)
+        if (face, level) == (0, 0) {
+            t.refresh_surface();
+        }
         let new = t.bytes();
         self.texture_bytes = self.texture_bytes.saturating_sub(old) + new;
         if self.texture_bytes > MAX_TEXTURE_BYTES {
@@ -771,9 +811,22 @@ impl Context {
     pub(crate) fn decode_rgba8(&self, w: u32, h: u32, d: u32, fmt: &Format, rgba: &[u8], unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
         let n = rgba8_texels(w, h, d, rgba)?;
         let mut out = filled(n, [0u32; 4])?;
+        let table = (fmt.kind == Kind::Float && n >= 1024).then(|| format::Rgba8Table::new(fmt));
         for z in 0..d as usize {
             for y in 0..h as usize {
                 let sy = if unpack.flip_y { h as usize - 1 - y } else { y };
+                if let Some(table) = &table {
+                    let (from, to) = ((z * h as usize + sy) * w as usize, (z * h as usize + y) * w as usize);
+                    for (p, t) in rgba[from * 4..(from + w as usize) * 4].chunks_exact(4).zip(&mut out[to..to + w as usize]) {
+                        let p = [p[0], p[1], p[2], p[3]];
+                        *t = match p[3] {
+                            1..=254 if unpack.premultiply => premultiplied(p, fmt),
+                            0 if unpack.premultiply => table.texel([0; 4]),
+                            _ => table.texel(p),
+                        };
+                    }
+                    continue;
+                }
                 for x in 0..w as usize {
                     let at = ((z * h as usize + sy) * w as usize + x) * 4;
                     if fmt.kind == Kind::Uint {
@@ -786,16 +839,8 @@ impl Context {
                         out[(z * h as usize + y) * w as usize + x] = v;
                         continue;
                     }
-                    let mut v = format::rgba8_to_float(&rgba[at..at + 4]);
-                    if unpack.premultiply {
-                        for c in 0..3 {
-                            v[c] *= v[3];
-                        }
-                    }
-                    if fmt.layout == Layout::LuminanceAlpha {
-                        v[1] = v[3];
-                    }
-                    out[(z * h as usize + y) * w as usize + x] = format::from_rgba(v, fmt);
+                    let p = [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]];
+                    out[(z * h as usize + y) * w as usize + x] = if unpack.premultiply { premultiplied(p, fmt) } else { format::from_framebuffer_rgba(format::rgba8_to_float(&p), fmt) };
                 }
             }
         }
@@ -841,12 +886,13 @@ impl Context {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// The bound texture and face, and the size and format of the level.
     fn sub_target(&self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32) -> Result<(u32, usize, Level)> {
         let (id, face) = self.bound_texture(target)?;
         if level < 0 || x < 0 || y < 0 || z < 0 || w < 0 || h < 0 || d < 0 {
             return Err(Error::InvalidValue);
         }
-        let l = self.textures[&id].level(face, level as u32).cloned().ok_or(Error::InvalidOperation)?;
+        let l = self.textures[&id].level(face, level as u32).ok_or(Error::InvalidOperation)?.shape();
         if x as u64 + w as u64 > l.w as u64 || y as u64 + h as u64 > l.h as u64 || z as u64 + d.max(1) as u64 > l.d as u64 {
             return Err(Error::InvalidValue);
         }
@@ -856,15 +902,18 @@ impl Context {
     fn write_region(&mut self, id: u32, face: usize, level: u32, at: [i32; 3], size: [u32; 3], texels: &[[u32; 4]]) {
         let t = Arc::make_mut(self.textures.get_mut(&id).unwrap());
         let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) else { return };
-        for z in 0..size[2] as usize {
-            for y in 0..size[1] as usize {
-                for x in 0..size[0] as usize {
-                    let dst = ((at[2] as usize + z) * l.h as usize + at[1] as usize + y) * l.w as usize + at[0] as usize + x;
-                    l.texels[dst] = texels[(z * size[1] as usize + y) * size[0] as usize + x];
-                }
-            }
+        let (at, size) = (at.map(|v| v as usize), size.map(|v| v as usize));
+        if size.contains(&0) {
+            return;
         }
-        t.refresh_surface();
+        for (i, row) in texels.chunks_exact(size[0]).take(size[1] * size[2]).enumerate() {
+            let (z, y) = (i / size[1], i % size[1]);
+            let dst = ((at[2] + z) * l.h as usize + at[1] + y) * l.w as usize + at[0];
+            l.texels[dst..dst + size[0]].copy_from_slice(row);
+        }
+        if (face, level) == (0, 0) {
+            t.refresh_surface_region([at[0], at[1]], [size[0], size[1]]);
+        }
     }
 
     /// texStorage2D/3D (WebGL 2): immutable storage for `levels` levels.
@@ -1030,8 +1079,9 @@ impl Context {
                 check_wide_copy(&l.fmt, &sfmt)?;
                 return self.device_copy(at, [xoff, yoff, zoff], [x, y, w, h], w as u32, h as u32);
             }
+            let kept = self.textures[&id].level(face, level as u32).ok_or(Error::InvalidOperation)?;
             let at = |i: u32, j: u32| ((zoff as usize * l.h as usize + yoff as usize + j as usize) * l.w as usize) + xoff as usize + i as usize;
-            let texels = self.copy_wide_texels(&l.fmt, x, y, w as u32, h as u32, Some(&|i, j| l.texels[at(i, j)]))?;
+            let texels = self.copy_wide_texels(&l.fmt, x, y, w as u32, h as u32, Some(&|i, j| kept.texels[at(i, j)]))?;
             self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w as u32, h as u32, 1], &texels);
             return Ok(());
         }
@@ -1054,6 +1104,7 @@ impl Context {
             let i = ((py * fw as i64 + px) * 4) as usize;
             [img[i], img[i + 1], img[i + 2], img[i + 3]]
         };
+        let kept = self.textures[&id].level(face, level as u32).ok_or(Error::InvalidOperation)?;
         let mut texels = Vec::with_capacity(w as usize * h as usize);
         for j in 0..h {
             for i in 0..w {
@@ -1061,7 +1112,7 @@ impl Context {
                 if px < 0 || py < 0 || px >= fw as i64 || py >= fh as i64 {
                     // Texels whose source lies outside the read framebuffer keep their contents.
                     let at = ((zoff as usize * l.h as usize + yoff as usize + j as usize) * l.w as usize) + xoff as usize + i as usize;
-                    texels.push(l.texels[at]);
+                    texels.push(kept.texels[at]);
                     continue;
                 }
                 texels.push(format::from_framebuffer_rgba(format::rgba8_to_float(&pixel(px, py)), &l.fmt));
@@ -1129,14 +1180,13 @@ impl Context {
         if target == gl::TEXTURE_CUBE_MAP && !(0..6).all(|f| t.level(f, base).is_some_and(|l| l.w == b.w && l.h == b.h && l.fmt == b.fmt)) {
             return Err(Error::InvalidOperation);
         }
-        let b = b.clone();
+        let b = b.shape();
         let faces = t.faces.len();
         let last = t.effective_max_level();
         let three = target == gl::TEXTURE_3D;
         for face in 0..faces {
-            let mut cur = self.textures[&id].level(face, base).cloned().unwrap();
             let mut level = base;
-            while (cur.w > 1 || cur.h > 1 || (three && cur.d > 1)) && level < last {
+            while let Some(cur) = self.textures[&id].level(face, level).filter(|cur| (cur.w > 1 || cur.h > 1 || (three && cur.d > 1)) && level < last) {
                 let (w, h, d) = ((cur.w / 2).max(1), (cur.h / 2).max(1), if three { (cur.d / 2).max(1) } else { cur.d });
                 // (The device makes the texels of a remote context.)
                 // A side of zero has nothing to average (3D with no depth would
@@ -1172,7 +1222,7 @@ impl Context {
                 }
                 level += 1;
                 let next = Level { w, h, d, fmt: cur.fmt, texels };
-                if let Err(error) = self.store_level(id, face, level, next.clone()) {
+                if let Err(error) = self.store_level(id, face, level, next) {
                     if self.remote {
                         // GL generates all six faces together. The context
                         // records images one face at a time, including the
@@ -1194,7 +1244,6 @@ impl Context {
                     }
                     return Err(error);
                 }
-                cur = next;
             }
         }
         if self.remote {
@@ -1700,5 +1749,76 @@ mod completeness_tests {
         let calls = COMPLETE_CALLS.with(|n| n.get());
         assert_eq!(c.read_pixels(5, 5, 1, 1).unwrap(), [200, 200, 200, 200]);
         assert!(calls <= 1, "completeness was evaluated {calls} times for one draw of 1024 samples");
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+    use crate::gl::*;
+
+    /// The byte mirror after `step`, against one made anew from the texels.
+    fn check(c: &Context, id: u32, step: &str) {
+        let t = &c.textures[&id];
+        let l = t.level(0, 0).unwrap();
+        let mut whole = vec![0; l.texels.len() * 4];
+        mirror_texels(&l.texels, &mut whole);
+        assert_eq!((t.width, t.height), (l.w, l.h), "{step}");
+        assert!(t.pixels == whole, "{step}");
+    }
+
+    #[test]
+    fn the_mirror_follows_each_upload() {
+        let bytes = |n: usize| (0..n).map(|i| (i * 37 + i / 251) as u8).collect::<Vec<_>>();
+        let mut c = Context::new_webgl2(16, 16).unwrap();
+        let t = c.create_texture();
+        c.bind_texture(TEXTURE_2D, t).unwrap();
+        c.tex_storage(TEXTURE_2D, 7, RGBA8, 64, 48, 1).unwrap();
+        check(&c, t, "storage");
+        for (x, y, w, h) in [(0, 0, 64, 48), (3, 5, 40, 30), (63, 47, 1, 1), (0, 10, 64, 1), (10, 0, 0, 4), (10, 4, 3, 0)] {
+            for (flip, premultiply) in [(false, false), (true, false), (false, true)] {
+                c.tex_sub_image_rgba8(TEXTURE_2D, 0, x, y, 0, w, h, 1, RGBA, UNSIGNED_BYTE, &bytes((w * h * 4) as usize), flip, premultiply).unwrap();
+                check(&c, t, &format!("{x},{y} {w}x{h} {flip} {premultiply}"));
+            }
+        }
+        let (level, before) = (|c: &Context, l| c.textures[&t].level(0, l).unwrap().texels.clone(), c.textures[&t].pixels.clone());
+        c.tex_sub_image_rgba8(TEXTURE_2D, 1, 2, 2, 0, 8, 8, 1, RGBA, UNSIGNED_BYTE, &bytes(256), false, false).unwrap();
+        assert!(c.textures[&t].pixels == before, "another level");
+        c.generate_mipmap(TEXTURE_2D).unwrap();
+        check(&c, t, "mipmap");
+        // Each level is the average of the one above it.
+        for l in 1..7 {
+            let (above, made) = (level(&c, l - 1), level(&c, l));
+            let (w, h) = ((64u32 >> (l - 1)).max(1) as usize, (48u32 >> (l - 1)).max(1) as usize);
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            assert_eq!(made.len(), nw * nh);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let sum: f32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(dx, dy)| f32::from_bits(above[(y * 2 + dy).min(h - 1) * w + (x * 2 + dx).min(w - 1)][0])).sum();
+                    assert_eq!(f32::from_bits(made[y * nw + x][0]), sum / 4.0, "level {l} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    /// A large upload takes the table, a small one works each pixel out.
+    #[test]
+    fn large_and_small_uploads_give_the_same_texels() {
+        let rgba: Vec<u8> = (0..64 * 64 * 4).map(|i: u32| (i.wrapping_mul(2654435761) >> 23) as u8).collect();
+        for (internal, format) in [(RGBA, RGBA), (RGB, RGB), (LUMINANCE, LUMINANCE), (LUMINANCE_ALPHA, LUMINANCE_ALPHA), (ALPHA, ALPHA)] {
+            let c = Context::new(16, 16).unwrap();
+            let fmt = c.resolve_format(internal, format, UNSIGNED_BYTE).unwrap();
+            for premultiply in [false, true] {
+                for flip_y in [false, true] {
+                    let unpack = Unpack { alignment: 1, premultiply, flip_y, ..Unpack::default() };
+                    let whole = c.decode_rgba8(64, 64, 1, &fmt, &rgba, &unpack).unwrap();
+                    for y in 0..64usize {
+                        let from = if flip_y { 63 - y } else { y } * 256;
+                        let row = c.decode_rgba8(64, 1, 1, &fmt, &rgba[from..from + 256], &Unpack { flip_y: false, ..unpack }).unwrap();
+                        assert!(whole[y * 64..(y + 1) * 64] == row[..], "{format:#x} row {y} premultiply {premultiply} flip {flip_y}");
+                    }
+                }
+            }
+        }
     }
 }

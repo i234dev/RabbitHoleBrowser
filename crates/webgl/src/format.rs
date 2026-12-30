@@ -409,6 +409,27 @@ pub(crate) fn from_rgba(v: [f64; 4], fmt: &Format) -> [u32; 4] {
     }
 }
 
+/// The texels of a float or normalized format for RGBA8 pixels: each channel
+/// of a texel follows from one byte alone, so 256 pixels tell them all.
+pub(crate) struct Rgba8Table {
+    texels: Vec<[u32; 4]>,
+    /// The byte each channel follows from.
+    from: [usize; 4],
+}
+
+impl Rgba8Table {
+    pub fn new(fmt: &Format) -> Rgba8Table {
+        let from = if matches!(fmt.layout, Layout::Luminance | Layout::LuminanceAlpha) { [0, 0, 0, 3] } else { [0, 1, 2, 3] };
+        Rgba8Table { texels: (0..=255u8).map(|v| from_framebuffer_rgba(rgba8_to_float(&[v; 4]), fmt)).collect(), from }
+    }
+
+    /// What [`from_framebuffer_rgba`] gives for `p`.
+    #[inline]
+    pub fn texel(&self, p: [u8; 4]) -> [u32; 4] {
+        std::array::from_fn(|c| self.texels[p[self.from[c]] as usize][c])
+    }
+}
+
 pub(crate) fn mask_layout(v: &mut [u32; 4], layout: Layout, zero: u32, one: u32) {
     let keep = match layout {
         Layout::Red => 1,
@@ -430,6 +451,18 @@ pub(crate) fn rgba8_to_float(px: &[u8]) -> [f64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_table_gives_what_each_pixel_does() {
+        let sized = [gl::RGBA8, gl::RGB8, gl::RG8, gl::R8, gl::RGBA4, gl::RGB565, gl::RGB5_A1, gl::RGB10_A2, gl::SRGB8_ALPHA8, gl::RGBA8_SNORM, gl::R16F, gl::RGBA16F, gl::RGB32F, gl::R11F_G11F_B10F, gl::RGB9_E5].map(|f| super::sized(f).unwrap());
+        let plain = [gl::RGBA, gl::RGB, gl::LUMINANCE, gl::LUMINANCE_ALPHA, gl::ALPHA].map(|f| resolve(f, f, gl::UNSIGNED_BYTE, false).unwrap());
+        for fmt in sized.iter().chain(&plain) {
+            let table = Rgba8Table::new(fmt);
+            for i in 0..=255u8 {
+                let p = [i, i.wrapping_mul(7).wrapping_add(3), 255 - i, i.rotate_left(3) ^ 0x5a];
+                assert_eq!(table.texel(p), from_framebuffer_rgba(rgba8_to_float(&p), fmt), "{fmt:?} {p:?}");
+            }
+        }
+    }
     #[test]
     fn packed_and_luminance_formats_decode() {
         let fmt = resolve(gl::RGB, gl::RGB, gl::UNSIGNED_SHORT_5_6_5, false).unwrap();
