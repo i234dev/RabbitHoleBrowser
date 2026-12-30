@@ -1,7 +1,7 @@
 //! `filter` groups of content that is painted twice.
 
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// The most a memory of groups holds, in bytes of pixels.
 const REMEMBERED_BYTES: usize = 24 << 20;
@@ -28,6 +28,13 @@ pub(super) struct Place {
 
 rabbithole_tls::thread_local! {
     static REMEMBERED: RefCell<Option<Vec<(Group, Vec<u8>)>>> = const { RefCell::new(None) };
+    static COUNTS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// `filter` groups worked out on this thread so far, and those taken from the
+/// first of two paintings (diagnostics and tests).
+pub fn filters_painted() -> (u32, u32) {
+    COUNTS.with(|c| c.get())
 }
 
 /// Run `paint`, which paints the same content twice (over white and over
@@ -59,7 +66,6 @@ pub(super) fn remembered(bounds: Rect, filters: &[rabbithole_style::FilterOp], s
                 }
                 && g.items.iter().zip(items).all(|(a, b)| crate::damage::item_eq(a, b))
         })?;
-        #[cfg(test)]
         COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
         Some(list.swap_remove(at).1)
     })
@@ -67,7 +73,6 @@ pub(super) fn remembered(bounds: Rect, filters: &[rabbithole_style::FilterOp], s
 
 /// Keep `rgba` for the next time, if there is one.
 pub(super) fn remember(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Option<&std::sync::Arc<crate::filter::UrlFilters>>, items: &[DisplayItem], place: &Place, rgba: &[u8]) {
-    #[cfg(test)]
     COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     REMEMBERED.with(|r| {
         let mut r = r.borrow_mut();
@@ -78,12 +83,6 @@ pub(super) fn remember(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg
         let group = Group { bounds, filters: filters.to_vec(), svg: svg.cloned(), items: items.to_vec(), place: *place };
         list.push((group, rgba.to_vec()));
     })
-}
-
-#[cfg(test)]
-rabbithole_tls::thread_local! {
-    /// (groups worked out, groups taken from the first time)
-    static COUNTS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -146,7 +145,7 @@ mod tests {
     fn counted<R>(f: impl FnOnce() -> R) -> (R, (u32, u32)) {
         COUNTS.with(|c| c.set((0, 0)));
         let r = f();
-        (r, COUNTS.with(|c| c.get()))
+        (r, filters_painted())
     }
 
     const BOTH: [Color; 2] = [Color::WHITE, Color::BLACK];

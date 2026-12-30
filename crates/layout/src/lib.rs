@@ -47,7 +47,7 @@ mod widgets;
 mod wm;
 mod filter;
 mod paint3d;
-pub use paint::painting_twice;
+pub use paint::{filters_painted, painting_twice};
 pub use paint3d::{planes_painted, project_rect};
 mod bidi;
 #[cfg(test)]

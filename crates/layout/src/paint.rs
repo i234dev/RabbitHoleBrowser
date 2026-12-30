@@ -12,7 +12,7 @@ use rabbithole_style::{BorderStyle, Shadow, TextDecorationStyle};
 use std::sync::OnceLock;
 
 mod filtered;
-pub use filtered::painting_twice;
+pub use filtered::{filters_painted, painting_twice};
 mod solid;
 mod prepass;
 pub use prepass::prepare_raster_fonts;
