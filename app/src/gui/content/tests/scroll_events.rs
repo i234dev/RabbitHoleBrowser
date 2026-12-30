@@ -69,3 +69,23 @@ fn slow_scroll_listener_cannot_reenter_before_the_arming_evaluation_replies() {
 fn fast_scroll_listener_coalesces_coordinates_and_delivers_the_final_event() {
     run_chain(0, false);
 }
+
+/// A press while a script runs for long is answered before the frame that script made: what the user does does
+/// not wait for another long stretch of style and paint.
+#[test]
+fn a_press_during_a_long_script_comes_before_the_next_frame() {
+    let (sink, rx) = sink();
+    let tab = unique_tab();
+    let h = spawn(tab, &sink);
+    load(&h, "<title>start</title><body style='margin:0;height:400px' onmousedown=\"document.title='pressed'\"><script>setTimeout(() => {
+        const t = performance.now(); while (performance.now() - t < 1500); document.body.style.background = 'red' }, 400)</script>");
+    wait_for(&rx, tab, Duration::from_secs(10), is_frame).expect("first paint");
+    // In the middle of the script.
+    std::thread::sleep(Duration::from_millis(1000));
+    while rx.try_recv().is_ok() {}
+    h.send(ToContent::PointerDown { x: 10.0, y: 10.0, button: 0, mods: Default::default(), click_count: 1 });
+    let (_, first) = wait_for(&rx, tab, Duration::from_secs(10), |m| is_frame(m) || matches!(m, FromContent::Title(t) if t == "pressed")).expect("an answer");
+    assert!(matches!(first, FromContent::Title(_)), "the frame came first");
+    // And the frame does come.
+    wait_for(&rx, tab, Duration::from_secs(10), is_frame).expect("the frame of the script");
+}

@@ -295,3 +295,47 @@ fn a_frame_that_starts_blending_is_right_at_once() {
     };
     assert_eq!(run(false), run(true));
 }
+
+/// The two paintings of a clear frame share what a `filter` in it gives, the
+/// first time, when a part changes and at the edges of a frame painted over its
+/// own color. It looks as the same content does in the page itself.
+#[test]
+fn a_filter_in_a_clear_frame_is_worked_out_once() {
+    let inner = "<body style='margin:0;font:16px sans-serif'><div id=box style='position:absolute;left:20px;top:10px;width:120px;height:60px;border-radius:9px;background:#fff;filter:drop-shadow(0 10px 8px rgba(0,0,0,.3)) drop-shadow(0 4px 3px rgba(0,0,0,.5))'><div id=t style='margin:9px;width:40px;height:20px;background:#083'></div></div>";
+    let steps = ["0", "d.getElementById('t').style.background = '#e24'", "d.getElementById('box').style.left = '45px'", "d.getElementById('box').style.filter = 'blur(3px)'"];
+    for (style, rim) in [("", false), ("background:#7ac;transform:translate(3.5px,2px)", true)] {
+        for scale in [1.0f32, 2.0] {
+            let scene = |body: String| {
+                let mut engine = Engine::new_bundled_fonts_only();
+                engine.scripting = true;
+                engine.loader.load_scripts = true;
+                engine.device_pixel_ratio = scale;
+                let html = format!("<!doctype html><style>html{{background:#fe0}}body{{margin:0}}#f{{display:block;border:0;width:200px;height:100px;overflow:hidden;position:relative;{style}}}</style>{body}");
+                let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 220.0, height: 120.0 });
+                settle(&engine, &mut page);
+                (engine, page, Canvas::new((220.0 * scale) as u32, (120.0 * scale) as u32))
+            };
+            let mut before = rabbithole_layout::filters_painted();
+            let mut all_taken = 0;
+            let (engine, mut page, mut canvas) = scene(framed(inner));
+            let (plain, mut direct, mut on_page) = scene(format!("<div id=f>{}</div>", inner.replace("<body style='margin:0;font:16px sans-serif'>", "")));
+            for step in steps {
+                engine.eval_in_page(&mut page, &format!("{{ const d = document.getElementById('f').contentDocument; {step} }}"));
+                plain.eval_in_page(&mut direct, &format!("{{ const d = document; {step} }}"));
+                settle(&engine, &mut page);
+                let got = painted(&engine, &mut page, &mut canvas, scale);
+                let after = rabbithole_layout::filters_painted();
+                let (worked, taken) = (after.0 - before.0, after.1 - before.1);
+                all_taken += taken;
+                assert!(rim || worked == taken && taken > 0, "{style:?} at {scale} after {step}: {worked} worked out, {taken} taken");
+                settle(&plain, &mut direct);
+                let expected = painted(&plain, &mut direct, &mut on_page, scale);
+                let far = got.iter().zip(&expected).filter(|(a, b)| (0..24).step_by(8).any(|s| ((*a >> s & 255) as i32 - (*b >> s & 255) as i32).abs() > 2)).count();
+                assert_eq!(far, 0, "{style:?} at {scale} after {step}: pixels that differ");
+                before = rabbithole_layout::filters_painted();
+            }
+            // (Not each change reaches the edges.)
+            assert!(all_taken > 0, "{style:?} at {scale}: none taken");
+        }
+    }
+}

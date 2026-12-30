@@ -124,6 +124,10 @@ pub(super) fn ahead_target_vh(v: f32, vh: f32, max_ahead: f32) -> f32 {
 /// Load-time scripts run in slices of about this long; the frame is
 /// painted and input handled between slices.
 const SCRIPT_SLICE: Duration = Duration::from_millis(50);
+/// After a turn this long the frame waits one more, which takes only the
+/// messages that arrived meanwhile: a tap comes before what may be another
+/// long stretch of style, layout and paint.
+const LONG_STRETCH: Duration = Duration::from_millis(500);
 /// Longest garbage collector step taken from idle time: input waits at
 /// most this long.
 const IDLE_GC_STEP: Duration = Duration::from_millis(4);
@@ -661,6 +665,8 @@ struct Worker {
     running_scripts: Option<Instant>,
     /// The last turn skipped running timers to paint first.
     tick_deferred: bool,
+    /// The frame of the last turn is due in this one (see [`LONG_STRETCH`]).
+    frame_held: bool,
     /// Load phase after the commit (None: finished).
     load_phase: Option<&'static str>,
     /// Messages read that start or end a load (see `ContentHandle`).
@@ -928,6 +934,7 @@ impl Worker {
             awaiting_scripts: false,
             running_scripts: None,
             tick_deferred: false,
+            frame_held: false,
             load_phase: None,
             loads: 0,
             document_load: 0,
@@ -1107,7 +1114,8 @@ impl Worker {
             // start one where this counter has already moved.
             let frames = self.animation_frames();
             let mut scrolls_delivered = false;
-            if self.tick_deferred {
+            let held = std::mem::take(&mut self.frame_held);
+            if self.tick_deferred && !held {
                 // Timers held back last turn (a frame went out first) run
                 // before anything that arrived since.
                 self.tick_deferred = false;
@@ -1158,13 +1166,13 @@ impl Worker {
             let t1 = Instant::now();
             self.flush_scroll_event();
             let t2 = Instant::now();
-            if self.load_scripts_due() && t1 - t0 < SCRIPT_SLICE {
+            if !held && self.load_scripts_due() && t1 - t0 < SCRIPT_SLICE {
                 self.continue_scripts();
             }
             // After a long stretch of event handlers or scripts, paint and
             // send a frame first: due timers run at the start of the next
             // turn, before the messages that arrived meanwhile.
-            if t0.elapsed() >= SCRIPT_SLICE {
+            if held || t0.elapsed() >= SCRIPT_SLICE {
                 self.tick_deferred = true;
             } else {
                 if !scrolls_delivered || self.animation_frames() == frames {
@@ -1177,7 +1185,11 @@ impl Worker {
             self.consent_tick();
             self.send_session_changes();
             let t3 = Instant::now();
-            self.flush();
+            if !held && t3 - t0 >= LONG_STRETCH {
+                self.frame_held = true;
+            } else {
+                self.flush();
+            }
             // Pages of frames that went are parked as well. They wait for a
             // quiet moment, unless none comes: scripts that take frames in
             // and out are busy with something else just then.
@@ -1384,7 +1396,7 @@ impl Worker {
     fn settle_step(&self) -> SettleStep {
         match &self.settle_pending {
             None => SettleStep::Wait,
-            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.load_scripts_due() || self.tick_deferred || self.teardown_more),
+            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.load_scripts_due() || self.tick_deferred || self.frame_held || self.teardown_more),
         }
     }
 
@@ -1467,7 +1479,7 @@ impl Worker {
 
     /// How long to wait for messages before running timers.
     fn next_wakeup(&self) -> Option<Duration> {
-        if self.load_scripts_due() || self.tick_deferred || (!self.scrolled_containers.is_empty() && self.page.is_some()) {
+        if self.load_scripts_due() || self.tick_deferred || self.frame_held || (!self.scrolled_containers.is_empty() && self.page.is_some()) {
             return Some(Duration::ZERO);
         }
         let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|navigation| {

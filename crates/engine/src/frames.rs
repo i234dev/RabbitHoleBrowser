@@ -422,7 +422,7 @@ fn paint_clear_regions(child: &Page, list: &rabbithole_layout::DisplayList, scal
     let (sx, sy) = child.page_scroll;
     for &(x0, y0, x1, y1) in regions.iter().filter(|r| r.0 < r.2 && r.1 < r.3) {
         let r = Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
-        for (canvas, backdrop) in [(&mut *white, Color::WHITE), (&mut *black, Color::BLACK)] {
+        let paint = |canvas: &mut Canvas, backdrop: Color| {
             canvas.push_clip(r);
             canvas.fill_rect(r, backdrop);
             if child.background.a == 255 {
@@ -432,7 +432,11 @@ fn paint_clear_regions(child: &Page, list: &rabbithole_layout::DisplayList, scal
             rabbithole_layout::paint_region(list, canvas, &child.fonts, sx, sy, Rect::new(r.x / scale, r.y / scale, r.w / scale, r.h / scale));
             canvas.pop_transform();
             canvas.pop_clip();
-        }
+        };
+        rabbithole_layout::painting_twice(|| {
+            paint(white, Color::WHITE);
+            paint(black, Color::BLACK);
+        });
         white.write_unmatted_region(black, rgba, (x0, y0, x1, y1));
     }
 }
@@ -2679,6 +2683,14 @@ impl Engine {
     /// `old`, and those to draw now.
     #[allow(clippy::too_many_arguments)]
     fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32), backdrop: Backdrop, marks: (&[FrameMark], &[FrameMark])) -> Option<Image> {
+        if backdrop != Backdrop::Clear {
+            return self.paint_frame_damage(child, size, kept, old, natural, backdrop, marks);
+        }
+        rabbithole_layout::painting_twice(|| self.paint_frame_damage(child, size, kept, old, natural, backdrop, marks))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32), backdrop: Backdrop, marks: (&[FrameMark], &[FrameMark])) -> Option<Image> {
         let scale = self.device_pixel_ratio.max(1.0);
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;

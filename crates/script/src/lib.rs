@@ -846,6 +846,7 @@ impl ScriptHost {
             looks: Default::default(),
             network_waiters: Vec::new(),
             pending_script_fetches: Vec::new(),
+            script_fetches_left: false,
             pending_fetches: Vec::new(),
             keepalive_bytes: None,
             pending_fetch_reads: Vec::new(),
@@ -1668,10 +1669,15 @@ impl ScriptHost {
             }
             let mut ran = visibility_changed;
             ran |= node::run_ready_script_fetches(realm);
-            ran |= modules::run_ready_imports(realm);
-            ran |= fetch::run_ready_fetches(realm);
-            ran |= run_network_waiters(realm);
-            ran |= indexed_db::deliver_notices(realm);
+            // Input and rendering come between the scripts that are ready;
+            // timers, messages and answers come after them.
+            let scripts_left = state().borrow().script_fetches_left;
+            if !scripts_left {
+                ran |= modules::run_ready_imports(realm);
+                ran |= fetch::run_ready_fetches(realm);
+                ran |= run_network_waiters(realm);
+                ran |= indexed_db::deliver_notices(realm);
+            }
             // Timers due, in order of due time then id. Fetch completions
             // may have used the whole slice: a due timer still gets one
             // task per call (and a short slice), so a backlog of completions does
@@ -1680,7 +1686,7 @@ impl ScriptHost {
             let timers_start = std::time::Instant::now();
             let mut timer_ran = false;
             let mut chained_ran = false;
-            loop {
+            while !scripts_left {
                 if ran && timers_run > 0 && std::time::Instant::now() >= slice_end
                     && timers_start.elapsed() >= TIMERS_MIN_SLICE
                 {
@@ -1920,7 +1926,7 @@ impl ScriptHost {
             let r = r + st.time_origin;
             due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
-        if !st.workers.ops.is_empty() || st.last_hidden != media::page_hidden() {
+        if !st.workers.ops.is_empty() || st.last_hidden != media::page_hidden() || st.script_fetches_left {
             due = Some(st.last_tick);
         }
         if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_work) {
