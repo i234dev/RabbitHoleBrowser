@@ -35,9 +35,10 @@ fn landmark_label(role: &str) -> &str {
     }
 }
 
-/// Counts of interactive elements in a subtree.
+/// Counts of articles and interactive elements in a subtree.
 #[derive(Default)]
 struct Counts {
+    articles: usize,
     links: usize,
     buttons: usize,
     inputs: usize,
@@ -46,7 +47,7 @@ struct Counts {
 
 impl Counts {
     fn of(a: &Ax) -> Counts {
-        let mut c = Counts::default();
+        let mut c = Counts { articles: a.articles(), ..Counts::default() };
         a.visit(&mut |x, _| {
             if x.kind == Kind::Control {
                 match x.role.as_str() {
@@ -67,11 +68,9 @@ impl Counts {
                 parts.push(format!("{n} {what}"));
             }
         }
-        if parts.is_empty() {
-            "no controls".into()
-        } else {
-            parts.join(", ")
-        }
+        if parts.is_empty() { parts.push("no controls".to_string()); }
+        if self.articles > 1 { parts.insert(0, format!("{} articles", self.articles)); }
+        parts.join(", ")
     }
 }
 

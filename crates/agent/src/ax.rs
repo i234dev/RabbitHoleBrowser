@@ -185,6 +185,11 @@ impl Ax {
         }
     }
 
+    /// Articles below this node, those inside another article not counted.
+    pub fn articles(&self) -> usize {
+        self.children.iter().map(|c| if c.role == "article" { 1 } else { c.articles() }).sum()
+    }
+
     /// Visit every node (pre-order).
     pub fn visit<'a>(&'a self, f: &mut dyn FnMut(&'a Ax, usize)) {
         fn go<'a>(a: &'a Ax, depth: usize, f: &mut dyn FnMut(&'a Ax, usize)) {

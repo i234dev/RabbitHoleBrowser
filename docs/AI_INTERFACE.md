@@ -162,7 +162,10 @@ Summary only: open … find= or find text= locates facts with context; read with
   6 fields each (label, type, ref, submit button), plus text inputs outside forms.
   Other forms are counted as `… +N formularios sin campos de texto`; `fill` still
   lists all forms and fields.
-* Counts of links, buttons and inputs in `main` and in the whole page.
+* Counts of links, buttons and inputs in `main` and in the whole page, and of
+  articles when there are two or more (`10 articles`, those inside another not
+  counted). The snapshot says the same after `[main]` and `read` in its first
+  line, because both leave out the boundaries between articles.
 
 The refs are the same ones `snapshot`, `find` and the actions use.
 `open url=… snapshot=true` (or the `snapshot` tool) gives the full tree.
@@ -274,7 +277,7 @@ fence-close:= "⟦/page " NONCE "⟧"
 header     := "[page] " QUOTED "  " URL "  status=" INT [ "  scroll=" INT "/" INT ] [ "  frames=" INT ]
 line       := INDENT ( section | items | more )
 INDENT     := { "  " }                      ; nesting: sections, then heading outline
-section    := "[" label [ " " QUOTED ] "]" [ " " REF ] { " " state } [ " src=" URL ] [ "  ⚠ " overlay-note ]
+section    := "[" label [ " " QUOTED ] "]" [ " " REF ] { " " state } [ " " INT " articles" ] [ " src=" URL ] [ "  ⚠ " overlay-note ]
             | "[" label [ " " QUOTED ] "] " REF " collapsed (" summary ")"
 label      := "main" | "nav" | "header" | "footer" | "aside" | "search" | "region"
             | "form" | "dialog" | "group" | "iframe" | "figure" | "article" | …

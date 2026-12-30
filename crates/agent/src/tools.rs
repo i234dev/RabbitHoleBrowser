@@ -666,7 +666,8 @@ fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         (from, _) if from >= total => format!("offset={from} is past the end of the "),
         (from, cut) => format!("{from}–{} of ", if cut { end } else { total }),
     };
-    let mut text = format!("{}  ({part}{total} chars)\n", page.url);
+    let articles = match crate::read::articles(page, root) { 0 | 1 => String::new(), n => format!(", {n} articles") };
+    let mut text = format!("{}  ({part}{total} chars{articles})\n", page.url);
     text.push_str(&fence(&body));
     if end < total {
         // The rest of the same text: the offset counts in the text these

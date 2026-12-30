@@ -743,6 +743,21 @@ fn metadata(page: &Page) -> Vec<String> {
     out
 }
 
+/// Visible articles in what `read` returns, those inside another not counted.
+/// An article read by itself has none: the ones inside are its comments.
+pub fn articles(page: &Page, root: Option<NodeId>) -> usize {
+    let doc = &page.doc;
+    let article = |n: NodeId| doc.is_element(n, "article") || doc.attr(n, "role") == Some("article");
+    let Some(root) = root.or_else(|| main_content(page)).or_else(|| doc.body()) else { return 0 };
+    let mut count = 0;
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n != root && (omitted_block(doc, n) || !subtree_visible(page, n)) { continue; }
+        if article(n) { count += 1; } else { stack.extend(doc.child_elements(n)); }
+    }
+    count
+}
+
 /// One element's content as Markdown. For a heading, its section.
 pub fn read_subtree(page: &Page, refs: &mut RefMap, frame: usize, root: NodeId) -> String {
     read_subtree_with_options(page, refs, frame, root, true, false)

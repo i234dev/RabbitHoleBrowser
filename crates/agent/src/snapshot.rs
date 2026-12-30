@@ -212,6 +212,12 @@ impl Renderer<'_, '_> {
             s.push(' ');
             s.push_str(st);
         }
+        // The tree flattens articles: without their number, a reader has to
+        // infer it from whatever the page prints in them.
+        if a.role == "main" {
+            let articles = a.articles();
+            if articles > 1 { s.push_str(&format!(" {articles} articles")); }
+        }
         if a.kind == Kind::Frame {
             if let Some(h) = &a.href {
                 s.push_str(&format!(" src={}", esc(&clip_text(h, 100))));

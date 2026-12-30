@@ -284,3 +284,22 @@ fn a_long_table_is_read_with_all_its_rows() {
     let text = read::read(&page, &mut RefMap::default(), 0);
     assert!(text.contains("| Row 61 | 61 |") && text.ends_with("| Row 90 | 90 |"), "{text}");
 }
+
+/// The number a page prints in its last record is not how many it shows.
+#[test]
+fn a_page_of_records_says_how_many_articles_it_shows() {
+    let records: String = (11..=20).map(|i| format!("<article><b>{i}</b><p>Sketch {i} starts with rain.</p><article>A reply</article></article>")).collect();
+    let html: &'static str = Box::leak(format!("<!doctype html><title>Sayings</title><main><h1>Sayings</h1><div>{records}</div><article hidden>Draft</article></main>").into_boxed_str());
+    let url = serve(html);
+    let mut agent = Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), allow_local: true, ..Config::default() });
+    let opened = ok(&mut agent, "open", json!({"url": url}));
+    assert!(opened.lines().any(|l| l.starts_with("main @e") && l.contains("10 articles, no controls")), "{opened}");
+    let snapshot = ok(&mut agent, "snapshot", json!({}));
+    assert!(snapshot.lines().any(|l| l.starts_with("[main] @e") && l.ends_with(" 10 articles")), "{snapshot}");
+    let text = ok(&mut agent, "read", json!({}));
+    assert!(text.lines().next().unwrap().ends_with(" chars, 10 articles)"), "{text}");
+    // One article is the page itself.
+    let page = load_page("<!doctype html><main><article><p>One.</p></article></main>");
+    assert_eq!(read::articles(&page, None), 1);
+    assert!(!overview(&page).contains("articles"));
+}
