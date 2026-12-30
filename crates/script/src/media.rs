@@ -313,6 +313,8 @@ fn with_media<R>(f: impl FnOnce(&mut MediaState) -> R) -> R {
 struct NetFetcher {
     fetcher: rabbithole_net::Fetcher,
     referer: rabbithole_net::Url,
+    /// Who the document's requests are for: a `data:` one has a creator.
+    client: rabbithole_net::Initiator,
     dest: rabbithole_net::Destination,
     /// The document's origin, and the element's CORS setting.
     origin: String,
@@ -325,8 +327,7 @@ struct NetFetcher {
 impl ByteFetcher for NetFetcher {
     fn open(&self, url: &str, start: u64) -> Result<FetchStream, String> {
         let u = rabbithole_net::Url::parse_absolute(url).ok_or("invalid URL")?;
-        let client = rabbithole_net::Initiator::of_document(&self.origin, &self.referer);
-        let mut req = rabbithole_net::Request::get(u).with_referer(self.referer.clone()).from_client(client).with_dest(self.dest);
+        let mut req = rabbithole_net::Request::get(u).with_referer(self.referer.clone()).from_client(self.client.clone()).with_dest(self.dest);
         if req.url.is_http() {
             req = req.with_header("Range", &format!("bytes={start}-")).with_header("Accept", "*/*");
         }
@@ -434,8 +435,8 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         };
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         let dest = if video_element { rabbithole_net::Destination::Video } else { rabbithole_net::Destination::Audio };
-        let origin = with_env(|env| env.security_origin());
-        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest, origin, credentials, access: access.clone(), opaque_error: opaque_error.clone() }) as Arc<dyn ByteFetcher> }
+        let (origin, client) = with_env(|env| (env.security_origin(), env.client()));
+        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, client, dest, origin, credentials, access: access.clone(), opaque_error: opaque_error.clone() }) as Arc<dyn ByteFetcher> }
     };
     // Blob bytes and MediaSource buffers already belong to this realm.
     if !matches!(&source, PlayerSource::Url { .. }) { access.response(true); }

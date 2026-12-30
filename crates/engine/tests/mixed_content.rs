@@ -85,3 +85,12 @@ fn a_policy_is_asked_about_the_address_that_is_used() {
         }
     }
 }
+
+#[test]
+fn a_frame_of_a_secure_page_asks_for_nothing_in_clear() {
+    for element in ["<img src=H/i.png>", "<audio src=H/a.wav preload=auto></audio>", "<video src=H/v.mp4 preload=auto></video>"] {
+        for frame in ["<iframe src=\"data:text/html,E\"></iframe>", "<iframe srcdoc=\"E\"></iframe>", "<iframe sandbox=allow-scripts srcdoc=\"E\"></iframe>"] {
+            assert_eq!(load(false, "", &frame.replace('E', element)).0, Secure, "{frame}: {element}");
+        }
+    }
+}
