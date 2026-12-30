@@ -29,6 +29,8 @@ fn garbage_heavy_scripts_keep_peak_memory_bounded() {
     ];
     for (name, src, expected) in cases {
         let mut realm = rabbithole_js::Realm::new();
+        // (The room that a busy script gets between two cycles is of another size.)
+        realm.gc_headroom_enabled = false;
         let before = peak_rss_kb().unwrap();
         let v = realm.eval(src, name).unwrap_or_else(|e| panic!("{name}: {}", realm.error_to_string(&e)));
         let out = realm.to_string(v).unwrap().to_rust_string();
