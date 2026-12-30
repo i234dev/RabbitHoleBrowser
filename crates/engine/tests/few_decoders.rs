@@ -246,7 +246,9 @@ fn the_videos_on_the_screen_keep_their_decoders() {
 #[test]
 fn a_hidden_tab_leaves_its_decoders() {
     let _few = few(4);
-    let (mut e, mut page) = load(&feed(PLAIN, &format!("v.src = stream(); {HEARS} {EACH}"), ""));
+    // (So slow that the clip does not start again meanwhile: a loop is a seek,
+    // which says `waiting` here as in other browsers.)
+    let (mut e, mut page) = load(&feed(PLAIN, &format!("v.src = stream(); v.playbackRate = .0625; {HEARS} {EACH}"), ""));
     buttons(&mut e, &mut page);
     settle(&mut e, &mut page, 600);
     assert!(live_decoders() > 0);
