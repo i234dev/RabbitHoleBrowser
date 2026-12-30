@@ -171,7 +171,7 @@ impl Overlays {
             if rule.len() <= MAX_RULE && self.offered.len() < 2 * MOST_RULES && !self.offered.contains(&rule) { self.offered.push(rule); }
         }
         let buttons = match done.left {
-            _ if removed && always && !done.consent => vec![Button::Always, Button::Undo],
+            _ if removed && always && !done.once => vec![Button::Always, Button::Undo],
             _ if removed => vec![Button::Undo],
             Some(Left::Frame | Left::Large) => vec![Button::Anyway],
             _ => Vec::new(),
@@ -441,7 +441,7 @@ mod tests {
     use rabbithole_engine::net::Url;
     use std::time::Duration;
 
-    const DONE: OverlaysDone = OverlaysDone { hidden: true, freed: true, consent: false, left: None };
+    const DONE: OverlaysDone = OverlaysDone { hidden: true, freed: true, consent: false, once: false, left: None };
 
     fn app(tag: &str) -> App {
         let mut app = headless_app(tag);
@@ -629,7 +629,7 @@ mod tests {
         assert!(!labels(&app).last().unwrap().1);
         // Nor is a cookie dialog kept hidden.
         app.tabs[idx].opaque = false;
-        remove(&mut app, OverlaysDone { consent: true, ..DONE }, &[]);
+        remove(&mut app, OverlaysDone { once: true, ..DONE }, &[]);
         assert_eq!(app.overlay_bar(app.chrome().page_area()).unwrap().buttons.len(), 1);
     }
 

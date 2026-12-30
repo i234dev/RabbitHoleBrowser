@@ -578,6 +578,8 @@ pub struct OverlaysDone {
     pub freed: bool,
     /// A cookie dialog was hidden, without an answer to it.
     pub consent: bool,
+    /// What was hidden is to be asked about each time.
+    pub once: bool,
     /// Why nothing was done, when there is something.
     pub left: Option<rabbithole_engine::overlays::Left>,
 }

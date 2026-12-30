@@ -192,8 +192,26 @@ fn a_cookie_dialog_is_hidden_and_not_answered() {
         <button onclick='window.said=1'>Accept all</button><button onclick='window.said=0'>Reject all</button></div>";
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}{ask}", page!("dialog-press")));
-    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, ..Default::default() });
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, once: true, ..Default::default() });
     assert_eq!(eval(&e, &mut page, "String(window.said) + document.cookie"), "undefined");
+}
+
+/// The names its buttons have for a reader are sentences, and one of them
+/// costs money: nothing here is for the browser to press.
+#[test]
+fn a_cookie_wall_that_offers_a_subscription_is_known_for_what_it_is() {
+    let wall = "<div style='position:fixed;inset:0;background:#fff;z-index:9'><h2>Choose how to go on</h2><p>We and our partners use cookies.</p>\
+        <button onclick='window.said=1' aria-label='Pay two euros and go on without any cookies of ours for one month'>Subscribe for 2 euros</button>\
+        <button onclick='window.said=2' aria-label='Accept and close: accept that we and our partners treat your data, and close'>Accept and read for free</button></div>";
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}{wall}", page!("dialog-press")));
+    assert!(rabbithole_engine::consent::detect(&page).is_none(), "nor does what presses buttons see it");
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, once: true, ..Default::default() });
+    assert_eq!(eval(&e, &mut page, "String(window.said) + document.cookie"), "undefined");
+    // A word of it in small print does not make it one.
+    let mut page = load(&mut e, &format!("{}{}", page!("dialog-press"), SHEET.replace("45%", "95%").replace("</p>", "</p><small>See our cookie policy</small>")));
+    let done = e.remove_overlays(&mut page, false);
+    assert_eq!((done.hidden, done.consent, done.once), (1, false, true));
 }
 
 /// What is over the page scrolls: it is not the page that does.
@@ -216,7 +234,7 @@ fn a_cookie_notice_goes_whatever_its_size() {
     for place in ["top:0;height:50%", "bottom:0;height:20%", "top:0;height:15%"] {
         let mut e = engine();
         let mut page = load(&mut e, &format!("{}<div id=n style='position:fixed;left:0;right:0;{place};background:#fff;z-index:9'>{ask}</div>", page!("dialog-press")));
-        assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, ..Default::default() }, "{place}");
+        assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, once: true, ..Default::default() }, "{place}");
     }
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}<header id=h style='position:fixed;left:0;right:0;top:0;height:24%;background:#fff;z-index:9'><h1>The forum</h1><div id=cookie-banner style='height:40px;overflow:hidden'>{ask}</div></header>", page!("dialog-press")));
@@ -340,7 +358,7 @@ fn what_is_too_large_to_look_at_waits_for_the_user() {
     let many = "<script>{ const all = document.createDocumentFragment(); for (let i = 0; i < 20100; i++) all.append(document.createElement('i')); sheet.append(all); }</script>";
     let mut page = load(&mut e, &format!("{}{SHEET}{many}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));
     untouched(&e, &mut page, Some(Left::Large), "a large sheet");
-    assert_eq!(e.remove_overlays(&mut page, true), Removed { hidden: 1, freed: true, ..Default::default() });
+    assert_eq!(e.remove_overlays(&mut page, true), Removed { hidden: 1, freed: true, once: true, ..Default::default() });
     // A password before all that is found, whatever the user says.
     let asks = SHEET.replace("<p>", "<input type=password><p>");
     let mut page = load(&mut e, &format!("{}{asks}{many}<script>document.body.classList.add('stop-scroll')</script>", page!("dialog-press")));

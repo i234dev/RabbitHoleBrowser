@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use rabbithole_dom::{BrowserMark, Document, DocumentWeak, NodeId};
 use rabbithole_style::{Overflow, PointerEvents, Position};
 
-use crate::consent::{accessible_name, contains, is_button_like, raised, rendered, viewport_rect, visible_text};
+use crate::consent::{accessible_name, classify_button, contains, is_button_like, is_consent_text, raised, rendered, viewport_rect, visible_text};
 use crate::{Engine, Page};
 
 /// The points where the page is asked what is on top.
@@ -80,6 +80,9 @@ pub struct Removed {
     pub freed: bool,
     /// One of the elements hidden is a cookie dialog, not answered.
     pub consent: bool,
+    /// One of them asks for consent as far as can be told, or nobody could look
+    /// at it: it is not to go by itself another time.
+    pub once: bool,
     /// Nothing was done because of this.
     pub left: Option<Left>,
     /// Where the page was before it was fixed in place: to scroll to.
@@ -142,6 +145,8 @@ pub(crate) struct State {
     /// The document the rest is about.
     document: Option<DocumentWeak>,
     marked: Vec<NodeId>,
+    /// Those of them no rule is made for (see [`Removed::once`]).
+    once: Vec<NodeId>,
     /// The page's own lock on the scroll does not count.
     freed: bool,
     /// Where the page was when it was freed.
@@ -289,6 +294,32 @@ fn is_sign_in(page: &Page, n: NodeId) -> bool {
 fn holds_typed(page: &Page, root: NodeId) -> bool {
     page.doc.user_entry_nodes().any(|n| contains(&page.doc, root, n))
         || page.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.holds_user_entry()) && contains(&page.doc, root, c.node))
+}
+
+/// Does it ask for consent, or have a word of it? More is taken for that here
+/// than by [`crate::consent::detect`], which presses buttons.
+fn talks_of_consent(page: &Page, root: NodeId) -> bool {
+    use crate::consent::ButtonKind::{Accept, AcceptAll, Reject};
+    let (mut yes, mut no) = (false, false);
+    is_consent_text(&visible_text(page, root, TEXT)) || any_below(&page.doc, root, |n| {
+        if frame_page(page, n).is_some_and(|p| p.doc.body().is_some_and(|b| talks_of_consent(p, b))) { return true; }
+        let kind = if is_button_like(&page.doc, n) && rendered(page, n) { classify_button(&accessible_name(&page.doc, n)) } else { None };
+        yes |= kind == Some(Accept);
+        no |= kind == Some(Reject);
+        kind == Some(AcceptAll) || yes && no
+    })
+}
+
+/// Does it say of cookies, with a button that answers? (By what the button
+/// shows as well: what it is called can be a sentence, or offer a payment,
+/// and [`crate::consent::detect`] leaves both alone, as it is to press them.)
+fn asks_consent(page: &Page, root: NodeId) -> bool {
+    use crate::consent::ButtonKind::{Accept, AcceptAll, Reject};
+    is_consent_text(&visible_text(page, root, TEXT)) && any_below(&page.doc, root, |n| {
+        is_button_like(&page.doc, n) && rendered(page, n) && [accessible_name(&page.doc, n), visible_text(page, n, 200)].iter()
+            .flat_map(|name| [name.as_str(), name.split(':').next().unwrap_or("")])
+            .any(|name| matches!(classify_button(name), Some(Accept | AcceptAll | Reject)))
+    })
 }
 
 /// A control whose name says that it closes what it is in.
@@ -592,6 +623,8 @@ impl Engine {
         let mut consent = if by.user() { find_consent(page) } else { None };
         look.consent = consent;
         let mut hidden: Vec<NodeId> = Vec::new();
+        let mut once: Vec<NodeId> = Vec::new();
+        let mut asks = false;
         let mut back = false;
         let known_before = page.overlays_state().known.clone();
         for _ in 0..ROUNDS {
@@ -600,12 +633,16 @@ impl Engine {
                 Ok(found) => {
                     if by == By::Site {
                         consent = consent.or_else(|| find_consent(page));
-                        if consent.is_some_and(|c| found.iter().any(|&n| part_of(page, n, c))) {
+                        if found.iter().any(|&n| consent.is_some_and(|c| part_of(page, n, c)) || talks_of_consent(page, n)) {
                             look.kept = true;
                             break;
                         }
                     }
                     for n in found {
+                        asks |= asks_consent(page, n);
+                        if consent.is_some_and(|c| part_of(page, n, c)) || is_too_large(page, n) || any_below(&page.doc, n, |n| is_unreadable(page, n)) || talks_of_consent(page, n) {
+                            once.push(n);
+                        }
                         let known = Known::new(page, n);
                         let all = &mut page.overlays_state().known;
                         if all.iter().any(|old| known.is(old)) { back = true; } else {
@@ -640,7 +677,9 @@ impl Engine {
             return Removed { left: done.left, ..Removed::default() };
         }
         done.hidden = hidden.len();
-        done.consent = consent.is_some_and(|c| hidden.iter().any(|&n| part_of(page, n, c)));
+        done.once = !once.is_empty();
+        page.overlays.once.extend(once);
+        done.consent = asks || consent.is_some_and(|c| hidden.iter().any(|&n| part_of(page, n, c)));
         if back {
             let rules = hidden.iter().filter_map(|&n| selector::rule_for(page, n, &hidden)).collect();
             page.add_session_rules(rules);
@@ -720,6 +759,7 @@ impl Engine {
         for n in std::mem::take(&mut page.overlays_state().marked) { page.doc.set_browser_mark(n, None); }
         page.overlays.freed = false;
         page.overlays.known.clear();
+        page.overlays.once.clear();
         for n in page.doc.browser_marked(BrowserMark::Keep) { page.doc.set_browser_mark(n, None); }
         page.pause_overlays();
         self.overlay_frames_follow(page);

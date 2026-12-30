@@ -2041,9 +2041,9 @@ impl Worker {
                 let removed = self.page.as_mut().map(|page| self.engine.remove_overlays(page, anyway)).unwrap_or_default();
                 self.dirty = true;
                 if let Some(y) = removed.scroll_to { self.set_scroll(self.scroll.0, y); }
-                let done = super::OverlaysDone { hidden: removed.hidden > 0, freed: removed.freed, consent: removed.consent, left: removed.left };
+                let done = super::OverlaysDone { hidden: removed.hidden > 0, freed: removed.freed, consent: removed.consent, once: removed.once, left: removed.left };
                 // (What says of cookies is for the user to answer each time.)
-                let rules = self.page.as_ref().filter(|_| (done.hidden || done.freed) && !done.consent).map(|page| self.engine.overlay_rules(page)).unwrap_or_default();
+                let rules = self.page.as_ref().filter(|_| (done.hidden || done.freed) && !done.once).map(|page| self.engine.overlay_rules(page)).unwrap_or_default();
                 self.send(FromContent::OverlaysDone { ask, done, rules });
             }
             ToContent::ShowOverlays { .. } => {

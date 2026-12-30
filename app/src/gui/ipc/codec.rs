@@ -2092,7 +2092,7 @@ impl Encode for FromContent {
                 }
             }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
-            FromContent::OverlaysDone { ask, done, rules } => { w.tag(51); rules.encode(w); ask.encode(w); done.hidden.encode(w); done.freed.encode(w); done.consent.encode(w); done.left.encode(w); }
+            FromContent::OverlaysDone { ask, done, rules } => { w.tag(51); rules.encode(w); ask.encode(w); done.hidden.encode(w); done.freed.encode(w); done.consent.encode(w); done.once.encode(w); done.left.encode(w); }
             FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
             FromContent::Reveal(rect) => { w.tag(43); rect.encode(w); }
             FromContent::BlockAt(rect) => { w.tag(44); rect.encode(w); }
@@ -2199,7 +2199,7 @@ impl FromContent {
             51 => FromContent::OverlaysDone {
                 rules: Vec::decode(r)?,
                 ask: u32::decode(r)?,
-                done: OverlaysDone { hidden: bool::decode(r)?, freed: bool::decode(r)?, consent: bool::decode(r)?, left: Option::<Left>::decode(r)? },
+                done: OverlaysDone { hidden: bool::decode(r)?, freed: bool::decode(r)?, consent: bool::decode(r)?, once: bool::decode(r)?, left: Option::<Left>::decode(r)? },
             },
             40 => FromContent::ReloadEntry(Url::decode(r)?),
             41 => FromContent::Redirected { load: u32::decode(r)?, url: Url::decode(r)?, referrer_policy: ReferrerPolicy::decode(r)? },
@@ -2553,7 +2553,7 @@ mod tests {
             F::FormState(saved_controls()),
             F::TextField(Some(Box::new(FieldText { field: 1, session: 2, n: 3, input: TextInput { kind: TextKind::Search, enter: EnterKey::Send, capitals: Capitals::Words, before: "ñ".into(), whole: (true, false), composing: true, ..Default::default() } }))),
             F::NavigateTop(request()),
-            F::OverlaysDone { ask: 7, done: OverlaysDone { hidden: true, freed: false, consent: true, left: Some(Left::Typed) }, rules: vec![".wall".into()] },
+            F::OverlaysDone { ask: 7, done: OverlaysDone { hidden: true, freed: false, consent: true, once: true, left: Some(Left::Typed) }, rules: vec![".wall".into()] },
         ]
     }
 

@@ -469,14 +469,15 @@ impl Engine {
     }
 
     /// Rules that would have done what was done to this page, for the user to
-    /// keep: those of the elements that have a name to be known by.
+    /// keep: those of the elements that have a name to be known by, and not of
+    /// what is to be asked about each time.
     pub fn overlay_rules(&self, page: &Page) -> Vec<String> {
         let hidden: Vec<NodeId> = page.overlays.marked.iter().copied().filter(|&n| page.doc.hidden_by_browser(n)).collect();
         let mut out: Vec<String> = Vec::new();
-        for &n in &hidden {
+        for &n in hidden.iter().filter(|n| !page.overlays.once.contains(n)) {
             if let Some(rule) = selector::rule_for(page, n, &hidden).filter(|r| !out.contains(r)) { out.push(rule); }
         }
-        if let Some(s) = page.standing.as_ref() { out.extend(s.session.iter().filter(|r| !out.contains(r)).cloned().collect::<Vec<_>>()); }
+        if let Some(s) = page.standing.as_ref().filter(|_| page.overlays.once.is_empty()) { out.extend(s.session.iter().filter(|r| !out.contains(r)).cloned().collect::<Vec<_>>()); }
         out.truncate(super::MOST_RULES - 2);
         if page.overlays_freed() {
             out.push("+js(rh-unlock-scroll)".into());

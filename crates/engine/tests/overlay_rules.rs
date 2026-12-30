@@ -339,6 +339,9 @@ fn nothing_else_goes_by_itself() {
         ("menu", page!("menu").to_string()),
         ("application", page!("app").to_string()),
         ("cookies", plain(cookies)),
+        ("words of cookies", ask("<p>This site uses cookies.</p>")),
+        ("consent by its buttons", ask("<button>Alle akzeptieren</button>")),
+        ("yes and no", ask("<button>Accept</button><button>Decline</button>")),
         ("choice", ask("<select><option>Spain</option></select>")),
         ("code", ask("<input inputmode=numeric>")),
         ("options", ask("<div role=radio>Yes</div>")),
@@ -564,6 +567,30 @@ fn a_rule_is_offered_by_the_name_of_what_was_hidden() {
     assert_eq!(named("class='css-9d8f7 _3kqT9'"), "+js(rh-unlock-scroll)");
     let twice = plain(&format!("<p class='app-wall'>part of the page</p>{WALL}"));
     assert!(!offered(&twice.replace("id=wall", "")).contains(&".app-wall".to_string()));
+}
+
+/// A cookie notice is answered or hidden by the user, each time.
+#[test]
+fn no_rule_is_offered_for_what_has_a_word_of_consent() {
+    let with = |inside: &str| plain(&WALL.replace("<button>", &format!("{inside}<button>")));
+    let frame = "<iframe srcdoc='<p>Nous utilisons des cookies</p>' width=300 height=200></iframe>";
+    for (inside, once) in [
+        ("<p>By going on you accept our cookies.</p>", true), ("<button>Tout accepter</button>", true),
+        ("<a href='#'>Accept</a><a href='#'>Reject</a>", true), (frame, true),
+        ("", false), ("<p>Read our privacy policy.</p>", false), ("<button>Accept</button>", false), ("<button>No thanks</button>", false),
+    ] {
+        let mut e = engine();
+        let mut page = load(&mut e, &with(inside));
+        let done = e.remove_overlays(&mut page, false);
+        assert_eq!((done.hidden, done.once), (1, once), "{inside}");
+        assert_eq!(e.overlay_rules(&page).iter().any(|r| !r.starts_with("+js(")), !once, "{inside}");
+        // Nor when something else is asked about later in the same page.
+        eval(&e, &mut page, "document.body.insertAdjacentHTML('beforeend', `<div class=other-sheet style='position:fixed;inset:0;background:#fff;z-index:99'><p>Get the app</p></div>`); 0");
+        let done = e.remove_overlays(&mut page, false);
+        assert_eq!((done.hidden, done.once), (1, false), "{inside}");
+        let rules = e.overlay_rules(&page);
+        assert!(rules.contains(&".other-sheet".to_string()) && rules.iter().any(|r| r.contains("wall")) != once, "{inside}: {rules:?}");
+    }
 }
 
 #[test]
