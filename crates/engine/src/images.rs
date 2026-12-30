@@ -10,7 +10,7 @@ use rabbithole_style::ImageUrl;
 use rabbithole_css::{parse_media_query, MediaEnv};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Image, Rect};
-use rabbithole_layout::LayoutBox;
+use rabbithole_layout::{tree::FragmentKind, LayoutBox};
 use rabbithole_net::Url;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -1119,6 +1119,10 @@ pub(crate) fn mask_key(url: &str) -> String {
     format!("{}{url}", rabbithole_layout::MASK_IMAGE_KEY_PREFIX)
 }
 
+/// How far past its line an inline box is looked for: its padding is not part
+/// of the line.
+const INLINE_BAND: f32 = 200.0;
+
 fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Image>>, out: &mut Vec<(String, ImageRequest)>) {
     if out.len() >= 64 { return; }
     let mut add = |source: &ImageUrl, mask| {
@@ -1134,6 +1138,18 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
     } else if b.rect.is_empty() && b.rect.y >= view.y && b.rect.y <= view.bottom() {
         // A replaced element can be empty until its content image arrives.
         b.style.content.for_each_source(&mut |url| add(url, false));
+    }
+    // An inline box is in the lines only, and has no width while the image
+    // that is all its content is missing.
+    let near = |r: &Rect| r.y <= view.bottom() && r.bottom() >= view.y && r.x <= view.right() && r.right() >= view.x;
+    for line in b.lines.iter().filter(|line| line.rect.y <= view.bottom() + INLINE_BAND && line.rect.bottom() >= view.y - INLINE_BAND) {
+        for f in &line.fragments {
+            if let FragmentKind::InlineBox { style, .. } = &f.kind {
+                if near(&f.rect) {
+                    style_image_sources(style, &mut add);
+                }
+            }
+        }
     }
     for c in &b.children {
         collect_backgrounds(c, view, have, out);

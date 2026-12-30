@@ -278,6 +278,11 @@ impl Content {
         self.for_each_source(&mut |url| visit(url.key()));
     }
 
+    /// Whether the visual list has an image.
+    pub fn has_image(&self) -> bool {
+        matches!(self, Self::Items(items) if items.iter().any(|item| matches!(item, ContentItem::Url(_) | ContentItem::ScaledUrl(..) | ContentItem::Image(_))))
+    }
+
     /// Visit image candidates in the visual list, never the alternative.
     pub fn for_each_source(&self, visit: &mut dyn FnMut(&ImageUrl)) {
         if let Self::Items(items) = self {
