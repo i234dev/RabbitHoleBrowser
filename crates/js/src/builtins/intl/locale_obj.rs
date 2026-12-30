@@ -149,7 +149,7 @@ pub(super) fn ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         locale_id::canonicalize_id(&mut id);
     }
     let obj = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(obj, Box::new(LocaleObject { tag: locale_id::to_string(&id) }));
+    realm.set_host_data(obj, Box::new(LocaleObject { tag: locale_id::to_string(&id) }), crate::Holds::Nothing);
     Ok(Value::Object(obj))
 }
 
@@ -462,6 +462,6 @@ pub(super) fn minimize(realm: &mut Realm, this: Value, _args: &[Value]) -> JsRes
 fn new_locale(realm: &mut Realm, tag: String) -> JsResult<Value> {
     let proto = realm.intrinsics.others["Intl.Locale"];
     let obj = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(obj, Box::new(LocaleObject { tag }));
+    realm.set_host_data(obj, Box::new(LocaleObject { tag }), crate::Holds::Nothing);
     Ok(Value::Object(obj))
 }

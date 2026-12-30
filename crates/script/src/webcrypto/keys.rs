@@ -54,7 +54,7 @@ pub(super) fn material(realm: &mut Realm, value: &Value) -> JsResult<Vec<u8>> {
 
 pub(super) fn handle(realm: &mut Realm, bytes: Vec<u8>) -> Value {
     let id = realm.new_object_with_proto(None);
-    realm.set_host_data(id, Box::new(SecretBytes { bytes, extractable: false, sealed: false, algorithm: String::new(), usages: Vec::new() }));
+    realm.set_host_data(id, Box::new(SecretBytes { bytes, extractable: false, sealed: false, algorithm: String::new(), usages: Vec::new() }), rabbithole_js::Holds::Nothing);
     Value::Object(id)
 }
 
@@ -217,7 +217,7 @@ fn state(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let usages = strings(realm, arg(args, 1))?;
     let algorithm = arg_str(realm, args, 2)?;
     let id = realm.new_object_with_proto(None);
-    realm.set_host_data(id, Box::new(KeyState { extractable, usages, algorithm }));
+    realm.set_host_data(id, Box::new(KeyState { extractable, usages, algorithm }), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(id))
 }
 

@@ -765,3 +765,26 @@ fn adopted_custom_element_keeps_its_registered_callback_after_frame_removal() {
     "#);
     assert_eq!(result, "true,data-value:null:changed");
 }
+
+/// `childNodes` of a node of another frame, read again after that frame's
+/// first document went with its realm.
+#[test]
+fn child_nodes_of_a_frame_that_was_loaded_again() {
+    let mut e = engine();
+    let mut page = load(&mut e, "<iframe id=b srcdoc='<p>1</p><p>2</p>'></iframe><iframe id=c srcdoc='<p>c</p>'></iframe>");
+    settle(&e, &mut page);
+    eval(&e, &mut page, "var c = document.getElementById('c').contentWindow, b = document.getElementById('b'); c.eval(\"var read = n => Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get.call(n)\"); 0");
+    for round in 0..4 {
+        let names = "[...c.read(b.contentDocument.body)].map(n => n.localName + n.textContent).join()";
+        assert_eq!(eval(&e, &mut page, names), if round == 0 { "p1,p2".to_string() } else { format!("b{round}") });
+        eval(&e, &mut page, &format!("b.srcdoc = '<b>{}</b>'; 0", round + 1));
+        settle(&e, &mut page);
+        for _ in 0..3 {
+            page.collect_garbage();
+            let _ = e.tick(&mut page);
+        }
+        assert_eq!(eval(&e, &mut page, "globalThis.lists = Array.from({ length: 3000 }, (_, i) => [i, i, i]); lists.length"), "3000");
+        assert_eq!(eval(&e, &mut page, names), format!("b{}", round + 1));
+        assert_eq!(eval(&e, &mut page, "lists.every((l, i) => l.length === 3 && l[0] === i)"), "true", "a list of the page was written over");
+    }
+}

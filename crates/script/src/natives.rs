@@ -483,7 +483,7 @@ fn editing_document_identity(realm: &mut Realm, _this: Value, args: &[Value]) ->
     }
     let identity = with_doc(node.doc, |doc| doc.live_point_identity());
     let token = realm.new_object();
-    realm.set_host_data(token, Box::new(identity));
+    realm.set_host_data(token, Box::new(identity), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(token))
 }
 

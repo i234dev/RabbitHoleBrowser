@@ -228,7 +228,7 @@ pub(crate) fn cache_bridge_object(realm: &mut Realm, cache: &BridgeObjectCache, 
     cache.borrow_mut().insert(id, CachedBridgeObject {
         object, target, marker, lifetime: Rc::downgrade(&lifetime), live_root: None,
     });
-    realm.set_host_data(marker, Box::new(lifetime));
+    realm.set_host_data(marker, Box::new(lifetime), rabbithole_js::Holds::Nothing);
     realm.define_property(target, key, Value::Object(marker), 0);
 }
 
@@ -450,7 +450,7 @@ fn watch_proxy_document(realm: &mut Realm, frame: u64) -> Value {
     } else {
         None
     };
-    realm.set_host_data(object, Box::new(FrameProxyDocumentToken { binding, shared }));
+    realm.set_host_data(object, Box::new(FrameProxyDocumentToken { binding, shared }), rabbithole_js::Holds::Kept);
     Value::Object(object)
 }
 

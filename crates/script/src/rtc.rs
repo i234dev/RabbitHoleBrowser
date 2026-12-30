@@ -38,7 +38,7 @@ fn certificate(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let expiry = Value::Number(cert.expires_ms as f64);
     let fingerprint = Value::str(&cert.fingerprint);
     let handle = realm.new_object();
-    realm.set_host_data(handle, Box::new(cert));
+    realm.set_host_data(handle, Box::new(cert), rabbithole_js::Holds::Nothing);
     Ok(realm.new_array_value(vec![Value::Object(handle), expiry, fingerprint]))
 }
 
@@ -60,7 +60,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         peer.set_destination_filter(move |to| access.check_datagram(to));
     }
     let id = realm.new_object();
-    realm.set_host_data(id, Box::new(Some(peer)));
+    realm.set_host_data(id, Box::new(Some(peer)), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(id))
 }
 

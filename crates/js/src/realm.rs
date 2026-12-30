@@ -608,6 +608,9 @@ pub struct Realm {
     /// with [`request_post_native`] (custom element reactions of DOM
     /// methods: `[CEReactions]`).
     pub post_native: Option<fn(&mut Realm)>,
+    /// The same, before it, for what is asked for often ([`request_follow_native`]):
+    /// objects of the host that show what the function changed.
+    pub follow_native: Option<fn(&mut Realm)>,
     /// Host cleanup that runs after a complete microtask checkpoint.
     pub after_job_checkpoint: Option<fn(&mut Realm)>,
     /// Run after the running realm changed (see [`Realm::switch_realm`]):
@@ -863,18 +866,43 @@ impl StopSignal {
 }
 
 rabbithole_tls::thread_local! {
-    static POST_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static POST_NATIVE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Ask for [`Realm::post_native`] to run when the native function now
 /// running returns.
 pub fn request_post_native() {
-    POST_NATIVE.with(|p| p.set(true));
+    POST_NATIVE.with(|p| p.set(p.get() | POST_NATIVE_ALL));
 }
 
+/// Ask for [`Realm::follow_native`] in the same way.
+pub fn request_follow_native() {
+    POST_NATIVE.with(|p| p.set(p.get() | POST_NATIVE_FOLLOW));
+}
+
+const POST_NATIVE_ALL: u8 = 1;
+const POST_NATIVE_FOLLOW: u8 = 2;
+
 #[inline]
-pub(crate) fn take_post_native() -> bool {
-    POST_NATIVE.with(|p| p.replace(false))
+pub(crate) fn take_post_native() -> u8 {
+    POST_NATIVE.with(|p| p.replace(0))
+}
+
+impl Realm {
+    /// What was asked for while the native function that just returned ran.
+    #[inline(never)]
+    pub(crate) fn run_post_native(&mut self, asked: u8) {
+        if asked & POST_NATIVE_FOLLOW != 0 {
+            if let Some(h) = self.follow_native { h(self); }
+        }
+        if asked & POST_NATIVE_ALL != 0 {
+            if let Some(h) = self.post_native { h(self); }
+            if StopSignal::due_here() {
+                self.tick = 1;
+                self.entry_ticks = 1;
+            }
+        }
+    }
 }
 
 /// How much the calling thread gives way to others, for work that takes every
@@ -1065,6 +1093,7 @@ impl Realm {
             regexp_pristine: None,
             regexp_last: None,
             post_native: None,
+            follow_native: None,
             after_job_checkpoint: None,
             on_realm_switch: None,
             foreign_native: None,
@@ -1312,24 +1341,18 @@ impl Realm {
         self.define_property(g, name, value, HIDDEN);
     }
 
-    pub fn set_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
-        self.obj_mut(obj).kind = ObjectKind::Host(data);
+    /// Host data for `obj`; `holds` says what it refers to.
+    pub fn set_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>, holds: Holds) {
+        let o = self.obj_mut(obj);
+        o.kind = ObjectKind::Host(data);
+        o.props.set_traced_host(matches!(holds, Holds::Objects | Holds::NodeAndObjects));
     }
 
     /// Host data for an object with an indexed getter: array-index keys are
     /// answered by the installed [`crate::heap::IndexedHostHook`].
-    pub fn set_indexed_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
-        let o = self.obj_mut(obj);
-        o.kind = ObjectKind::Host(data);
-        o.set_indexed(true);
-    }
-
-    /// Host data that refers to other objects: the installed
-    /// [`crate::heap::HostTraceHook`] names them to the collector.
-    pub fn set_traced_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
-        let o = self.obj_mut(obj);
-        o.kind = ObjectKind::Host(data);
-        o.props.set_traced_host();
+    pub fn set_indexed_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>, holds: Holds) {
+        self.set_host_data(obj, data, holds);
+        self.obj_mut(obj).set_indexed(true);
     }
 
     /// The host keeps something under the number of `obj` that must go with
@@ -1402,7 +1425,7 @@ impl Realm {
 
     /// Give `obj` its slot, holding `data` for as long as `obj` lives. An
     /// object is given one only once: None, and `data` is dropped, when it
-    /// has a slot already.
+    /// has a slot already. The data may not refer to objects.
     pub fn set_slot(&mut self, obj: ObjectId, data: Box<dyn Any>) -> Option<ObjectId> {
         if self.slot(obj).is_some() {
             return None;
@@ -1415,7 +1438,7 @@ impl Realm {
             }
         };
         let holder = self.new_object_with_proto(None);
-        self.set_host_data(holder, data);
+        self.set_host_data(holder, data, Holds::Nothing);
         self.obj_mut(obj).props.insert(PropertyKey::Symbol(key), Property::data(Value::Object(holder), 0));
         Some(holder)
     }

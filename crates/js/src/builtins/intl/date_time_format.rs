@@ -1596,7 +1596,7 @@ pub(super) fn ctor(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     let proto = realm.proto_from_new_target_checked(default)?;
     let dtf = create(realm, arg(args, 0), arg(args, 1), Required::Any, Defaults::Date)?;
     let id = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(id, Box::new(dtf));
+    realm.set_host_data(id, Box::new(dtf), crate::Holds::Nothing);
     if nt.is_undefined() && this.is_object() {
         let c = realm.intrinsics.others["%Intl.DateTimeFormat%"];
         if realm.ordinary_has_instance(Value::Object(c), this.clone())? {

@@ -33,7 +33,7 @@ pub(super) fn ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     let language_display = get_string_option(realm, opts, "languageDisplay", &["dialect", "standard"], Some("dialect"))?.unwrap();
     let o = DisplayNamesOptions { locale, style, language_display: (kind == "language").then_some(language_display), kind, fallback };
     let obj = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(obj, Box::new(o));
+    realm.set_host_data(obj, Box::new(o), crate::Holds::Nothing);
     Ok(Value::Object(obj))
 }
 

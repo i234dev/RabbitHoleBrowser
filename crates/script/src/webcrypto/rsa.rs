@@ -64,6 +64,7 @@ fn import(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             extractable,
             binding: None,
         }),
+        rabbithole_js::Holds::Nothing,
     );
     Ok(Value::Object(id))
 }
@@ -396,6 +397,7 @@ fn generate(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             result,
             extractable,
         }),
+        rabbithole_js::Holds::Nothing,
     );
     Ok(Value::Object(id))
 }
@@ -426,6 +428,7 @@ fn generated(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             extractable,
             binding: None,
         }),
+        rabbithole_js::Holds::Nothing,
     );
     Ok(Value::Object(id))
 }

@@ -6080,7 +6080,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     // this engine does not style, which reads as the element itself. An
     // invalid `::highlight()` name is ill-formed as well.
     let empty = pseudo_invalid && (ill_formed_pseudo(&lower) || lower.starts_with("::highlight(") || lower.starts_with("::scroll-button("));
-    realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid, empty }));
+    realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid, empty }), rabbithole_js::Holds::Node);
     // Every computed style shares one handler object.
     let cache = crate::agent::shared_private_symbol(realm, "getComputedStyle.handler");
     let global = realm.global();

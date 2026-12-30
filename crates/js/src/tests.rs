@@ -823,7 +823,7 @@ fn host_embedding() {
     // Host object with data + accessor
     struct Counter(i32);
     let o = realm.new_object();
-    realm.set_host_data(o, Box::new(Counter(41)));
+    realm.set_host_data(o, Box::new(Counter(41)), crate::Holds::Nothing);
     fn get_count(realm: &mut Realm, this: Value, _args: &[Value]) -> Result<Value, Value> {
         let id = this.as_object().unwrap();
         let c = realm.host_data::<Counter>(id).map(|c| c.0).unwrap_or(0);

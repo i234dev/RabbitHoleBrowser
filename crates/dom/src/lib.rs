@@ -6,8 +6,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use child_lists::ChildChange;
+
 mod adoption;
 mod browser_mark;
+pub mod child_lists;
 pub mod input_value;
 mod details;
 mod form;
@@ -374,6 +377,7 @@ pub struct Document {
     live_point_identity: Option<DocumentIdentity>,
     history: history::History,
     pub nodes: Vec<Node>,
+    child_lists: child_lists::ChildLists,
     stable_nodes: stable_node::StableNodes,
     /// Incremented on every mutation made through the `Document` API.
     epoch: u64,
@@ -619,6 +623,7 @@ impl Document {
             }],
             epoch: 0,
             sheet_gen: next_sheet_gen(),
+            child_lists: Default::default(),
             stable_nodes: Default::default(),
             tracking: false,
             log: MutationLog::default(),
@@ -1124,6 +1129,7 @@ impl Document {
         }
         self.nodes[parent].last_child = Some(child);
         if self.history.pending.is_some() { self.history_child(parent, child, last, None, true); }
+        self.note_child_change(parent, ChildChange::Added { child, prev: last });
         self.record(Mutation::Children { parent, child });
         if matches!(self.autofocus, DocumentAutofocus::Candidates(_)) {
             self.queue_autofocus_insertions(child);
@@ -1518,6 +1524,7 @@ impl Document {
         c.prev_sibling = None;
         c.next_sibling = None;
         if self.history.pending.is_some() { self.history_child(parent, child, prev, next, false); }
+        self.note_child_change(parent, ChildChange::Removed { prev });
         self.record(Mutation::Children { parent, child });
         if let Some(select) = select {
             self.normalize_select(select);
@@ -1563,6 +1570,7 @@ impl Document {
                     None => self.nodes[parent].first_child = Some(child),
                 }
                 if self.history.pending.is_some() { self.history_child(parent, child, prev, Some(r), true); }
+                self.note_child_change(parent, ChildChange::Added { child, prev });
                 self.record(Mutation::Children { parent, child });
                 self.select_options_inserted(parent, child);
                 self.details_inserted(child);

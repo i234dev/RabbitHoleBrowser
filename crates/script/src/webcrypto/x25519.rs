@@ -35,7 +35,7 @@ fn key(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     }
     let extractable = realm.to_boolean(&arg(args, 2));
     let id = realm.new_object();
-    realm.set_host_data(id, Box::new(Key { secret, public, extractable }));
+    realm.set_host_data(id, Box::new(Key { secret, public, extractable }), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(id))
 }
 

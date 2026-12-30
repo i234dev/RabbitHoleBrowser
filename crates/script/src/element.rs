@@ -135,7 +135,7 @@ fn set_attribute_inner(realm: &mut Realm, n: NodeRef, name: &str, value: Option<
     if let Some(ty) = name.strip_prefix("on") {
         // A new content attribute value replaces the compiled (or
         // deactivated) handler.
-        state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
+        crate::host::set_inline_handler(realm, n, ty, None);
         if value.is_some() && n.doc == 0 && with_doc(0, |doc| doc.is_connected(n.node)) {
             // Content Security Policy checks (and reports) the handler of a
             // connected element as it is set; others when first used.
@@ -722,7 +722,7 @@ pub(crate) fn token_list(realm: &mut Realm, wrapper: ObjectId, n: NodeRef, attr:
     let o = realm.new_object_with_proto(Some(p));
     // DOMTokenList supports indexed properties: `list[i]` is the i-th
     // token of the current attribute value (read-only, live).
-    realm.set_indexed_host_data(o, Box::new(TokenList { attribute: TokenListRef { node: n, attr }, cache: RefCell::new(None) }));
+    realm.set_indexed_host_data(o, Box::new(TokenList { attribute: TokenListRef { node: n, attr }, cache: RefCell::new(None) }), rabbithole_js::Holds::Node);
     hold_frame_roots(realm, n.doc, o);
     realm.set_class_name(o, "DOMTokenList");
     set_hidden(realm, wrapper, &key, Value::Object(o));
@@ -3403,6 +3403,7 @@ pub(crate) fn queue_selectedcontent_update(realm: &mut Realm, select: NodeRef) {
     if !state().borrow_mut().pending_selectedcontent_updates.insert(object) {
         return;
     }
+    realm.set_host_keyed(object);
     let _root = realm.root(wrapper.clone());
     let job = realm.new_native_function("", 1, run_selectedcontent_update);
     realm.enqueue_callback(Value::Object(job), Value::Undefined, vec![wrapper]);
@@ -5073,6 +5074,8 @@ fn queue_element_toggle(realm: &mut Realm, node: NodeRef, old: &'static str, new
     let source = source.map(|source| wrap(realm, source)).unwrap_or(Value::Null);
     let toggle = realm.new_native_function("toggleElementEvent", 4, fire_element_toggle);
     let timer = crate::window::add_timer(realm, Value::Object(toggle), 0.0, vec![wrapper, Value::str(old), Value::str(new), source], false);
+    // (The timer keeps the wrapper, but a page can clear it by its number.)
+    realm.set_host_keyed(object);
     host.borrow_mut().element_toggle_tasks.insert(object, (timer, old));
 }
 

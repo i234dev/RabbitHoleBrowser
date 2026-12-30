@@ -64,7 +64,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let extractable = realm.to_boolean(&arg(args, 3));
     let signing = realm.to_boolean(&arg(args, 4));
     let id = realm.new_object();
-    realm.set_host_data(id, Box::new(Key { private, extractable, signing, binding: None }));
+    realm.set_host_data(id, Box::new(Key { private, extractable, signing, binding: None }), rabbithole_js::Holds::Nothing);
     Ok(Value::Object(id))
 }
 

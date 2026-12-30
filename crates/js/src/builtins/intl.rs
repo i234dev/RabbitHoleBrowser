@@ -710,7 +710,7 @@ fn new_intl_object<T: 'static>(realm: &mut Realm, proto_key: &str, data: T) -> J
     let default = realm.intrinsics.others[proto_key];
     let proto = realm.proto_from_new_target_checked(default)?;
     let id = realm.new_object_with_proto(Some(proto));
-    realm.set_host_data(id, Box::new(data));
+    realm.set_host_data(id, Box::new(data), crate::Holds::Nothing);
     Ok(id)
 }
 

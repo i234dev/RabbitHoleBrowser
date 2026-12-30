@@ -145,7 +145,7 @@ fn range_data(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
 pub(crate) fn new_range(realm: &mut Realm, doc: u32) -> JsResult<Value> {
     let p = proto("Range");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(RangeData { doc, start: None, end: None }));
+    realm.set_host_data(o, Box::new(RangeData { doc, start: None, end: None }), rabbithole_js::Holds::Node);
     realm.set_class_name(o, "Range");
     Ok(Value::Object(o))
 }
@@ -420,7 +420,7 @@ fn range_insert_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 
 // ------------------------------------------------------- TreeWalker/Iterator
 
-struct WalkerData {
+pub(crate) struct WalkerData {
     doc: u32,
     root: NodeId,
     /// TreeWalker: currentNode. NodeIterator: the reference node.
@@ -429,6 +429,12 @@ struct WalkerData {
     filter: Value,
     /// NodeIterator "pointer before reference" flag.
     before: bool,
+}
+
+impl WalkerData {
+    pub(crate) fn trace(&self, visit: &mut dyn FnMut(ObjectId)) {
+        if let Some(id) = self.filter.as_object() { visit(id); }
+    }
 }
 
 fn walker_data(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
@@ -447,10 +453,9 @@ pub(crate) fn new_tree_walker(realm: &mut Realm, args: &[Value], iterator: bool)
         Some(v) => realm.to_number(v.to_value())? as u32,
     };
     let filter = arg(args, 2);
-    root_value(realm, &filter);
     let p = proto(if iterator { "NodeIterator" } else { "TreeWalker" });
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(WalkerData { doc: root.doc, root: root.node, current: root.node, what, filter, before: true }));
+    realm.set_host_data(o, Box::new(WalkerData { doc: root.doc, root: root.node, current: root.node, what, filter, before: true }), rabbithole_js::Holds::NodeAndObjects);
     let rv = wrap(realm, root);
     realm.define_property(o, "root", rv, ACC);
     realm.define_property(o, "whatToShow", Value::Number(what as f64), ACC);
@@ -859,7 +864,7 @@ fn run_abort_steps(realm: &mut Realm, sig: ObjectId) {
             let capture = realm.get_str(r, "capture").map(|c| realm.to_boolean(&c)).unwrap_or(false);
             let keys: Vec<TargetKey> = state().borrow().listeners.keys().copied().collect();
             for k in keys {
-                crate::events::remove_listener(realm, k, &ty, &cb, capture);
+                crate::events::remove_listener(realm, k, &ty, &cb, capture, None);
             }
         }
     }

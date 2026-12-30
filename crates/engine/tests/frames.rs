@@ -1856,6 +1856,66 @@ fn unreferenced_bridged_frame_wrappers_and_listener_cycles_are_collected() {
     assert!(host.realm().heap.try_get(probe).is_none());
 }
 
+/// A signal ends the listener of a node whose frame, document and wrapper are gone.
+#[test]
+fn bridged_listeners_end_after_their_frame_is_gone() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(&mut e, r#"<iframe srcdoc="<p>probe</p>"></iframe>"#);
+    eval(&e, &mut page, r#"
+        var ended = [], control = new AbortController();
+        control.signal.addEventListener('abort', () => ended.push('signal'));
+        (() => {
+            const frame = document.querySelector('iframe');
+            for (const node of [frame.contentDocument.body, frame.contentDocument.querySelector('p')])
+                node.addEventListener('probe', () => ended.push('probe'), { signal: control.signal });
+            frame.remove();
+        })();
+        document.body.addEventListener('probe', () => ended.push('own'), { signal: control.signal });
+        void 0
+    "#);
+    settle(&e, &mut page);
+    for _ in 0..3 { page.script.host.as_mut().unwrap().gc(); }
+    assert_eq!(eval(&e, &mut page, "Array.from({ length: 5000 }, () => ({})); control.abort(); document.body.dispatchEvent(new Event('probe')); ended.join()"), "signal");
+}
+
+/// The functions that listen on a node go with it to a bridged document and
+/// back, once each: what `removeEventListener` ends is let go.
+#[test]
+fn bridged_listeners_come_back_with_their_node_once() {
+    use rabbithole_script::js::Value;
+
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(&mut e, r#"<iframe srcdoc="<p>probe</p>"></iframe><div></div>"#);
+    eval(&e, &mut page, r#"
+        var heard = 0, inner = document.querySelector('iframe').contentDocument, node = document.querySelector('div');
+        var ends = () => { heard++; }, stays = () => { heard += 10; };
+        node.addEventListener('probe', ends);
+        node.addEventListener('probe', stays);
+        void 0
+    "#);
+    let object = |page: &mut Page, name: &str| {
+        let realm = page.script.host.as_mut().unwrap().realm();
+        realm.get_str(Value::Object(realm.global()), name).unwrap().as_object().unwrap()
+    };
+    let (ends, stays) = (object(&mut page, "ends"), object(&mut page, "stays"));
+    for round in 1..=3 {
+        for to in ["inner", "document"] {
+            eval(&e, &mut page, &format!("{to}.body.append({to}.adoptNode(node)); void 0"));
+            page.script.host.as_mut().unwrap().gc();
+        }
+        assert_eq!(eval(&e, &mut page, "node.dispatchEvent(new Event('probe')); heard"), (round * 11).to_string());
+    }
+    eval(&e, &mut page, "node.removeEventListener('probe', ends); ends = stays = null; void 0");
+    let host = page.script.host.as_mut().unwrap();
+    host.gc();
+    host.gc();
+    assert!(host.realm().heap.try_get(ends).is_none(), "a copy of the listener that ended is still kept");
+    assert!(host.realm().heap.try_get(stays).is_some());
+    assert_eq!(eval(&e, &mut page, "node.dispatchEvent(new Event('probe')); heard"), "43");
+}
+
 #[test]
 fn window_proxies_expose_builtins_and_named_frames() {
     let mut e = engine();

@@ -379,7 +379,7 @@ pub(super) fn segments(realm: &mut Realm, v: &Value, m: &Value) -> JsResult<Vec<
 /// `canvasPath([path])`: a new path, or a copy of one.
 fn new_path(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let obj: ObjectId = realm.new_object_with_proto(None);
-    realm.set_host_data(obj, Box::new(Path::default()));
+    realm.set_host_data(obj, Box::new(Path::default()), rabbithole_js::Holds::Nothing);
     let path = Value::Object(obj);
     let given = arg(args, 0);
     if let Some(len) = path_mut(realm, &given).map(|from| from.ops.len()) {
