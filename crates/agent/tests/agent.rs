@@ -823,7 +823,7 @@ fn read_dispatch_preserves_link_defaults_and_passes_plain_text_and_citation_opti
     ok(&mut a, "open", json!({"url":srv.url("/")}));
     let default = ok(&mut a, "read", json!({}));
     assert!(default.contains("[guide](@e") && default.contains("[other page](@e"), "{default}");
-    assert!(!default.contains("[1]") && !default.contains(" ,"), "{default}");
+    assert!(!default.contains("[1]") && default.contains(") , area m2. ["), "{default}");
     let plain = ok(&mut a, "read", json!({"links":false}));
     assert!(plain.contains("guide") && plain.contains("other page") && !plain.contains("@e") && !plain.contains("[1]"), "{plain}");
     let cited = ok(&mut a, "read", json!({"links":false,"cites":true}));
@@ -868,7 +868,7 @@ fn article_reading_contract_is_compact_through_tool_dispatch_and_keeps_offsets_a
     assert!(summary.contains("[nav ×5] @e") && summary.contains("h2 \"Late One\"") && summary.contains("h2 \"Late Two\"") && summary.contains("+2 formularios sin campos de texto"), "{summary}");
     let plain = ok(&mut a, "read", json!({"links":false}));
     assert!(plain.chars().count() < 800 && !plain.contains("@e"), "{} chars: {plain}", plain.chars().count());
-    assert!(plain.contains("⟦page ") && plain.contains("⟦/page ") && plain.contains("December 1989,"), "{plain}");
+    assert!(plain.contains("⟦page ") && plain.contains("⟦/page ") && plain.contains("December 1989 ,"), "{plain}");
     let offset = ok(&mut a, "read", json!({"links":false,"offset":10}));
     assert_eq!(body(&offset), body(&plain).chars().skip(10).collect::<String>());
     assert!(body(&plain).chars().count() > 400, "fixture must exercise continuation: {plain}");

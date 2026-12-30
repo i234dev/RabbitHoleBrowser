@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use rabbithole_engine::dom::{Document, NodeId};
-use rabbithole_engine::style::Visibility;
+use rabbithole_engine::style::{Display, Length, Visibility};
 use rabbithole_engine::Page;
 
 use crate::ax::{clip_text, GeoMap};
@@ -47,7 +47,7 @@ fn subtree_visible(page: &Page, n: NodeId) -> bool {
         return false;
     }
     let Some(st) = page.styles.get(n) else { return false };
-    if st.display == rabbithole_engine::style::Display::None {
+    if st.display == Display::None {
         return false;
     }
     if st.opacity < 0.05 {
@@ -271,43 +271,59 @@ struct Md<'a> {
     out: String,
 }
 
+/// A boundary the reader adds where boxes are apart on screen but the source
+/// has no space (a noncharacter, dropped from page text). [`clean_inline`]
+/// turns it into a space, except before closing punctuation.
+const SOFT: char = '\u{FDD0}';
+const SOFT_STR: &str = "\u{FDD0}";
+
 fn esc_md(s: &str) -> String {
-    s.replace(['⟦', '⟧'], "|")
+    s.replace(['⟦', '⟧'], "|").replace(SOFT, "")
 }
 
-// Normalize prose only: code spans are opaque to whitespace/punctuation cleanup.
+/// One text node of prose: each run of whitespace is one space, and the edges
+/// stay, because they belong to the text (`reading! ... When`).
+fn prose(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if !ch.is_whitespace() { out.push(ch); }
+        else if !out.ends_with(' ') { out.push(' '); }
+    }
+    esc_md(&out)
+}
+
+/// Normalize prose only: code spans are opaque to whitespace cleanup. A space
+/// of the source is kept wherever it is; only a [`SOFT`] boundary gives way to
+/// closing punctuation.
 fn clean_inline(input: &str) -> String {
     let mut out = String::new();
-    let mut pending = false;
+    // Whitespace of the source, or only a boundary of ours, before the next character.
+    let mut space = false;
+    let mut soft = false;
     let mut pos = 0;
     while pos < input.len() {
         let rest = &input[pos..];
         if rest.starts_with('`') {
             let count = rest.bytes().take_while(|&b| b == b'`').count();
             let delimiter = "`".repeat(count);
-            if let Some(end) = rest[count..].find(&delimiter) {
-                if pending && !out.is_empty() { out.push(' '); }
-                let length = count + end + count;
-                out.push_str(&rest[..length]);
-                pos += length;
-                pending = false;
-                continue;
-            }
+            if (space || soft) && !out.is_empty() { out.push(' '); }
+            (space, soft) = (false, false);
             // Consume an unmatched run together (a long literal run must not
             // rescan its remaining suffix once per backtick).
-            if pending && !out.is_empty() { out.push(' '); }
-            out.push_str(&delimiter);
-            pos += count;
-            pending = false;
+            let length = rest[count..].find(&delimiter).map_or(count, |end| count + end + count);
+            out.push_str(&rest[..length]);
+            pos += length;
             continue;
         }
         let ch = rest.chars().next().unwrap();
         pos += ch.len_utf8();
-        if ch.is_whitespace() { pending = !out.is_empty(); }
+        if ch == SOFT { soft = true; }
+        else if ch.is_whitespace() { space = true; }
         else {
-            if pending && !matches!(ch, ',' | '.' | ';' | ':' | ')') { out.push(' '); }
+            let apart = space || soft && !matches!(ch, ',' | '.' | ';' | ':' | ')');
+            if apart && !out.is_empty() { out.push(' '); }
             out.push(ch);
-            pending = false;
+            (space, soft) = (false, false);
         }
     }
     out
@@ -370,7 +386,7 @@ fn clean_blocks(input: &str) -> String {
             fence = Some(ticks);
             blank = false;
             lines.push(line.to_string());
-        } else if line.trim().is_empty() {
+        } else if line.chars().all(|ch| ch.is_whitespace() || ch == SOFT) {
             if !blank { lines.push(String::new()); }
             blank = true;
         } else {
@@ -391,7 +407,7 @@ fn clean_blocks(input: &str) -> String {
 
 impl Md<'_> {
     fn block_sep(&mut self) {
-        let t = self.out.trim_end_matches(' ');
+        let t = self.out.trim_end_matches([' ', SOFT]);
         let len = t.len();
         self.out.truncate(len);
         if self.out.is_empty() || self.out.ends_with("\n\n") {
@@ -414,66 +430,49 @@ impl Md<'_> {
         let doc = &self.page.doc;
         for c in doc.flat_children(n) {
             if let Some(t) = doc.text(c) {
-                s.push_str(&esc_md(t));
+                s.push_str(&if self.links { prose(t) } else { esc_md(t) });
                 continue;
             }
             let Some(el) = doc.element(c) else { continue };
             if !visible(self.page, self.geo, c) || matches!(el.tag.as_str(), "script" | "style" | "noscript" | "template" | "button" | "svg") {
                 continue;
             }
-            if el.tag == "a" && el.attr("href").is_some() && self.omit_citation(c) { continue; }
-            let structural = !self.links && self.block_element(c);
-            if structural { s.push(' '); }
-            match el.tag.as_str() {
-                "a" if el.attr("href").is_some() => {
-                    if self.omit_citation(c) { continue; }
-                    if self.links {
-                        let text = self.inline(c);
-                        if text.is_empty() { continue; }
-                        let r = self.refs.assign(self.frame, c, "link", &text);
-                        s.push_str(&format!(" [{text}](@e{r}) "));
-                    } else {
-                        // Keep the source edges until the containing prose is
-                        // normalized, including whitespace-only anchors.
-                        self.inline_into(c, s);
-                    }
-                }
-                "strong" | "b" => self.marked_inline(c, "**", s),
-                "em" | "i" => self.marked_inline(c, "*", s),
-                "code" | "kbd" | "samp" => {
-                    let t = doc.text_content(c);
-                    if self.links { s.push(' '); }
-                    s.push_str(&inline_code(&t));
-                    if self.links { s.push(' '); }
-                }
-                "br" => s.push('\n'),
-                "img" => {
-                    if let Some(alt) = el.attr("alt").filter(|a| !a.trim().is_empty()) {
-                        s.push_str(&format!(" ![{}] ", esc_md(alt.trim())));
-                    }
-                }
-                "sup" | "sub" => {
-                    if self.links { s.push_str(&self.inline(c)); }
-                    else { self.inline_into(c, s); }
-                }
-                _ => {
-                    if self.links { s.push(' '); }
-                    self.inline_into(c, s);
-                    if self.links { s.push(' '); }
-                }
-            }
-            if structural { s.push(' '); }
+            self.inline_one(c, s);
         }
+    }
+
+    /// `**bold**`, `*em*`, `[link](@e1)`: the spaces at the edges of the
+    /// element stay outside its marks.
+    fn wrap(raw: &str, text: &str, open: &str, close: &str, out: &mut String) {
+        let edge = |run: &str| if run.contains(char::is_whitespace) { " " } else if run.is_empty() { "" } else { SOFT_STR };
+        let blank = |ch: char| ch.is_whitespace() || ch == SOFT;
+        let inner = raw.trim_start_matches(blank);
+        out.push_str(edge(&raw[..raw.len() - inner.len()]));
+        if text.is_empty() { return; }
+        out.push_str(open); out.push_str(text); out.push_str(close);
+        out.push_str(edge(&inner[inner.trim_end_matches(blank).len()..]));
     }
 
     fn marked_inline(&mut self, node: NodeId, marker: &str, out: &mut String) {
         let mut raw = String::new();
         self.inline_into(node, &mut raw);
-        let text = clean_inline(&raw);
-        if text.is_empty() { if !self.links { out.push_str(&raw); } return; }
-        if self.links || raw.chars().next().is_some_and(char::is_whitespace) { out.push(' '); }
-        out.push_str(marker); out.push_str(&text); out.push_str(marker);
-        if self.links || raw.chars().next_back().is_some_and(char::is_whitespace) { out.push(' '); }
+        Self::wrap(&raw, &clean_inline(&raw), marker, marker, out);
+    }
+
+    /// Is an inline element drawn apart from what is before / after it, so
+    /// that "A" and "B" with no space in the source do not read as "AB"?
+    fn apart(&self, n: NodeId) -> (bool, bool) {
+        if self.block_element(n) { return (true, true); }
+        // Plain text is exactly the text of the source.
+        if !self.links { return (false, false); }
+        let Some(style) = self.page.styles.get(n) else { return (false, false) };
+        if style.display.is_atomic_inline() { return (true, true); }
+        let parent = self.page.doc.parent(n).and_then(|p| self.page.styles.get(p));
+        if parent.is_some_and(|p| matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)) {
+            return (true, true);
+        }
+        let gap = |lengths: [Length; 2]| lengths.iter().map(|l| if let Length::Px(px) = l { *px } else { 0.0 }).sum::<f32>() >= 3.0;
+        (gap([style.margin.left, style.padding.left]), gap([style.margin.right, style.padding.right]))
     }
 
     fn omit_citation(&self, n: NodeId) -> bool {
@@ -506,11 +505,10 @@ impl Md<'_> {
             if let Some(t) = doc.text(c) {
                 if self.omit_root_text == Some(n) { continue; }
                 if !self.links { self.out.push_str(&esc_md(t)); continue; }
-                let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !t.is_empty() {
-                    self.out.push_str(&esc_md(&t));
-                    self.out.push(' ');
-                }
+                let t = prose(t);
+                // A line does not start with a space: it would be indentation.
+                let line_start = self.out.is_empty() || self.out.ends_with('\n');
+                self.out.push_str(if line_start { t.trim_start() } else { &t });
                 continue;
             }
             let Some(el) = doc.element(c) else { continue };
@@ -557,11 +555,7 @@ impl Md<'_> {
                                 if let Some(t) = doc.text(cc) {
                                     head.push_str(&esc_md(t));
                                 } else if doc.element(cc).is_some() && visible(self.page, self.geo, cc) {
-                                    // Blocks separate prose even when inline links do not.
-                                    let separate = self.links || self.block_element(cc);
-                                    if separate { head.push(' '); }
                                     self.inline_one(cc, &mut head);
-                                    if separate { head.push(' '); }
                                 }
                             }
                             let head = clean_inline(&head);
@@ -646,21 +640,18 @@ impl Md<'_> {
                     }
                 }
                 "a" | "strong" | "b" | "em" | "i" | "code" | "span" | "small" | "time" | "abbr" | "mark" | "label" | "cite" | "q" | "sup" | "sub" | "br" => {
-                    let mut s = String::new();
-                    // Reuse the inline converter on a one-element slice.
-                    let wrapper = c;
-                    let tmp = {
-                        let mut t = String::new();
-                        self.inline_one(wrapper, &mut t);
-                        t
-                    };
-                    s.push_str(&tmp);
-                    if self.links { self.out.push_str(s.trim()); self.out.push(' '); }
-                    else { self.out.push_str(&s); }
+                    // Into the text already there: whether a boundary is
+                    // needed can depend on it.
+                    let mut line = std::mem::take(&mut self.out);
+                    let line_start = line.is_empty() || line.ends_with('\n');
+                    let from = line.len();
+                    self.inline_one(c, &mut line);
+                    if self.links && line_start && line[from..].starts_with(' ') { line.remove(from); }
+                    self.out = line;
                 }
                 _ => {
                     // Generic containers: recurse, separating blocks.
-                    let block_like = self.page.styles.get(c).map(|st| !matches!(st.display, rabbithole_engine::style::Display::Inline)).unwrap_or(true);
+                    let block_like = self.page.styles.get(c).map(|st| !matches!(st.display, Display::Inline)).unwrap_or(true);
                     if block_like {
                         self.block_sep();
                     }
@@ -693,32 +684,34 @@ impl Md<'_> {
     /// Inline conversion of a single element (including itself).
     fn inline_one(&mut self, n: NodeId, s: &mut String) {
         let doc = &self.page.doc;
-        let Some(parent) = doc.parent(n) else { return };
-        // Convert just this child: temporarily walk parent's children but
-        // only emit `n`.
-        let _ = parent;
         let Some(el) = doc.element(n) else { return };
-        if el.tag == "a" && el.attr("href").is_some() && self.omit_citation(n) { return; }
-        let structural = !self.links && self.block_element(n);
-        if structural { s.push(' '); }
+        let link = el.tag == "a" && el.attr("href").is_some();
+        if link && self.omit_citation(n) { return; }
+        let (before, after) = self.apart(n);
+        if before { s.push(SOFT); }
         match el.tag.as_str() {
-            "a" if el.attr("href").is_some() => {
-                if self.omit_citation(n) { return; }
-                if self.links {
-                    let text = self.inline(n);
-                    if !text.is_empty() {
-                        let r = self.refs.assign(self.frame, n, "link", &text);
-                        s.push_str(&format!("[{text}](@e{r})"));
-                    }
-                } else { self.inline_into(n, s); }
+            "a" if link && self.links => {
+                let mut raw = String::new();
+                self.inline_into(n, &mut raw);
+                let text = clean_inline(&raw);
+                let close = if text.is_empty() { String::new() } else { format!("](@e{})", self.refs.assign(self.frame, n, "link", &text)) };
+                // Two links with nothing between them (a pager, tags).
+                let after_link = s.strip_suffix(')').is_some_and(|t| t.trim_end_matches(|ch: char| ch.is_ascii_digit()).ends_with("](@e"));
+                if after_link && !text.is_empty() { s.push(SOFT); }
+                Self::wrap(&raw, &text, "[", &close, s);
             }
             "strong" | "b" => self.marked_inline(n, "**", s),
             "em" | "i" => self.marked_inline(n, "*", s),
-            "code" => s.push_str(&inline_code(&doc.text_content(n))),
-            "br" => s.push('\n'),
-            _ => if self.links { s.push_str(&self.inline(n)); } else { self.inline_into(n, s); },
+            "code" | "kbd" | "samp" => s.push_str(&inline_code(&doc.text_content(n))),
+            "br" => s.push(if self.links { ' ' } else { '\n' }),
+            "img" => {
+                if let Some(alt) = el.attr("alt").filter(|a| !a.trim().is_empty()) {
+                    s.push_str(&format!("{SOFT}![{}]{SOFT}", prose(alt.trim())));
+                }
+            }
+            _ => self.inline_into(n, s),
         }
-        if structural { s.push(' '); }
+        if after { s.push(SOFT); }
     }
 }
 
@@ -821,12 +814,13 @@ mod tests {
     use super::{clean_blocks,clean_inline,inline_code};
     #[test]
     fn prose_cleanup_preserves_markdown_links_and_code_contents(){
-        assert_eq!(clean_inline("  A\u{a0}\u{a0} [link](@e12) , **bold** ; `x  , y` . ( tail )  "),"A [link](@e12), **bold**; `x  , y`. ( tail)");
+        assert_eq!(clean_inline("  A\u{a0}\u{a0} [link](@e12) , **bold** ; `x  , y` . ( tail )  "),"A [link](@e12) , **bold** ; `x  , y` . ( tail )");
+        assert_eq!(clean_inline("a\u{FDD0}. b\u{FDD0} , c\u{FDD0}d\u{FDD0}`e`\u{FDD0}) \u{FDD0}"),"a. b , c d `e`)");
         assert_eq!(clean_inline(&inline_code("`a  b`")),"`` `a  b` ``");
         assert_eq!(inline_code(" a "),"`  a  `");
         assert_eq!(inline_code("   "),"`   `");
         assert_eq!(inline_code(""),"");
-        assert_eq!(clean_blocks("- one  , two\n  - nested   item\n\n\nend"),"- one, two\n  - nested item\n\nend");
-        assert_eq!(clean_blocks("before `a  \n\n b  ` , after ."),"before `a  \n\n b  `, after.");
+        assert_eq!(clean_blocks("- one  , two\n  - nested   item\n\n\nend"),"- one , two\n  - nested item\n\nend");
+        assert_eq!(clean_blocks("before `a  \n\n b  ` , after ."),"before `a  \n\n b  ` , after .");
     }
 }

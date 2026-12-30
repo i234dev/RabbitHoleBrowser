@@ -100,8 +100,12 @@ omitted. `cites=true` restores those marks; it does not override `links=false`.
 Other superscripts, external links and links to another document are retained.
 The document base URL participates in resolving citation targets.
 
-Prose whitespace, including nonbreaking spaces, is collapsed, and whitespace
-before `, . ; : )` is removed. Code spans and fenced preformatted content retain
+Each run of prose whitespace, nonbreaking spaces included, becomes one space.
+A space of the source is never removed, also before `, . ; : )`, so that a
+quotation can be copied exactly, and none is added inside a word
+(`un<b>believ</b>able` reads `un**believ**able`). With links, inline boxes drawn
+apart (a margin, `inline-block`, flex items, two links in a row) are separated
+by a space although the source has none. Code spans and fenced preformatted content retain
 meaningful spaces and blank lines; code containing backticks uses a longer
 Markdown delimiter. List indentation, link ref syntax and page-content fences
 remain intact. The existing `max_tokens=4000`, character `offset`, and `ref`
