@@ -101,7 +101,10 @@ impl<'a> Reader<'a> {
         let n = self.len(4)?;
         if n > max { return Err(WireError::Length(n as u64)); }
         let raw = self.take(n * 4)?;
-        Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        // Whole words only: `take` gave n * 4 bytes. Their size is in the type
+        // because with `chunks_exact` the compiler copied one word at a time.
+        let (words, _) = raw.as_chunks::<4>();
+        Ok(words.iter().map(|word| u32::from_le_bytes(*word)).collect())
     }
     /// A length or count of elements that take at least `min_size` bytes
     /// each (0 for zero-sized elements): checked against [`MAX_LEN`] and
@@ -274,6 +277,31 @@ mod tests {
             assert_eq!(r.u32_vec_bounded(n).unwrap(), rgba);
             assert_eq!(r.u8().unwrap(), 43);
             assert!(r.is_empty());
+        }
+    }
+
+    /// What a renderer may forge: the length is refused before any allocation,
+    /// and a refused vector gives no pixels.
+    #[test]
+    fn pixel_vectors_with_forged_lengths_are_refused() {
+        let vector = |n: u64, bytes: &[u8]| { let mut w = Writer::new(); w.u64(n); w.bytes(bytes); w.buf };
+        let read = |buf: &[u8], max: usize| Reader::new(buf).u32_vec_bounded(max);
+        // A short buffer, down to one with nothing after the length.
+        for left in 0..12 {
+            assert_eq!(read(&vector(3, &[7; 12][..left]), 64), Err(WireError::Length(3)), "{left} of 12 bytes");
+        }
+        assert_eq!(read(&[3, 0, 0, 0], 64), Err(WireError::Eof), "half a length");
+        // Bytes that do not make whole words: the words counted are read, the rest is left for the next field.
+        let buf = vector(2, &[1, 0, 0, 0, 2, 0, 0, 0, 9, 8, 7]);
+        let mut r = Reader::new(&buf);
+        assert_eq!(r.u32_vec_bounded(2), Ok(vec![1, 2]));
+        assert_eq!(r.take(3), Ok(&[9, 8, 7][..]));
+        assert_eq!(read(&vector(3, &[0; 11]), 64), Err(WireError::Length(3)), "the last word is not whole");
+        // More than the caller allows, than MAX_LEN, and than a multiplication by 4 can hold.
+        assert_eq!(read(&vector(3, &[0; 12]), 2), Err(WireError::Length(3)));
+        assert_eq!(read(&vector(3, &[0; 12]), 3), Ok(vec![0; 3]));
+        for n in [MAX_LEN as u64 + 1, 1 << 62, u64::MAX] {
+            assert_eq!(read(&vector(n, &[0; 12]), usize::MAX), Err(WireError::Length(n)));
         }
     }
 
