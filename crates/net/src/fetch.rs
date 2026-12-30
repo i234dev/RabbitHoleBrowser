@@ -3665,9 +3665,10 @@ fn mixed_content(url: &mut Url, dest: Destination) -> Result<(), FetchError> {
     Ok(())
 }
 
-/// The address asked for instead of an insecure one, for upgradeable content.
+/// The address asked for instead of an insecure one, for upgradeable content:
+/// there is none for a host that is an IP address.
 fn upgraded(url: &Url, dest: Destination) -> Option<Url> {
-    if url.scheme != "http" || !matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
+    if url.scheme != "http" || crate::cookies::is_ip_host(&url.host) || !matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
         return None;
     }
     let port = url.port.filter(|port| *port != 80);
@@ -3844,6 +3845,23 @@ mod local_network_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insecure_images_and_media_are_upgraded_by_host_name_only() {
+        let url = |u: &str| Url::parse_absolute(u).unwrap();
+        let secure = Initiator::of(&url("https://a.test/"));
+        let to = |u: &str, dest, client: &Initiator| upgraded_url(&url(u), dest, client).map(|u| u.to_string());
+        for dest in [Destination::Image, Destination::Audio, Destination::Video] {
+            assert_eq!(to("http://b.test/x?q", dest, &secure).as_deref(), Some("https://b.test/x?q"));
+            assert_eq!(to("http://b.test:8080/x", dest, &secure).as_deref(), Some("https://b.test:8080/x"));
+            for same in ["https://b.test/x", "http://localhost/x", "http://127.0.0.1/x", "http://93.184.216.34/x", "http://[2001:db8::1]/x", "http://192.168.1.4/x", "http://printer.local/x"] {
+                assert_eq!(to(same, dest, &secure), None, "{same}");
+            }
+        }
+        assert_eq!(to("http://b.test/x", Destination::Script, &secure), None);
+        assert_eq!(to("http://b.test/x", Destination::Image, &Initiator::of(&url("http://a.test/"))), None);
+        assert_eq!(to("http://b.test/x", Destination::Image, &Initiator::Opaque(Some(url("https://a.test/")))).as_deref(), Some("https://b.test/x"));
+    }
 
     #[test]
     fn a_navigation_back_from_another_origin_still_needs_timing_allow_origin() {
