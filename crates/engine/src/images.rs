@@ -10,7 +10,7 @@ use rabbithole_style::ImageUrl;
 use rabbithole_css::{parse_media_query, MediaEnv};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Image, Rect};
-use rabbithole_layout::LayoutBox;
+use rabbithole_layout::{tree::FragmentKind, LayoutBox};
 use rabbithole_net::{csp::{Policy, Violation}, Url};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -1156,6 +1156,10 @@ pub(crate) fn origins(image: &Image) -> &[String] {
     image.access.as_ref().map_or(&[][..], |access| access.origins.as_slice())
 }
 
+/// How far past its line an inline box is looked for: its padding is not part
+/// of the line.
+const INLINE_BAND: f32 = 200.0;
+
 /// The CSS images not in `have` of the boxes that touch `view`, where layout
 /// has them or where the transforms on and around them (`moved`, outermost
 /// first) take them. Returns whether there are more of them elsewhere.
@@ -1184,6 +1188,25 @@ fn collect_backgrounds<'a>(b: &'a LayoutBox, moved: &mut Vec<&'a LayoutBox>, vie
             b.style.content.for_each_source(&mut |url| add(url, false));
         }
         style_image_sources(&b.style, &mut |source, mask| far = far || !have.contains_key(layout_key(source, mask).as_ref()));
+    }
+    // An inline box is in the lines only, and has no width while the image
+    // that is all its content is missing.
+    let touches = |r: &Rect| r.y <= view.bottom() && r.bottom() >= view.y && r.x <= view.right() && r.right() >= view.x;
+    let near = |r: &Rect| touches(r) || !moved.is_empty() && touches(&moved.iter().rev().fold(*r, |r, m| m.transformed_bounds(r)));
+    for line in &b.lines {
+        // (A transform can bring any line near.)
+        let away = moved.is_empty() && (line.rect.y > view.bottom() + INLINE_BAND || line.rect.bottom() < view.y - INLINE_BAND);
+        if away && far {
+            continue;
+        }
+        for f in &line.fragments {
+            let FragmentKind::InlineBox { style, .. } = &f.kind else { continue };
+            if !away && near(&f.rect) {
+                style_image_sources(style, &mut add);
+            } else if !far {
+                style_image_sources(style, &mut |source, mask| far = far || !have.contains_key(layout_key(source, mask).as_ref()));
+            }
+        }
     }
     for c in &b.children {
         far |= collect_backgrounds(c, moved, view, have, sources, out);

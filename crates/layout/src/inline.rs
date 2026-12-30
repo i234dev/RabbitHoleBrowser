@@ -4254,6 +4254,8 @@ fn needs_bg(style: &ComputedStyle) -> bool {
         || !style.background_layers.is_empty()
         || !style.box_shadow.is_empty()
         || (style.outline_width > 0.0 && style.outline_style.is_visible())
+        // Its images are asked for by its place, before there are any.
+        || style.content.has_image()
 }
 
 
