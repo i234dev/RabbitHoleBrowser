@@ -3815,7 +3815,7 @@ impl Engine {
             let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.bound_to_frames_of(page) };
             let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
-            loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
+            loaded.retain(|f| !page.resources.given_up.contains(&face_key(&f.face)));
             if !fetch.requests.is_empty() {
                 self.start_font_loads(page, fetch);
             }

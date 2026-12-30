@@ -41,7 +41,7 @@ mod tests_rounded;
 
 pub use canvas::{Canvas, Color, ColorStop, FillRule, LineCap, LineJoin, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
 pub use canvas_ext::{text_runs, blend_mode_index, blend_pixel, ellipse_path, parse_svg_path, rounded_rect_path};
-pub use font::{FaceKindMemory, FontMemory, FaceInfo, Family, FontContext, FontId, FontLimits, GlyphBitmap, LineMetrics, ShapedGlyph};
+pub use font::{AwaitedFace, FaceKindMemory, FontMemory, FaceInfo, Family, FontContext, FontId, FontLimits, GlyphBitmap, LineMetrics, ShapedGlyph};
 pub use image::{FrameSnapshot, Image, ImageAccess};
 pub use raster_fonts::{RasterFonts, RasterFontsBuilder, TextRaster};
 
