@@ -208,6 +208,10 @@ fn a_cookie_wall_that_offers_a_subscription_is_known_for_what_it_is() {
     assert!(rabbithole_engine::consent::detect(&page).is_none(), "nor does what presses buttons see it");
     assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, once: true, ..Default::default() });
     assert_eq!(eval(&e, &mut page, "String(window.said) + document.cookie"), "undefined");
+    // Nor when the site draws other words where those of the button were.
+    let drawn = wall.replace("<button", "<button class=own").replace("<div", "<style>.own { visibility: hidden } .own::after { visibility: visible; content: 'Read for free' }</style><div");
+    let mut page = load(&mut e, &format!("{}{drawn}", page!("dialog-press")));
+    assert_eq!(e.remove_overlays(&mut page, false), Removed { hidden: 1, consent: true, once: true, ..Default::default() });
     // A word of it in small print does not make it one.
     let mut page = load(&mut e, &format!("{}{}", page!("dialog-press"), SHEET.replace("45%", "95%").replace("</p>", "</p><small>See our cookie policy</small>")));
     let done = e.remove_overlays(&mut page, false);

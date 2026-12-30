@@ -112,6 +112,11 @@ pub(crate) fn run_pending(realm: &mut Realm) {
     }
 }
 
+pub(crate) fn left_alone(realm: &mut Realm, alone: bool) {
+    let Some(hook) = with_media(|m| m.hook.clone()) else { return };
+    call_logged(realm, &hook, Value::Undefined, &[Value::Undefined, Value::str(if alone { "alone" } else { "not alone" })], "media element");
+}
+
 fn media_set_mutation_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let f = arg(args, 0);
     root_value(realm, &f);

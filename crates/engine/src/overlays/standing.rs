@@ -464,6 +464,7 @@ impl Engine {
         let by = if page.standing_site().is_some() { By::Site } else { By::Again };
         let done = self.clear_page(page, by);
         let something = done.hidden > 0 || done.freed;
+        if !page.overlays_state().videos_alone && page.ruled() { self.tell_videos(page, true); }
         if let Some(s) = page.standing.as_mut() { s.watch.found(something); }
         something.then_some(done)
     }

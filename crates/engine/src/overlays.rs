@@ -155,6 +155,8 @@ pub(crate) struct State {
     opened: Vec<NodeId>,
     /// What was hidden.
     known: Vec<Known>,
+    /// The videos were told ([`Engine::tell_videos`]).
+    videos_alone: bool,
 }
 
 impl Page {
@@ -312,11 +314,12 @@ fn talks_of_consent(page: &Page, root: NodeId) -> bool {
 
 /// Does it say of cookies, with a button that answers? (By what the button
 /// shows as well: what it is called can be a sentence, or offer a payment,
-/// and [`crate::consent::detect`] leaves both alone, as it is to press them.)
+/// and [`crate::consent::detect`] leaves both alone, as it is to press them.
+/// Nor does it matter that its text is hidden, with other words drawn over it.)
 fn asks_consent(page: &Page, root: NodeId) -> bool {
     use crate::consent::ButtonKind::{Accept, AcceptAll, Reject};
     is_consent_text(&visible_text(page, root, TEXT)) && any_below(&page.doc, root, |n| {
-        is_button_like(&page.doc, n) && rendered(page, n) && [accessible_name(&page.doc, n), visible_text(page, n, 200)].iter()
+        is_button_like(&page.doc, n) && page.layout_rect_of(n).is_some_and(|r| r.w * r.h >= 1.0) && [accessible_name(&page.doc, n), visible_text(page, n, 200)].iter()
             .flat_map(|name| [name.as_str(), name.split(':').next().unwrap_or("")])
             .any(|name| matches!(classify_button(name), Some(Accept | AcceptAll | Reject)))
     })
@@ -705,6 +708,7 @@ impl Engine {
         }
         page.overlays.marked.extend(marks);
         self.overlays_changed(page);
+        self.tell_videos(page, true);
         done
     }
 
@@ -765,7 +769,17 @@ impl Engine {
         self.overlay_frames_follow(page);
         if let Some(host) = page.script.host.as_mut() { host.set_yielding(&[]); }
         self.overlays_changed(page);
+        self.tell_videos(page, false);
         page.overlays.was.take()
+    }
+
+    /// The page may keep its videos still for as long as it thinks that
+    /// something is over them.
+    fn tell_videos(&self, page: &mut Page, alone: bool) {
+        if std::mem::replace(&mut page.overlays_state().videos_alone, alone) == alone && !alone { return; }
+        let Some(mut host) = page.script.host.take() else { return };
+        host.videos_left_alone(&mut crate::scripting::EngineEnv { engine: self, page }, alone);
+        page.script.host = Some(host);
     }
 
     fn overlays_changed(&self, page: &mut Page) {

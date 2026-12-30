@@ -2050,6 +2050,13 @@ impl ScriptHost {
         })
     }
 
+    /// Something the page put over itself is gone (or is back) and the page
+    /// does not know: a video it leaves still has to say that it waits for a
+    /// tap. None is started.
+    pub fn videos_left_alone(&mut self, env: &mut dyn HostEnv, alone: bool) {
+        self.enter(env, |realm| media::left_alone(realm, alone));
+    }
+
     /// From now on the listeners there are on the window and on `roots`
     /// cannot keep the page from scrolling; with none, all can again.
     /// Listeners added later can: a page adds those of a drag as it begins.
