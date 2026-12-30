@@ -84,9 +84,11 @@ pub fn drop_changes(list: u64) {
     QUEUE.with(|queue| queue.changes.borrow_mut().retain(|&(of, _)| of != list));
 }
 
+/// Most documents have no list for as long as they live: then this is one
+/// pointer in them, and all that a change has to look at.
 #[derive(Default)]
 pub(super) struct ChildLists {
-    watched: HashMap<NodeId, Watched, BuildHasherDefault<NodeHasher>>,
+    watched: Option<Box<HashMap<NodeId, Watched, BuildHasherDefault<NodeHasher>>>>,
 }
 
 /// Nodes are small numbers: spread them.
@@ -115,35 +117,35 @@ impl Clone for ChildLists {
 impl Document {
     /// From now on take note of the changes of `parent`'s children for `list`.
     pub fn watch_children(&mut self, parent: NodeId, list: u64) {
-        self.child_lists.watched.insert(parent, Watched { list, waiting: 0, turn: 0 });
+        self.child_lists.watched.get_or_insert_default().insert(parent, Watched { list, waiting: 0, turn: 0 });
     }
 
     #[inline]
     pub fn has_child_lists(&self) -> bool {
-        !self.child_lists.watched.is_empty()
+        self.child_lists.watched.is_some()
     }
 
     /// The list that changes of `parent`'s children are noted for.
     #[inline]
     pub fn child_list(&self, parent: NodeId) -> Option<u64> {
-        if self.child_lists.watched.is_empty() { return None; }
-        self.child_lists.watched.get(&parent).map(|watched| watched.list)
+        self.child_lists.watched.as_ref()?.get(&parent).map(|watched| watched.list)
     }
 
     /// `parent` has no list any more: the one it had.
     pub fn unwatch_children(&mut self, parent: NodeId) -> Option<u64> {
-        self.child_lists.watched.remove(&parent).map(|watched| watched.list)
+        self.child_lists.watched.as_mut()?.remove(&parent).map(|watched| watched.list)
     }
 
     #[inline]
     pub(super) fn note_child_change(&mut self, parent: NodeId, change: ChildChange) {
-        if !self.child_lists.watched.is_empty() {
+        if self.child_lists.watched.is_some() {
             self.note_watched_child(parent, change);
         }
     }
 
+    #[inline(never)]
     fn note_watched_child(&mut self, parent: NodeId, change: ChildChange) {
-        let Some(watched) = self.child_lists.watched.get_mut(&parent) else { return };
+        let Some(watched) = self.child_lists.watched.as_mut().and_then(|watched| watched.get_mut(&parent)) else { return };
         QUEUE.with(|queue| {
             let turn = queue.turn.get();
             if watched.turn != turn { (watched.turn, watched.waiting) = (turn, 0); }
