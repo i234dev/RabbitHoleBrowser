@@ -82,8 +82,10 @@
         pending: [], autoplaying: true, seekSerial: 0, seekTarget: 0, lastTimeupdate: 0, lastProgress: 0, waiting: false,
         loadeddata: false, played: [], playStart: null, sources: null, srcIdx: 0, deferred: false, width: 0, height: 0, status: null,
         lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, heldAt: null, waits: 0,
+        offer: false, inView: false, asked: false, userPaused: false, sought: 0, offerTimer: 0,
       };
       states.set(el, s);
+      if (el.isConnected) watch(el);
     }
     return s;
   }
@@ -269,7 +271,9 @@
       // Autoplay.
       // (Asking about user activation can run page code, which may load anew.)
       const gen = s.gen;
-      if (s.autoplaying && s.paused && hasAttr(el, 'autoplay') && autoplayPermitted(el, s) && allowedToPlay(el, s) && s.gen === gen) {
+      const wants = s.autoplaying && s.paused && hasAttr(el, 'autoplay');
+      if (wants && !autoplayPermitted(el, s)) refuse(el, s);
+      else if (wants && allowedToPlay(el, s) && s.gen === gen) {
         s.paused = false;
         s.autoplaying = false;
         s.autoStarted = true;
@@ -400,6 +404,15 @@
   function reloadReleased(el, s) {
     const t = s.releasedTime || 0;
     s.released = false;
+    // (The page filled its MediaSource once, and has no reason to do it again.)
+    if (s.ms) {
+      const id = N.mediaCreate('', s.ms[MSS].id);
+      if (typeof id === 'string') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, id);
+      s.id = id;
+      s.pictures = false;
+      s.waits = 0;
+      return begin(el, s, t);
+    }
     loadAlgorithm(el);
     if (t > 0 && s.readyState === HAVE_NOTHING) s.defaultStart = t;
   }
@@ -536,6 +549,8 @@
     if (ms) {
       if (ms[MSS].readyState !== 'closed') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, 'MediaSource already attached');
       s.ms = ms;
+      // (The page fills it whether it plays or not.)
+      if (hasAttr(el, 'autoplay') && !autoplayPermitted(el, s)) refuse(el, s);
       attachSource(ms, el);
       const id = N.mediaCreate('', ms[MSS].id);
       if (typeof id === 'string') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, id);
@@ -551,7 +566,7 @@
       // its metadata) still see them.
       const blocked = localName(el) === 'video' && !autoplayPermitted(el, s) && hasAttr(el, 'autoplay');
       if (!s.forceLoad && (blocked || (preload === 'none' && !hasAttr(el, 'autoplay')))) {
-        if (blocked) { s.blockedPlay = true; blockedVideos.add(el); syncUi(el, s); }
+        if (blocked) refuse(el, s);
         s.preloadNone = true;
         s.networkState = NETWORK_IDLE;
         fireQueued(el, 'suspend');
@@ -563,10 +578,15 @@
       s.id = id;
     }
     debug(`load ${url || '(object)'} -> player ${s.id}`);
+    begin(el, s, 0);
+  }
+
+  function begin(el, s, at) {
     // Route the new player before any path can start it.
     routeAudio(s);
     N.mediaVolume(s.id, s.volume, isMuted(el, s) ? 1 : 0);
     N.mediaRate(s.id, s.rate);
+    if (at > 0) N.mediaSeek(s.id, at);
     // play() may have run before the resource was selected.
     if (!s.paused) { N.mediaPlay(s.id); s.playStart = s.time; }
     active.add(el);
@@ -617,11 +637,74 @@
     return N.hasTransientActivation();
   }
   const autoplayPermitted = (el, s) => localName(el) !== 'video' || s.userGranted || N.mediaAutoplayAllowed();
+  // The page wanted it to start: our play button says that it waits for a tap.
+  function refuse(el, s) {
+    s.blockedPlay = s.asked = true;
+    if (localName(el) === 'video') blockedVideos.add(el);
+    syncUi(el, s);
+  }
   function allowedToPlay(el, s) {
-    if (!mayStartVideo(el, s)) { s.blockedPlay = true; if (localName(el) === 'video') blockedVideos.add(el); syncUi(el, s); return false; }
+    if (!mayStartVideo(el, s)) { refuse(el, s); return false; }
     if (isMuted(el, s) || s.volume === 0) return true;
     if (N.mediaAutoplayEnv()) return true;
     return N.hasStickyActivation();
+  }
+
+  // ------------------------------------------- a video left without a way on
+  // A video the user started, or the page once wanted to, can be paused by the
+  // page (out of sight, behind a dialog) and never started again. In view and
+  // still for a moment it gets our play button too, if the page
+  // lets it do without controls and shows none of its own there. Not one that
+  // was paused with a press: who did that had something to press. Nor one that
+  // a script moves through, picture by picture.
+  const STILL_MS = 400, PRESS_MS = 400;
+  let pressAt = -Infinity;
+  for (const type of ['pointerdown', 'pointerup', 'click', 'keydown']) g.addEventListener(type, (e) => { if (e.isTrusted) pressAt = performance.now(); }, true);
+  const inViewOf = g.IntersectionObserver && new g.IntersectionObserver((list) => {
+    for (const { target, isIntersecting } of list) {
+      const s = st(target);
+      s.inView = isIntersecting;
+      if (isIntersecting) offerSoon(target, s); else withdraw(target, s);
+    }
+  }, { threshold: 0.5 });
+  const observe = inViewOf && inViewOf.observe.bind(inViewOf), unobserve = inViewOf && inViewOf.unobserve.bind(inViewOf);
+  function watch(el) { if (observe && localName(el) === 'video') observe(el); }
+  function withdraw(el, s) {
+    if (s.offerTimer) { clearTimeout(s.offerTimer); s.offerTimer = 0; }
+    if (s.offer) { s.offer = false; syncUi(el, s); }
+  }
+  function offerSoon(el, s) {
+    if (s.offerTimer || localName(el) !== 'video') return;
+    s.offerTimer = setTimeout(() => { s.offerTimer = 0; offer(el, s); }, STILL_MS);
+  }
+  const waits = (el, s) => s.paused && !s.ended && !s.error && !s.userPaused && s.sought < 3 && !hasAttr(el, 'controls');
+  const rectOf = Function.prototype.call.bind(g.Element.prototype.getBoundingClientRect);
+  const hitIn = (root, x, y) => (root.nodeType === 9 ? g.Document : g.ShadowRoot).prototype.elementFromPoint.call(root, x, y);
+  function ownButtonAt(el, x, y) {
+    let hit = hitIn(el.ownerDocument, x, y);
+    while (hit && hit !== el && hit.shadowRoot) {
+      const inner = hitIn(hit.shadowRoot, x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    const button = hit && hit !== el && hit.closest('button, input, [role=button]');
+    return !!button && !button.contains(el);
+  }
+  function offer(el, s, tries = 0) {
+    if (!s.inView || !el.isConnected || !waits(el, s) || N.mediaAutoplayAllowed()) return withdraw(el, s);
+    if (!s.asked && !hasAttr(el, 'autoplay')) return;
+    if (s.blockedPlay && !s.userGranted) return;
+    const r = rectOf(el), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (!s.offer) {
+      if (ownButtonAt(el, x, y)) return;
+      s.offer = true;
+      blockedVideos.add(el);
+      syncUi(el, s);
+    } else if (N.mediaButtonHit(el, x, y)) return;
+    // (What the page paints there says it all: a play sign that lets the
+    // press through is seen once ours is under it.)
+    else if (tries > 2) return withdraw(el, s);
+    if (x >= 0 && y >= 0 && x < g.innerWidth && y < g.innerHeight) s.offerTimer = setTimeout(() => { s.offerTimer = 0; offer(el, s, tries + 1); }, 50);
   }
 
   // ------------------------------------------------------------ properties
@@ -639,7 +722,7 @@
     if (s.seeking || !s.id) return s.readyState === HAVE_NOTHING ? s.defaultStart : s.time;
     if (!s.paused && !s.ended) { const t = N.mediaTime(s.id); if (typeof t === 'number' && !Number.isNaN(t)) s.time = t; }
     return s.time;
-  }, function (v) { seek(this, st(this), +v); });
+  }, function (v) { const s = st(this); if (s.paused) s.sought++; seek(this, s, +v); });
   acc(ME, 'volume', function () { return st(this).volume; }, function (v) {
     v = +v;
     if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.");
@@ -722,6 +805,10 @@
     if (s.error && s.error.code === MEDIA_ERR_SRC_NOT_SUPPORTED) {
       return Promise.reject(domError('The element has no supported sources.', 'NotSupportedError'));
     }
+    s.asked = true;
+    s.blockedPlay = s.userPaused = false;
+    s.sought = 0;
+    withdraw(el, s);
     const p = new Promise((resolve, reject) => s.pending.push({ resolve, reject }));
     if (s.released) reloadReleased(el, s);
     else if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
@@ -753,6 +840,8 @@
       if (s.id) { N.mediaPause(s.id); const t = N.mediaTime(s.id); if (typeof t === 'number') s.time = t; }
       recordPlayed(s);
       s.paused = true;
+      s.userPaused = performance.now() - pressAt < PRESS_MS;
+      if (s.inView) offerSoon(el, s);
       queue(el, () => { fire(el, 'timeupdate'); fire(el, 'pause'); });
       rejectPlay(el, s, 'AbortError', 'The play() request was interrupted by a call to pause().');
       wake();
@@ -802,12 +891,14 @@
         tryNextSource(el, s);
       }
     } else if (what === 'inserted') {
+      watch(el);
       if (s.released && el.isConnected) {
         reloadReleased(el, s);
       } else if (s.networkState === NETWORK_EMPTY && (hasAttr(el, 'src') || el.querySelector('source'))) loadAlgorithm(el);
     } else if (what === 'removed') {
       queueMicrotask(() => {
         if (el.isConnected) return;
+        if (unobserve && localName(el) === 'video') { unobserve(el); s.inView = false; withdraw(el, s); }
         if (!s.paused) el.pause();
         // A detached element keeps its player, and with it a platform
         // decoder (a scarce resource on phones), until it is collected, which
@@ -1192,7 +1283,7 @@
     // stays and the app shows that the tap was received.
     if (s.starting && (s.pictures || s.error || s.paused || performance.now() - s.startingAt > START_LIMIT_MS)) s.starting = false;
     const starting = localName(el) === 'video' && !!s.starting;
-    const blocked = localName(el) === 'video' && (starting || (!!s.blockedPlay && s.paused && !s.userGranted));
+    const blocked = localName(el) === 'video' && (starting || s.offer && s.paused || (!!s.blockedPlay && s.paused && !s.userGranted));
     const key = controls ? `${paused}|${Math.floor(t)}|${d}|${muted}|${vol}|${Math.floor(bend)}|${blocked}|${starting}` : `${paused}|${blocked}|${starting}`;
     if (key === s.uiKey) return;
     s.uiKey = key;
@@ -1217,11 +1308,13 @@
     if (!e.isTrusted) return;
     for (const v of blockedVideos) {
       const s = st(v);
-      if (!s.blockedPlay || !s.paused || s.userGranted || !v.isConnected) { blockedVideos.delete(v); continue; }
+      if (!s.paused || !(s.offer || s.blockedPlay && !s.userGranted)) { blockedVideos.delete(v); continue; }
+      // (Taken out for a while, as lists do: it is as it was when it is back.)
+      if (!v.isConnected) continue;
       if (v.hasAttribute('controls')) continue;
       if (N.mediaButtonHit(v, e.clientX, e.clientY)) {
         s.userGranted = true;
-        s.blockedPlay = false;
+        s.blockedPlay = s.offer = false;
         s.starting = true;
         s.startingAt = performance.now();
         blockedVideos.delete(v);

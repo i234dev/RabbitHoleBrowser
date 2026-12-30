@@ -499,7 +499,6 @@ unsafe fn pop_batch(pool: &mut Pool, k: usize) -> *mut u8 {
 
 /// Call `f` with every block of a chain of batches and join them into one
 /// list with the same first block.
-#[cfg(not(windows))]
 unsafe fn join_batches(chain: *mut u8, mut f: impl FnMut(*mut u8)) {
     let mut batch = chain;
     while !batch.is_null() {
@@ -849,7 +848,6 @@ static LAST_RETURN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// The free blocks of each size class a round leaves in the pool, for what the
 /// threads allocate while it runs: more when the last one was long, none when
 /// it was short. In refills of a thread (see [`REFILL_BYTES`]).
-#[cfg(not(windows))]
 fn return_reserve(took_ms: u64) -> usize {
     (took_ms / 20).min(64) as usize
 }
@@ -878,7 +876,8 @@ fn mono_ms() -> u64 {
 /// thread's cache, at most every 2 s (30 s after a round that returned
 /// nothing, unless live bytes fell) and a twentieth of the time. Also answers a pending flush request and
 /// asks the other threads to flush for the next round. Returns whether a
-/// round started; `done` then runs on the reclaim thread.
+/// round started; `done` then runs on the reclaim thread. (On Windows a round
+/// returns nothing to the OS: it puts the free blocks in order, as elsewhere.)
 pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + Send + 'static) -> bool {
     flush_if_requested();
     let live = process_bytes_in_use();
@@ -899,9 +898,6 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
         LAST_RETURN_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
         done(st, took)
     };
-    #[cfg(windows)]
-    let started = reclaim_in_background(wrapped);
-    #[cfg(not(windows))]
     let started = bg::start(Box::new(wrapped), true, return_reserve(LAST_RETURN_TOOK_MS.load(Ordering::Relaxed)));
     if !started {
         return false;
@@ -932,8 +928,10 @@ pub fn background_reclaim_running() -> bool {
 /// Give a chunk back to the system allocator. The system allocator may keep
 /// the block (glibc serves 256 KiB aligned blocks from its heap and does not
 /// trim them), so the pages are returned to the kernel first.
-#[cfg(not(windows))]
 unsafe fn release_chunk(base: usize) {
+    if cfg!(windows) {
+        unreachable!("the chunks of an arena stay");
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         extern "C" {
@@ -955,7 +953,7 @@ unsafe fn release_chunk(base: usize) {
 /// step, to record the decommitted pages, and to give the surviving blocks
 /// back. Its bookkeeping is made of system memory (this allocator must
 /// not be entered while the lock is held, nor while sizing its own tables).
-#[cfg(not(windows))]
+#[cfg_attr(windows, allow(dead_code))]
 mod bg {
     use super::*;
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -1369,6 +1367,53 @@ mod bg {
         });
     }
 
+    /// Give the surviving blocks back in the order of their addresses, in
+    /// batches of one refill. The blocks of a removed frame come back spread
+    /// over its chunks, and a page that takes them in that order waits for
+    /// memory at each one: neighbours are loaded ahead. `most` is a bound to
+    /// the blocks of a class. Each class goes back as soon as it is ready.
+    unsafe fn give_back_in_order(heads: &mut Lists, most: usize) {
+        // (The order is not worth more than 32 MB of numbers.)
+        if most > 4 << 20 {
+            return give_back(heads);
+        }
+        let Some(blocks) = Arr::<usize>::zeroed(most) else { return give_back(heads) };
+        for k in 0..NCLASS {
+            let mut n = 0;
+            for list in heads.iter_mut() {
+                let mut p = std::mem::replace(&mut list[k], null_mut());
+                while !p.is_null() {
+                    blocks.set(n, p as usize);
+                    n += 1;
+                    p = next_of(p);
+                }
+            }
+            debug_assert!(n <= most);
+            if n == 0 {
+                continue;
+            }
+            // SAFETY: the first `n` were just written, and nobody else has them.
+            let sorted = std::slice::from_raw_parts_mut(blocks.ptr, n);
+            // (In place: nothing is allocated here.)
+            sorted.sort_unstable();
+            let piece = (REFILL_BYTES / class_size(k)).max(1);
+            for (i, batch) in sorted.chunks(piece).enumerate() {
+                for pair in batch.windows(2) {
+                    set_next(pair[0] as *mut u8, pair[1] as *mut u8);
+                }
+                set_next(batch[batch.len() - 1] as *mut u8, null_mut());
+                // The next batch, linked while nobody waits for the pool.
+                let following = sorted.get((i + 1) * piece).copied().unwrap_or(0);
+                *(batch[0] as *mut *mut u8).add(1) = following as *mut u8;
+            }
+            let (first, last) = (sorted[0], sorted[(n - 1) / piece * piece]);
+            POOL.with(|pool| {
+                *(last as *mut *mut u8).add(1) = pool.lists[k] as *mut u8;
+                pool.lists[k] = first;
+            });
+        }
+    }
+
     pub(super) unsafe fn reclaim_job(job: &[[usize; NCLASS]; 3]) -> ReclaimStats {
         let mut st = ReclaimStats::default();
         let n = 1usize << TABLE_BITS;
@@ -1385,11 +1430,13 @@ mod bg {
         // Whole chunks can still be returned if page accounting cannot allocate.
         let pages = if heads.iter().flatten().any(|p| !p.is_null()) { PageCoverage::new() } else { None };
         // Pass 1: count free bytes, and make one list of the pool's batches.
+        let mut blocks = [0usize; NCLASS];
         for g in 0..3 {
             for k in 0..NCLASS {
                 let size = class_size(k);
                 let mut total = 0usize;
                 let mut count = |p: *mut u8| {
+                    blocks[k] += 1;
                     if let Some(slot) = find_slot(p as usize & !(CHUNK - 1)) {
                         free.set(slot, free.get(slot) + size);
                         total += size;
@@ -1409,6 +1456,11 @@ mod bg {
                 }
                 if g < 2 { st.thread_free += total } else { st.pool_free += total }
             }
+        }
+        let most = blocks.iter().copied().max().unwrap_or(0);
+        if cfg!(windows) {
+            give_back_in_order(&mut heads, most);
+            return st;
         }
         let live = |slot: usize| -> bool {
             let base = CHUNKS[slot].load(Ordering::Relaxed);
@@ -1488,7 +1540,7 @@ mod bg {
         if let Some(pages) = pages.as_ref().filter(|_| marked != 0) {
             pages.decommit(&maybe, marked, &mut st);
         }
-        give_back(&heads);
+        give_back_in_order(&mut heads, most);
         st
     }
 }
@@ -1989,6 +2041,43 @@ mod tests {
         }
     }
 
+    /// A reclaim gives back what it keeps in the order of the addresses, in
+    /// pieces a thread takes whole, and the next blocks served are neighbours.
+    #[test]
+    fn a_reclaim_gives_the_blocks_back_in_order() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        for size in [16, 48, 1024] {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let k = class_of(size);
+            let many = 200_000 / (size / 16);
+            std::thread::spawn(move || unsafe {
+                let a = RhAlloc;
+                enable_for_this_thread();
+                let blocks: Vec<usize> = (0..many).map(|_| a.alloc(layout) as usize).collect();
+                // Three of four are freed, in no order: no page is free as a whole.
+                let freed: Vec<usize> = (0..many).map(|i| i * 611_953 % many).filter(|i| i % 4 != 0).map(|i| blocks[i]).collect();
+                for &p in &freed { a.dealloc(p as *mut u8, layout); }
+                // (Not `reclaim`, which does nothing on Windows.)
+                assert!(bg::acquire(std::time::Duration::from_secs(10)));
+                bg::reclaim_job(&bg::detach(true));
+                bg::release();
+                let batches = pool_batches(k);
+                let all = batches.concat();
+                assert!(all.is_sorted_by(|a, b| a < b), "{size}: not in order, or listed twice");
+                assert!(batches.iter().all(|b| b.len() <= REFILL_BYTES / size), "{size}: a batch is longer than a refill");
+                let listed: std::collections::HashSet<usize> = all.iter().copied().collect();
+                // (A page of small blocks may have been free by chance, and is not listed then.)
+                let kept = freed.iter().filter(|p| listed.contains(p)).count();
+                assert!(kept * 10 >= freed.len() * 9, "{size}: {kept} of {} came back", freed.len());
+                assert!((0..many).step_by(4).all(|i| !listed.contains(&blocks[i])), "{size}: a block in use is listed");
+                let served: Vec<usize> = (0..batches[0].len()).map(|_| a.alloc(layout) as usize).collect();
+                assert_eq!(served, batches[0]);
+                for p in served { a.dealloc(p as *mut u8, layout); }
+                for i in (0..many).step_by(4) { a.dealloc(blocks[i] as *mut u8, layout); }
+            }).join().unwrap();
+        }
+    }
+
     /// The thread that reclaims walks every free block; the others can use the
     /// pool meanwhile.
     #[cfg(not(windows))]
@@ -2017,7 +2106,7 @@ mod tests {
                 }
                 shares.into_iter().fold(f64::MAX, f64::min)
             });
-            s.spawn(|| unsafe {
+            let worker = s.spawn(|| unsafe {
                 enable_for_this_thread();
                 const MANY: usize = 1_000_000;
                 for _ in 0..5 {
@@ -2033,7 +2122,10 @@ mod tests {
                 }
                 over.store(true, Ordering::SeqCst);
             });
-            other.join().unwrap()
+            let share = other.join().unwrap();
+            // (The end of a scope does not wait for the blocks a thread gives back as it ends.)
+            worker.join().unwrap();
+            share
         });
         assert!(share < 0.3, "the pool was held for {:.0} % of a reclaim", share * 100.0);
     }

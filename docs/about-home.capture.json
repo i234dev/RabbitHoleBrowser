@@ -1,10 +1,10 @@
 {
-  "browser_version": "0.2.78",
-  "source_revision_before_documentation_commit": "eb8455747c21a6fdd24cfc581049ed3a1f5b2c9c",
-  "binary": "RabbitHole 0.2.78 candidate, macOS arm64 desktop executable built with the ci profile (release settings without LTO) on a Mac M3 Pro",
-  "profile": "ci",
+  "browser_version": "0.2.85",
+  "source_revision_before_documentation_commit": "0b1bd19060e7d5b4b1d38ba7fd44a44595991cea",
+  "binary": "RabbitHole 0.2.85 candidate, macOS arm64 desktop executable built with the release profile on a MacBook Air M5",
+  "profile": "release",
   "jit": "on",
-  "binary_sha256": "ae00e5371725e69e54f703a39f2e028941abc24f69daab21c03f43ed7cf25f90",
+  "binary_sha256": "fd9cc708b07b49a95471519e6e906a42c0b8b42f57ef4fe7beb0d666a46d9f79",
   "performance_measurement": false,
   "scope": "Internal about:home screenshot taken with the headless screenshot command. Metrics retain their recorded revisions, dates and test conditions.",
   "visual_review": "The Möbius symbol, wordmark, version badge and the start of the compatibility table are visible.",
@@ -12,6 +12,6 @@
     1100,
     902
   ],
-  "captured_utc": "2026-12-20T20:04:00Z",
-  "png_sha256": "cfe1afd24fb827a81bdc403b85409b5aafb670d5653d36e055129dcb3a1864a5"
+  "captured_utc": "2026-12-30T03:35:35Z",
+  "png_sha256": "f648c0dbb14ab02789c0f88b77cc88b51222116ebb9c4b5e8659d7386cb69249"
 }

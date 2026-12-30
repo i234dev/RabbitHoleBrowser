@@ -1182,6 +1182,8 @@ mod process_tests {
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{}/opaque-ads\nwait-load 20", server.port)), 0);
         assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "loaded"));
         s.expect_frames(3, Duration::from_secs(20)).unwrap();
+        // (A frame may show before the page has its message.)
+        s.pump_until(Duration::from_secs(20), |s| s.eval("heard.length > 2").unwrap() == "true");
         assert_eq!(s.eval("heard.slice().sort().join()").unwrap(), "'ad,ad,sign-in'");
         s.finish();
     }
