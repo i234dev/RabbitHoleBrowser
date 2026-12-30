@@ -257,7 +257,7 @@ struct InvalidationMap {
     has_adjacent: bool,
     /// Features of the compounds carrying `:has()` (its possible subjects);
     /// `has_subjects_all` when some has none.
-    has_subjects: Vec<Feature>,
+    has_subjects: Vec<CompoundNames>,
     has_subjects_all: bool,
     /// The possible subjects of compounds without a feature of their own:
     /// the elements below one with a feature.
@@ -849,8 +849,14 @@ impl InvalidationMap {
                 Pseudo::Has(list) => {
                     self.has_has = true;
                     // (In `.a:not(:has(..))` the enclosing compound has it.)
-                    match Feature::of(c).or_else(|| same.iter().find_map(Feature::of)) {
-                        Some(f) => add_feature(&mut self.has_subjects, &f),
+                    match std::iter::once(c).chain(same).find(|c| Feature::of(c).is_some()).and_then(|c| CompoundNames::of(c).pop()) {
+                        Some(n) => {
+                            if !self.has_subjects.contains(&n) {
+                                self.has_subjects.push(n);
+                            }
+                        }
+                        // (The root is above every change: it is always asked.)
+                        None if c.pseudos.contains(&Pseudo::Root) => {}
                         None if above.is_empty() => self.has_subjects_all = true,
                         None => {
                             for a in &above {
@@ -1325,7 +1331,7 @@ struct Marks<'d> {
     /// entries are dropped once marking is done ([`Marks::drop_stale_has`]).
     has_stale: Vec<(NodeId, bool)>,
     /// Features of every possible `:has()` subject (none: unknown).
-    has_subjects: Option<&'d [Feature]>,
+    has_subjects: Option<&'d [CompoundNames]>,
     has_subjects_below: &'d [Above],
     /// Subtrees where an element matching a non-last compound of a `:has()`
     /// argument changed: their `:has()` subjects are checked (see
@@ -1478,7 +1484,7 @@ impl Marks<'_> {
             let all = if self.shadow { doc.shadow_including_descendants(root) } else { doc.descendants(root).collect() };
             for &n in &all[1..] {
                 if let Some(el) = doc.element(n) {
-                    if feats.iter().any(|f| f.matches(el)) {
+                    if feats.iter().any(|n| n.match_el(el)) {
                         found.push(n);
                     }
                 }
@@ -2581,7 +2587,9 @@ impl StyleEngine {
             }
         }
         let forced = std::mem::take(&mut self.forced);
-        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_asked: Default::default(), has_answered: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subjects_below: &inval.has_subjects_below, has_subtrees: Vec::new(), has_flips: Vec::new(), has_come: HashSet::new() };
+        // An answer is some hundred times cheaper than the style of an element, unless it reads a large subtree.
+        let has_budget = (tree.styles.len() as u32).saturating_mul(2).clamp(4096, 16384);
+        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget, has_asked: Default::default(), has_answered: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subjects_below: &inval.has_subjects_below, has_subtrees: Vec::new(), has_flips: Vec::new(), has_come: HashSet::new() };
         if inval.has_has {
             m.has_come.extend(log.entries.iter().filter_map(|mu| match mu {
                 Mutation::Children { parent, child } if doc.parent(*child) == Some(*parent) => Some(*child),

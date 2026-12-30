@@ -106,7 +106,7 @@ fn unnamed_sheet(r: &mut Rng) -> String {
             7 => format!(":is(:has({} {}) {} {})", r.pick(&["~", "+", ">"]), simple(r), r.pick(&["~", "+"]), simple(r)),
             1 => format!(":not({})", structural(r)),
             2 => format!("{}{}", r.pick(&TAGS), structural(r)),
-            3 => format!(":has({}{})", r.pick(&["", "> ", "+ ", "~ "]), compound(r, 1)),
+            3 => format!("{}:has({}{})", r.pick(&["", "", ":root", ".a.b"]), r.pick(&["", "> ", "+ ", "~ "]), compound(r, 1)),
             4 => format!(":not(:has({}{}))", r.pick(&["", "> ", "+ ", "~ "]), compound(r, 1)),
             _ => structural(r),
         }
@@ -617,6 +617,29 @@ fn a_probe_in_the_body_restyles_few_elements_when_all_share_a_class() {
             let n = restyled(&engine, &mut page, css, |page| page.doc.detach(probe));
             assert!(n <= 45, "{css}: removed, round {round}: {n} elements");
         }
+    }
+}
+
+/// A `:has()` of the root, or of a compound of several names, is not a reason to restyle all that is below a
+/// change in the body.
+#[test]
+fn a_has_of_the_root_does_not_restyle_the_body() {
+    let (engine, mut page) = long_page(
+        ":root:has(> body > .open) { --x: 1 } :root:has(.shut) .grid * { color: red } .section.wide:has(.k) p { color: blue }
+        :root:has(> body > :nth-last-child(2).open) .item { margin: 2px }",
+    );
+    let body = page.doc.body().unwrap();
+    // (The first change of a page asks every `:has()` for the first time.)
+    for class in ["first", "second"] {
+        let probe = page.doc.create_element("div", Vec::new());
+        page.doc.set_attr(probe, "class", Some(class));
+        let n = restyled(&engine, &mut page, class, |page| page.doc.append_child(body, probe));
+        assert!(class == "first" || n <= 100, "{n} elements for a probe");
+    }
+    for class in ["open", "shut", "k", ""] {
+        let probe = page.doc.create_element("div", Vec::new());
+        page.doc.set_attr(probe, "class", Some(class));
+        restyled(&engine, &mut page, class, |page| page.doc.append_child(body, probe));
     }
 }
 
