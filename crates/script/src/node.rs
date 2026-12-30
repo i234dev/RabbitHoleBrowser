@@ -1389,7 +1389,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
                     let ordered = runs_in_order(n);
                     state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
-                        node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity, ordered, result: None, entry: None, external: true,
+                        node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity, ordered, result: None, entry: None, waited: 0, external: true,
                     });
                     return;
                 }
@@ -1459,7 +1459,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         if crate::modules::graph_coming(realm, entry) {
             let ordered = runs_in_order(n);
             state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
-                node: n, url, is_module, script_encoding: None, rx: std::sync::mpsc::channel().1, guard: None, integrity: None, ordered, result: None, entry: Some(entry), external,
+                node: n, url, is_module, script_encoding: None, rx: std::sync::mpsc::channel().1, guard: None, integrity: None, ordered, result: None, entry: Some(entry), waited: 0, external,
             });
             return;
         }
@@ -1596,6 +1596,8 @@ pub(crate) struct PendingScriptFetch {
     result: Option<Result<rabbithole_net::Response, String>>,
     /// A module whose response passed the checks, waiting for what it imports.
     pub(crate) entry: Option<rabbithole_js::ModuleId>,
+    /// The calls that ended, their time up, since it could have run.
+    waited: u32,
     /// Fires `load` (an inline module does not).
     external: bool,
 }
@@ -1614,7 +1616,7 @@ pub(crate) fn poll_script_fetches(fetches: &mut [PendingScriptFetch]) {
 /// module's imports included. Returns whether any ran.
 ///
 /// Each is a task of its own: after about one time slice the rest wait for
-/// the next call (input, rendering and timers get a turn in between).
+/// the next call (input and rendering get a turn in between).
 pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     let started = std::time::Instant::now();
     state().borrow_mut().script_fetches_left = false;
@@ -1622,12 +1624,20 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     let mut at = 0;
     // Ordered scripts wait for every earlier ordered script.
     let mut ordered_blocked = false;
+    // First those that waited longest: one that came since then does not
+    // overtake them, wherever its element was inserted.
+    let mut waited = state().borrow().pending_script_fetches.iter().map(|f| f.waited).max().unwrap_or(0);
     loop {
         let mut fetch = {
             let st = state();
             let mut st = st.borrow_mut();
-            let Some(f) = st.pending_script_fetches.get(at) else { break };
-            if f.ordered && ordered_blocked || f.result.is_none() && f.entry.is_none() {
+            let Some(f) = st.pending_script_fetches.get(at) else {
+                if waited == 0 { break }
+                waited = st.pending_script_fetches.iter().map(|f| f.waited).filter(|&w| w < waited).max().unwrap_or(0);
+                (at, ordered_blocked) = (0, false);
+                continue;
+            };
+            if f.ordered && ordered_blocked || f.result.is_none() && f.entry.is_none() || f.waited < waited {
                 ordered_blocked |= f.ordered;
                 at += 1;
                 continue;
@@ -1698,10 +1708,15 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
         realm.begin_task();
         realm.run_jobs();
         if started.elapsed() >= crate::TICK_SLICE {
+            let mut left = false;
             let st = state();
             let mut st = st.borrow_mut();
             // (Any with an answer: whether it may run is for the next call to see, which clears this.)
-            st.script_fetches_left = st.pending_script_fetches.iter().any(|f| f.result.is_some() || f.entry.is_some());
+            for f in st.pending_script_fetches.iter_mut().filter(|f| f.result.is_some() || f.entry.is_some()) {
+                f.waited += 1;
+                left = true;
+            }
+            st.script_fetches_left = left;
             break;
         }
     }

@@ -7,7 +7,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-/// Serves `html` at `/` and at `/<name>-<ms>.js` a script that keeps the thread busy for `ms` and logs `name`.
+/// Serves `html` at `/` and at `/<name>-<ms>.js` a script that keeps the thread busy for `ms` and logs `name`
+/// (`late`: after 650 ms).
 fn serve(html: String) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -23,8 +24,11 @@ fn serve(html: String) -> String {
                     line.clear();
                 }
                 let path = first.split(' ').nth(1).unwrap_or("/").trim_start_matches('/');
+                if path.starts_with("late") {
+                    std::thread::sleep(Duration::from_millis(650));
+                }
                 let (ty, body) = match path.strip_suffix(".js").and_then(|p| p.split_once('-')) {
-                    Some((name, ms)) => ("text/javascript", format!("busy({ms}); log.push('{name}'); Promise.resolve().then(() => log.push('{name} job'));")),
+                    Some((name, ms)) => ("text/javascript", format!("busy({ms}); log.push('{name}'); window.extra?.('{name}'); Promise.resolve().then(() => log.push('{name} job'));")),
                     None => ("text/html", html),
                 };
                 let mut stream = stream;
@@ -41,6 +45,11 @@ fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
 
 /// The log after each tick that changed it, once every script of `insert` (names and ms) is there before the first of them runs.
 fn turns(ordered: bool, insert: &[(&str, u32)]) -> Vec<String> {
+    turns_with(ordered, insert, "")
+}
+
+/// [`turns`] on a page that runs `setup` first.
+fn turns_with(ordered: bool, insert: &[(&str, u32)], setup: &str) -> Vec<String> {
     let origin = serve(
         "<!doctype html><body><script>window.log = []; window.busy = (ms) => { const t = performance.now(); while (performance.now() - t < ms); };
          window.add = (ordered, names) => { for (const n of names) { const s = document.createElement('script'); s.async = !ordered; s.src = '/' + n + '.js';
@@ -53,6 +62,7 @@ fn turns(ordered: bool, insert: &[(&str, u32)]) -> Vec<String> {
     let loaded = engine.loader.load(&format!("{origin}/"), viewport).expect("page loads");
     let mut page = engine.build_page(loaded, viewport);
     let names: Vec<String> = insert.iter().map(|(n, ms)| format!("'{n}-{ms}'")).collect();
+    eval(&engine, &mut page, &format!("{setup}; 0"));
     eval(&engine, &mut page, &format!("add({ordered}, [{}]); 0", names.join(",")));
     // (All of them have arrived when the first tick looks.)
     std::thread::sleep(Duration::from_millis(500));
@@ -86,7 +96,7 @@ fn long_scripts_that_arrived_together_run_in_a_turn_each() {
         if ordered {
             let last = seen.last().unwrap();
             let at = |n: &str| last.find(n).unwrap_or_else(|| panic!("{n}: {seen:?}"));
-            assert!(at("a job") < at("b,") && at("b job") < at("c,"), "in order: {seen:?}");
+            assert!(at("a job") < at(",b,") && at("b job") < at(",c,"), "in order: {seen:?}");
         }
     }
 }
@@ -102,4 +112,33 @@ fn short_scripts_that_arrived_together_share_a_turn() {
         }
     }
     panic!("three short scripts never ran in one tick: {last:?}");
+}
+
+/// A script that arrives while others wait for their turn does not overtake them, although its element was inserted before theirs.
+#[test]
+fn scripts_run_in_the_order_they_arrive_across_turns() {
+    // (`late` arrives while `a` runs, from 500 ms on.)
+    let seen = turns(false, &[("a", 400), ("late", 1), ("b", 130), ("c", 130)]);
+    let last = seen.last().unwrap();
+    let at = |n: &str| last.find(n).unwrap_or_else(|| panic!("{n}: {seen:?}"));
+    assert!(at("a job") < at("b job") && at("b job") < at("c job") && at("c job") < at("late job"), "{seen:?}");
+    // Each has its microtasks and its `load` event before the next one runs.
+    assert_eq!(last, "a,a job,a load,b,b job,b load,c,c job,c load,late,late job,late load");
+}
+
+/// Between scripts that are ready the page is painted (`requestAnimationFrame`), but timers and messages come after the last of them, as in other browsers.
+#[test]
+fn timers_and_messages_wait_for_the_scripts_that_are_ready() {
+    let setup = "window.extra = n => { setTimeout(() => log.push(n + ' timer'), 0); const c = new MessageChannel(); c.port1.onmessage = () => log.push(n + ' message'); c.port2.postMessage(0);
+        requestAnimationFrame(() => log.push(n + ' frame')); }";
+    for ordered in [true, false] {
+        let seen = turns_with(ordered, &[("a", 130), ("b", 130), ("c", 130)], setup);
+        let last = seen.last().unwrap();
+        let at = |n: &str| last.find(n).unwrap_or_else(|| panic!("{n}: {seen:?}"));
+        assert!(at("a frame") < at(",b,") && at("b frame") < at(",c,"), "ordered {ordered}: {seen:?}");
+        for late in ["a timer", "a message", "b timer", "b message"] {
+            assert!(!last.contains(late) || at(late) > at("c load"), "ordered {ordered}, {late}: {seen:?}");
+        }
+        assert!(at("a timer") > at("c load"), "ordered {ordered}: {seen:?}");
+    }
 }
