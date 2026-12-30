@@ -630,12 +630,15 @@ impl InvalidationMap {
         let outer_above = std::mem::take(&mut self.above);
         let outer_child = std::mem::take(&mut self.child);
         for (i, c) in sel.compounds.iter().enumerate() {
-            self.above = if crosses_trees(c) || in_has { Vec::new() } else { Above::of(sel, i) };
+            // What is around the element is only asked for pseudo-classes and after `+` and `~`.
+            let asks = !in_has && !crosses_trees(c)
+                && (!c.pseudos.is_empty() || i > 0 && matches!(sel.combinators[i - 1], Combinator::NextSibling | Combinator::SubsequentSibling));
+            self.above = if asks { Above::of(sel, i) } else { Vec::new() };
             let beside = sel.combinators[i..last].iter().all(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling));
-            if self.above.is_empty() && beside && !crosses_trees(c) && !in_has {
+            if asks && self.above.is_empty() && beside {
                 self.above.clone_from(&outer_above);
             }
-            self.child = if in_has || crosses_trees(c) {
+            self.child = if !asks {
                 Vec::new()
             } else if i == last {
                 outer_child.clone()
@@ -721,15 +724,13 @@ impl InvalidationMap {
         }
         let subject = self.subject.clone();
         let subject = subject.as_ref();
-        let (above, child) = (self.above.clone(), self.child.clone());
-        let named = named_by(c, same);
         for cls in &c.classes {
             self.classes.entry(cls.to_string()).or_default().add(rel, subject);
         }
         if let Some(id) = &c.id {
             self.ids.entry(id.to_string()).or_default().add(rel, subject);
         }
-        let names = if c.id.is_some() || !c.classes.is_empty() || tag_of(c).is_some() { CompoundNames::of(c).pop() } else { None };
+        let names = if !c.attrs.is_empty() && (c.id.is_some() || !c.classes.is_empty() || tag_of(c).is_some()) { CompoundNames::of(c).pop() } else { None };
         for a in &c.attrs {
             let mut keys = vec![a.name.clone()];
             if let Some(exact) = &a.exact_name {
@@ -746,6 +747,11 @@ impl InvalidationMap {
                 }
             }
         }
+        if c.pseudos.is_empty() {
+            return;
+        }
+        let (above, child) = (self.above.clone(), self.child.clone());
+        let named = named_by(c, same);
         for p in &c.pseudos {
             if matches!(p, Pseudo::Default | Pseudo::Indeterminate | Pseudo::Valid | Pseudo::Invalid | Pseudo::UserValid | Pseudo::UserInvalid) {
                 self.form_state.add(c, rel, subject, &[]);
