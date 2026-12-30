@@ -300,7 +300,8 @@ fn dispatch_with_wait(agent: &mut Agent, name: &str, a: &Value, explicit: Option
         out.text.push('\n');
         out.text.push_str(&wait_status(&observation, false));
         let after = agent.items(ti);
-        let delta = crate::snapshot::diff(&before, &after, 40);
+        let mut delta = crate::snapshot::diff_touched(&before, &after, &agent.touched);
+        delta.cap(40);
         if !delta.is_empty() {
             out.text.push_str("\nChanges from before the action through the wait:\n");
             out.text.push_str(&fence(&delta.lines.join("\n")));
@@ -312,6 +313,7 @@ fn dispatch_with_wait(agent: &mut Agent, name: &str, a: &Value, explicit: Option
 /// Run a tool. Errors are user-facing messages.
 pub fn call(agent: &mut Agent, name: &str, args: &Value) -> Result<Out, String> {
     let args = if args.is_null() { json!({}) } else { args.clone() };
+    agent.touched.clear();
     // Validate the condition before even the normal background task pump.
     let explicit = action_wait(name, &args, agent.cfg.settle_cap)?;
     // Each inner call applies its own policies/events/waits. Reject an invalid
@@ -1190,6 +1192,7 @@ fn type_(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         }
     };
     let frame = target.map(|t| t.0).unwrap_or(0);
+    agent.touched = target.into_iter().collect();
     let label = target.map(|(f, nd)| agent.describe_ref(ti, f, nd)).unwrap_or_else(|| "the page".into());
     let before = agent.before_state(ti);
     let engine=&agent.engine;
@@ -1395,6 +1398,7 @@ fn fill(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             }
         };
         frame = field_frame;
+        agent.touched.push((field_frame, fields[field_index].node));
         let document = agent.tabs[ti].frames[frame].doc.weak_identity();
         let result = agent.tabs[ti].frames.with_page(&agent.engine,frame,|page| crate::forms::set_field_with_outcome(&agent.engine,page,&fields,field_index,&operation.value)).and_then(|result|result);
         match result {

@@ -571,6 +571,8 @@ pub struct Diff {
     pub removed: usize,
     pub changed: usize,
     pub total_after: usize,
+    /// Nothing changed but which element has the focus.
+    pub focus_only: bool,
 }
 
 impl Diff {
@@ -579,45 +581,77 @@ impl Diff {
     }
 }
 
+/// Items of a tree by node, for diffs (see [`flat_items`]).
+pub type Items = [((usize, NodeId, u16, bool), String)];
+
 /// `~ changed`, `+ added`, `- removed` lines (at most `max_lines`).
-pub fn diff(before: &[((usize, NodeId, u16, bool), String)], after: &[((usize, NodeId, u16, bool), String)], max_lines: usize) -> Diff {
+pub fn diff(before: &Items, after: &Items, max_lines: usize) -> Diff {
+    let mut d = diff_touched(before, after, &[]);
+    d.cap(max_lines);
+    d
+}
+
+/// What identifies a control in its line: role, name and ref, not its states.
+fn identity(line: &str) -> Option<&str> {
+    let at = line.find("\" @e").map(|at| at + 1).or_else(|| line.find(" @e"))? + 3;
+    Some(&line[..line[at..].find(' ').map_or(line.len(), |end| at + end)])
+}
+
+/// Every line of the diff. Of a control in `touched` (the ones the action was
+/// for) only the new state is given, and a control that lost the focus is left
+/// out when another line says who has it.
+pub fn diff_touched(before: &Items, after: &Items, touched: &[(usize, NodeId)]) -> Diff {
     let b: HashMap<_, &String> = before.iter().map(|(k, v)| (*k, v)).collect();
     let a_keys: HashSet<_> = after.iter().map(|(k, _)| *k).collect();
     // Text identical before and after under another key is not a change
     // (re-rendered but same content).
     let before_texts: HashSet<&String> = before.iter().map(|(_, v)| v).collect();
     let after_texts: HashSet<&String> = after.iter().map(|(_, v)| v).collect();
-    let mut d = Diff { total_after: after.len(), ..Default::default() };
-    let mut lines = Vec::new();
+    let mut d = Diff { total_after: after.len(), focus_only: true, ..Default::default() };
+    let focused = |line: &str| line.ends_with(" focused");
+    let mut blurred = None;
+    let mut focus_given = false;
     for (k, v) in after {
         match b.get(k) {
             Some(old) if *old == v => {}
             Some(old) => {
                 d.changed += 1;
-                lines.push(format!("~ {old} ⇒ {v}"));
+                let same_but_focus = old.trim_end_matches(" focused") == v.trim_end_matches(" focused");
+                d.focus_only &= same_but_focus;
+                focus_given |= focused(v);
+                if same_but_focus && focused(old) { blurred = Some(d.lines.len()); }
+                let known = touched.contains(&(k.0, k.1)) && identity(old).is_some() && identity(old) == identity(v);
+                d.lines.push(if known { format!("~ {v}") } else { format!("~ {old} ⇒ {v}") });
             }
             None => {
                 if before_texts.contains(v) {
                     continue;
                 }
                 d.added += 1;
-                lines.push(format!("+ {v}"));
+                focus_given |= focused(v);
+                d.lines.push(format!("+ {v}"));
             }
         }
     }
+    if let Some(line) = blurred.filter(|_| focus_given) { d.lines.remove(line); }
     for (k, v) in before {
         if !a_keys.contains(k) && !after_texts.contains(v) {
             d.removed += 1;
-            lines.push(format!("- {v}"));
+            d.lines.push(format!("- {v}"));
         }
     }
-    if lines.len() > max_lines {
-        let extra = lines.len() - max_lines;
-        lines.truncate(max_lines);
-        lines.push(format!("… and {extra} more changes"));
-    }
-    d.lines = lines;
+    d.focus_only &= d.changed > 0 && d.added + d.removed == 0;
     d
+}
+
+impl Diff {
+    pub(crate) fn cap(&mut self, max_lines: usize) {
+        if self.lines.len() > max_lines {
+            let extra = self.lines.len() - max_lines;
+            self.lines.truncate(max_lines);
+            self.lines.push(format!("… and {extra} more changes"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -634,6 +668,25 @@ mod tests {
         assert!(d.lines[0].starts_with("~ button \"votar\" @e11 ⇒ button \"votado\""));
         assert!(d.lines.iter().any(|l| l == "+ text \"new\""));
         assert!(d.lines.iter().any(|l| l == "- text \"old\""));
+    }
+
+    #[test]
+    fn a_field_the_action_was_for_shows_its_new_state_only() {
+        let k = |n| (0usize, n as NodeId, 0u16, false);
+        let before = [(k(1), "textbox \"Name\" @e5 required focused".to_string()), (k(2), "spinbutton \"Places\" @e6 value=\"1\"".to_string()), (k(3), "combobox \"Topic\" @e7 value=\"--\" disabled".to_string())];
+        let after = [(k(1), "textbox \"Name\" @e5 required".to_string()), (k(2), "spinbutton \"Places\" @e6 value=\"3\" focused".to_string()), (k(3), "combobox \"Topic\" @e7 value=\"--\"".to_string())];
+        let d = diff_touched(&before, &after, &[(0, k(2).1)]);
+        // Who lost the focus follows from who has it; what the action did not
+        // aim at keeps both states.
+        assert_eq!(d.lines, ["~ spinbutton \"Places\" @e6 value=\"3\" focused", "~ combobox \"Topic\" @e7 value=\"--\" disabled ⇒ combobox \"Topic\" @e7 value=\"--\""]);
+        assert!(d.changed == 3 && !d.focus_only);
+        // Focus that goes nowhere is said, and so is a new name.
+        let d = diff_touched(&before[..1], &after[..1], &[(0, k(1).1)]);
+        assert!(d.focus_only && d.lines == ["~ textbox \"Name\" @e5 required"], "{:?}", d.lines);
+        let d = diff_touched(&before[..1], &after[..1], &[]);
+        assert_eq!(d.lines, ["~ textbox \"Name\" @e5 required focused ⇒ textbox \"Name\" @e5 required"]);
+        let d = diff_touched(&[(k(1), "button \"Buy\" @e5".into())], &[(k(1), "button \"Bought\" @e5".into())], &[(0, k(1).1)]);
+        assert_eq!(d.lines, ["~ button \"Buy\" @e5 ⇒ button \"Bought\" @e5"]);
     }
 
     #[test]

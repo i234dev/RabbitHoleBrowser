@@ -271,6 +271,8 @@ pub struct Agent {
     pub(crate) defer_settle: bool,
     /// The first summary of the session said how to go on from one.
     advised: bool,
+    /// The controls the current action is for (frame, node).
+    pub(crate) touched: Vec<(usize, NodeId)>,
     /// Suggest `network` for content that came from an API: once, and then
     /// only to a client that uses it. One without the tool cannot say so.
     pub(crate) hint_network: bool,
@@ -317,6 +319,7 @@ impl Agent {
             fonts_loaded,
             defer_settle: false,
             advised: false,
+            touched: Vec::new(),
             hint_network: true,
             uses_network: false,
             one_line: false,
@@ -1072,7 +1075,7 @@ impl Agent {
         }
         self.drain_all_consoles(ti);
         let after = self.items(ti);
-        let d = snapshot::diff(&before, &after, 40);
+        let mut d = snapshot::diff_touched(&before, &after, &self.touched);
         let mut head = what.to_string();
         if let Some(s) = &settled {
             if let Some(p) = &s.pending {
@@ -1083,13 +1086,7 @@ impl Agent {
         if let Some(pending) = wait::pending(self, ti) { lines.push(format!("Pending: {pending}.")); }
         // Only focus moved (the clicked control gained focus): judge the
         // effect like an unchanged page, then say where focus went.
-        let focus_only = d.added == 0
-            && d.removed == 0
-            && d.lines.iter().all(|l| match l.strip_prefix("~ ").and_then(|r| r.split_once(" ⇒ ")) {
-                Some((x, y)) => x.replace(" focused", "") == y.replace(" focused", ""),
-                None => false,
-            });
-        if d.is_empty() || focus_only {
+        if d.is_empty() || d.focus_only {
             // Silent failure detection.
             let focus_changed = !d.is_empty();
             let mut why = vec!["no DOM change".to_string(), "no navigation".to_string()];
@@ -1149,7 +1146,10 @@ impl Agent {
             lines.push(format!("Page changed substantially ({} added, {} removed, {} changed). New snapshot:", d.added, d.removed, d.changed));
             lines.push(self.snapshot_text(ti, 1500, None, false, false)?);
         } else {
+            let all = d.lines.clone();
+            d.cap(40);
             lines.push(fence(&d.lines.join("\n")));
+            d.lines = all;
         }
         // API hints for content that just appeared.
         if self.hint_network {
@@ -1178,6 +1178,7 @@ impl Agent {
         let before = self.items(ti);
         self.prepare(ti);
         let requested = node;
+        self.touched = vec![(frame, node)];
         if !hover_only && crate::ax::states_of(&self.tabs[ti].frames[frame], requested, "", false).iter().any(|s| s == "disabled") {
             return Err(format!("@{rr} {label} is disabled."));
         }

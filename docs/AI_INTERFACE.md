@@ -442,7 +442,11 @@ The result of an action is:
   ⟦/page 51c0…⟧
   ```
 
-  `~` changed (same node), `+` added, `-` removed; at most 40 lines. When
+  `~` changed (same node), `+` added, `-` removed; at most 40 lines. The control
+  that was typed into, filled or clicked shows its new state only
+  (`~ textbox "Email" @e5 value="a@example.test" focused`) unless its name
+  changed, and the control that lost the focus is left out when another line says
+  which one has it. Every other change shows both states. When
   most of the page changed, a new snapshot is returned instead.
 * **Only the look changed** (a class toggle, a highlight): the painted
   viewport before and after is compared —
