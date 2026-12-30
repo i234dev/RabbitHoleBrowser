@@ -2268,6 +2268,30 @@ fn ranges_selection_traversal_and_xpath() {
     );
 }
 
+/// Names in an XPath are compared as they are written, but for the HTML elements of an HTML document.
+#[test]
+fn xpath_names_keep_their_case_in_xml() {
+    let out = logs_of(
+        "<html><body><div id=a><p>x</p></div></body></html>",
+        r#"
+        const one = (n, x) => (n.ownerDocument || n).evaluate(x, n, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue?.nodeName ?? null;
+        const xml = '<t><Menu><MenuItem out="this.app.name"/><b if="x"/></Menu></t>';
+        const d = new DOMParser().parseFromString(xml, 'text/xml');
+        console.log('parsed', one(d, '//MenuItem'), one(d, '//menuitem'), one(d.documentElement, "//MenuItem[@out='this.app.name']"), one(d, "/t/Menu/b[@if='x']"));
+        console.log('clone', one(d.documentElement.cloneNode(true), './/MenuItem'));
+        console.log('from another document', document.evaluate('//MenuItem', d.documentElement, null, 9, null).singleNodeValue === d.querySelector('MenuItem'));
+        const c = document.implementation.createDocument(null, 'Root');
+        console.log('created', one(c, '//Root'), one(c, '//root'));
+        const h = new DOMParser().parseFromString('<p>y', 'text/html');
+        console.log('html', one(document, '//DIV'), one(document, '//div/P'), one(h, '//P'));
+        const foreign = document.importNode(d.documentElement, true);
+        document.getElementById('a').append(foreign);
+        console.log('imported', one(document, '//MenuItem'), one(document, '//menuitem'));
+        "#,
+    );
+    assert_eq!(out, ["parsed MenuItem null MenuItem b", "clone MenuItem", "from another document true", "created Root null", "html DIV P P", "imported MenuItem null"]);
+}
+
 #[test]
 fn attrs_forms_validation_and_misc_dom() {
     let out = logs_of(

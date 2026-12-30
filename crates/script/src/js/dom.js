@@ -1527,13 +1527,14 @@
     if (i < t.length) throw domError(`The string '${src}' is not a valid XPath expression.`, 'SyntaxError');
     return e;
   }
-  const isHTMLDoc = (n) => { const d = n.nodeType === 9 ? n : n.ownerDocument; return !d || !(d instanceof XMLDocument); };
+  // (By its type: what `DOMParser` makes of XML is no `XMLDocument` here.)
+  const isHTMLDoc = (n) => { const d = n.nodeType === 9 ? n : n.ownerDocument; return !d || d.contentType === 'text/html'; };
   function nameMatches(node, name, attr) {
     if (name === '*') return attr ? true : node.nodeType === 1;
     const local = name.includes(':') ? name.split(':')[1] : name;
     if (attr) return node.name === name || node.localName === local;
     if (node.nodeType !== 1) return false;
-    return isHTMLDoc(node) && (!node.namespaceURI || node.namespaceURI === 'http://www.w3.org/1999/xhtml') ? node.localName === local.toLowerCase() : node.localName === local || node.nodeName === name;
+    return isHTMLDoc(node) && node.namespaceURI === 'http://www.w3.org/1999/xhtml' ? node.localName === local.toLowerCase() : node.localName === local || node.nodeName === name;
   }
   function testNode(node, test, axis) {
     switch (test.type) {
