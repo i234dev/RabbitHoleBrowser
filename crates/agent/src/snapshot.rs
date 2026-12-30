@@ -717,7 +717,10 @@ pub fn diff_touched(before: &Items, after: &Items, touched: &[(usize, NodeId)]) 
                 focus_given |= focused(v);
                 if same_but_focus && focused(old) { blurred = Some(d.lines.len()); }
                 let known = touched.contains(&(k.0, k.1)) && identity(old).is_some() && identity(old) == identity(v);
-                d.lines.push(if known { format!("~ {v}") } else { format!("~ {old} ⇒ {v}") });
+                // "disabled ⇒ nothing" is easily read as still disabled.
+                let has = |line: &str| line.rfind('"').map_or(line, |at| &line[at..]).split(' ').any(|state| state == "disabled");
+                let enabled = if has(old) && !has(v) { " enabled" } else { "" };
+                d.lines.push(if known { format!("~ {v}{enabled}") } else { format!("~ {old} ⇒ {v}{enabled}") });
             }
             None => {
                 if before_texts.contains(v) || told(&new_rows, v) {
@@ -821,6 +824,13 @@ mod tests {
         assert_eq!(d.lines, ["~ textbox \"Name\" @e5 required focused ⇒ textbox \"Name\" @e5 required"]);
         let d = diff_touched(&[(k(1), "button \"Buy\" @e5".into())], &[(k(1), "button \"Bought\" @e5".into())], &[(0, k(1).1)]);
         assert_eq!(d.lines, ["~ button \"Buy\" @e5 ⇒ button \"Bought\" @e5"]);
+    }
+
+    #[test]
+    fn a_control_that_can_be_used_now_is_said_to_be_enabled() {
+        let item = |state: &str| vec![((0, 5, 0, false), format!("button \"Reserve the disabled seat\" @e5{state}"))];
+        assert_eq!(diff(&item(" disabled"), &item(""), 10).lines, ["~ button \"Reserve the disabled seat\" @e5 disabled ⇒ button \"Reserve the disabled seat\" @e5 enabled"]);
+        assert_eq!(diff(&item(""), &item(" focused"), 10).lines, ["~ button \"Reserve the disabled seat\" @e5 ⇒ button \"Reserve the disabled seat\" @e5 focused"]);
     }
 
     #[test]
