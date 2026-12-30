@@ -23,7 +23,7 @@ mod attr_origin;
 #[path = "font_cycles.rs"]
 mod font_cycles;
 
-use custom_functions::{DeclarationTree, FunctionEvaluation, FunctionSite};
+use custom_functions::{slots_of, DeclarationTree, FunctionEvaluation, FunctionSite};
 
 fn ua_sheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
@@ -628,15 +628,12 @@ pub(crate) struct Matched<'a> {
 
 impl Matched<'_> {
     fn cascade_order(&self, other: &Matched) -> std::cmp::Ordering {
-        // (`::part()` rules of several trees: the outer one is the context
-        // that wins, before specificity.)
-        let context = |m: &Matched| match m.tree {
-            DeclarationTree::Part(depth) if m.rank == Rank::PartImportant => u8::MAX - depth,
-            DeclarationTree::Part(depth) => depth,
-            _ => 0,
-        };
+        // (Rules of several trees: the outer one is the context that wins,
+        // before specificity.)
         self.rank.cmp(&other.rank)
-            .then_with(|| if matches!(self.rank, Rank::PartNormal | Rank::PartImportant) { context(self).cmp(&context(other)) } else { std::cmp::Ordering::Equal })
+            .then_with(|| if matches!(self.rank, Rank::ShadowNormal | Rank::PartNormal | Rank::PartImportant | Rank::ShadowImportant) {
+                self.tree.context(self.rank).cmp(&other.tree.context(other.rank))
+            } else { std::cmp::Ordering::Equal })
             .then_with(|| self.specificity.cmp(&other.specificity))
             .then_with(|| other.proximity.cmp(&self.proximity))
             .then_with(|| self.order.cmp(&other.order))
@@ -1468,9 +1465,14 @@ fn compute_element_shared<'a>(
             matched.push(Matched { rank: rank.important(d.important), specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
         }
     });
-    // `::slotted()` rules of the shadow tree this element is slotted into.
-    if let Some(slot) = doc.assigned_slot(node) {
+    // `::slotted()` rules of the shadow trees this element is slotted into.
+    for (depth, slot) in slots_of(doc, node).enumerate() {
+        let depth = depth as u8;
         let ix = scopes.for_scope(doc.containing_shadow_root(slot));
+        if depth > 0 && !ix.slotted.is_empty() {
+            // (Two of the trees can share an index.)
+            rules.push((usize::from(depth), u32::MAX));
+        }
         for &si in &ix.slotted {
             let r = &ix.rules[si];
             let Some((scoped, proximity)) = r.scoped_state(doc, slot, opts.state) else { continue };
@@ -1482,7 +1484,7 @@ fn compute_element_shared<'a>(
                 rules.push((ix as *const RuleIndex as usize | 2, si as u32));
                 for d in r.decls.iter() {
                     let rank = if d.important { Rank::ShadowImportant } else { Rank::ShadowNormal };
-                        matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Slotted });
+                    matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Slotted(depth) });
                 }
             }
         }
@@ -2372,7 +2374,8 @@ fn rollback_removes(winner: &Matched, other: &Matched, kind: Rollback) -> bool {
     match kind {
         Rollback::Origin => true,
         // !important reverses layer precedence but not the rollback boundary.
-        Rollback::Layer => layer_index(other) >= layer_index(winner),
+        // (Each tree has layers of its own.)
+        Rollback::Layer => other.tree == winner.tree && layer_index(other) >= layer_index(winner),
         Rollback::Rule => other.order == winner.order && other.tree == winner.tree,
     }
 }
