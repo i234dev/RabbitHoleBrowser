@@ -152,7 +152,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.86)
+## Status (v0.2.87)
 
 This release holds up phones less on long and heavy pages, and can remove the
 overlays that cover a page and block its scrolling; payments and sign-ins are
