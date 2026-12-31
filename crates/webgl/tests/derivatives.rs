@@ -97,3 +97,53 @@ fn derivatives_are_continuous_across_parallel_bands() {
         }
     }
 }
+
+#[test]
+fn the_extension_picks_levels_by_gradient_and_checks_its_arguments() {
+    let head = "#extension GL_EXT_shader_texture_lod : enable\nprecision highp float;uniform sampler2D t;uniform samplerCube k;varying vec2 uv;void main(){gl_FragColor=";
+    let compiles = |extension: bool, call: &str| {
+        let mut c = Context::new(1, 1).unwrap();
+        if extension {
+            c.enable_extension("EXT_shader_texture_lod");
+        }
+        let s = c.create_shader(FRAGMENT_SHADER).unwrap();
+        c.shader_source(s, &format!("{head}{call};}}")).unwrap();
+        c.compile_shader(s).unwrap();
+        c.shader_compile_status(s).unwrap()
+    };
+    for call in ["texture2DGradEXT(t,uv,uv,uv)", "texture2DProjGradEXT(t,vec3(uv,1.0),uv,uv)", "texture2DProjGradEXT(t,vec4(uv,1.0,1.0),uv,uv)", "textureCubeGradEXT(k,vec3(uv,1.0),vec3(uv,1.0),vec3(uv,1.0))"] {
+        assert!(compiles(true, call), "{call}");
+        assert!(!compiles(false, call), "{call}");
+    }
+    for call in ["texture2DGradEXT(t,uv,uv)", "texture2DGradEXT(t,uv,uv,1.0)", "texture2DGradEXT(t)", "texture2DGradEXT(k,uv,uv,uv)", "textureCubeGradEXT(k,vec3(uv,1.0),uv,uv)"] {
+        assert!(!compiles(true, call), "{call}");
+    }
+    // Slopes of one, two and four texels of an 8x8 image.
+    for (slope, expected) in [("0.125", [255, 0, 0, 255]), ("0.25", [0, 255, 0, 255]), ("0.5", [0, 0, 255, 255])] {
+        let mut c = Context::new(4, 4).unwrap();
+        c.enable_extension("EXT_shader_texture_lod");
+        let p = c.create_program();
+        for (kind, source) in [(VERTEX_SHADER, "attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}".to_string()), (FRAGMENT_SHADER, format!("#extension GL_EXT_shader_texture_lod : enable\nprecision highp float;uniform sampler2D t;void main(){{gl_FragColor=texture2DGradEXT(t,vec2(0.5),vec2({slope},0.0),vec2(0.0));}}"))] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, &source).unwrap();
+            c.compile_shader(s).unwrap();
+            c.attach_shader(p, s).unwrap();
+        }
+        c.link_program(p).unwrap();
+        c.use_program(p).unwrap();
+        let t = c.create_texture();
+        c.bind_texture(TEXTURE_2D, t).unwrap();
+        for (level, (dim, color)) in [(8u32, [255u8, 0, 0, 255]), (4, [0, 255, 0, 255]), (2, [0, 0, 255, 255]), (1, [255, 255, 0, 255])].into_iter().enumerate() {
+            let data: Vec<u8> = (0..dim * dim).flat_map(|_| color).collect();
+            c.tex_image_2d(TEXTURE_2D, level as i32, RGBA, dim, dim, 0, RGBA, UNSIGNED_BYTE, Some(&data)).unwrap();
+        }
+        c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST_MIPMAP_NEAREST as i32).unwrap();
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        c.buffer_data(ARRAY_BUFFER, &[-1f32, -1., 3., -1., -1., 3.].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+        c.enable_vertex_attrib_array(0, true).unwrap();
+        c.draw_arrays(TRIANGLES, 0, 3).unwrap();
+        assert_eq!(c.read_pixels(1, 1, 1, 1).unwrap(), expected, "{slope}");
+    }
+}

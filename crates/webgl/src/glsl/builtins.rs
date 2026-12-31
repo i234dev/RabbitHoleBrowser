@@ -296,7 +296,8 @@ fn texture(name: &str, args: &[Type], version: u32, vertex: bool, ext: super::Ex
     let t = |proj, lod, bias, grad, offset| Builtin::Texture(Tex { proj, lod, bias, grad, offset });
     if version < 300 {
         // ESSL 1.00 §8.7: texture2D*, textureCube*; *Lod only in vertex shaders
-        // (EXT_shader_texture_lod adds fragment variants, not exposed here).
+        // (EXT_shader_texture_lod adds *LodEXT and *GradEXT to fragment ones).
+        let grad = !vertex && ext.texture_lod && name.ends_with("GradEXT");
         let (dim, proj, lod) = match name {
             "texture2D" => (SamplerDim::D2, false, false),
             "texture2DProj" => (SamplerDim::D2, true, false),
@@ -307,6 +308,9 @@ fn texture(name: &str, args: &[Type], version: u32, vertex: bool, ext: super::Ex
             "texture2DLodEXT" if !vertex && ext.texture_lod => (SamplerDim::D2, false, true),
             "texture2DProjLodEXT" if !vertex && ext.texture_lod => (SamplerDim::D2, true, true),
             "textureCubeLodEXT" if !vertex && ext.texture_lod => (SamplerDim::Cube, false, true),
+            "texture2DGradEXT" if grad => (SamplerDim::D2, false, false),
+            "texture2DProjGradEXT" if grad => (SamplerDim::D2, true, false),
+            "textureCubeGradEXT" if grad => (SamplerDim::Cube, false, false),
             _ => return None,
         };
         let Some((sdim, false, Scalar::Float)) = args.first().and_then(sampler_info) else { return bad() };
@@ -318,13 +322,14 @@ fn texture(name: &str, args: &[Type], version: u32, vertex: bool, ext: super::Ex
             (_, false) => args.get(1) == Some(&fv(2)),
             (_, true) => args.get(1) == Some(&fv(3)) || args.get(1) == Some(&fv(4)),
         };
-        let extra = args.len() - 2;
-        let extra_ok = if lod { extra == 1 && args[2] == Type::float() } else { extra == 0 || (extra == 1 && !vertex && args[2] == Type::float()) };
+        let extra = args.len().saturating_sub(2);
+        let slope = fv(if dim == SamplerDim::Cube { 3 } else { 2 });
+        let extra_ok = if grad { extra == 2 && args[2] == slope && args[3] == slope } else if lod { extra == 1 && args[2] == Type::float() } else { extra == 0 || (extra == 1 && !vertex && args[2] == Type::float()) };
         if args.len() < 2 || !coord_ok || !extra_ok {
             return bad();
         }
         let bias = !lod && extra == 1;
-        return Some(Ok((t(proj, lod, bias, false, false), fv(4))));
+        return Some(Ok((t(proj, lod, bias, grad, false), fv(4))));
     }
     let (proj, lod, grad, offset, fetch, size) = match name {
         "texture" => (false, false, false, false, false, false),

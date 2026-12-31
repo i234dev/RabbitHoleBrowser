@@ -503,7 +503,7 @@ fn textures_of_both_versions() {
     );
     same(
         VS1,
-        "#extension GL_EXT_shader_texture_lod : require\nprecision mediump float; varying vec2 zquv; uniform sampler2D zqt; void main(){ gl_FragColor = texture2DLodEXT(zqt, zquv, 1.0) + texture2DProjLodEXT(zqt, vec3(zquv, 1.0), 2.0); }",
+        "#extension GL_EXT_shader_texture_lod : require\nprecision mediump float; varying vec2 zquv; uniform sampler2D zqt; void main(){ gl_FragColor = texture2DLodEXT(zqt, zquv, 1.0) + texture2DProjLodEXT(zqt, vec3(zquv, 1.0), 2.0) + texture2DGradEXT(zqt, zquv, zquv, zquv.yx) + texture2DProjGradEXT(zqt, vec4(zquv, 0.0, 1.0), zquv, zquv); }",
         &[],
         LOOP_LIMIT,
     );
