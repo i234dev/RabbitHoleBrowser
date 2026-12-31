@@ -1,6 +1,6 @@
 //! Runtime opt-in only. A fake network broker records every actual request.
 //! No external site, process launcher or platform-specific sandbox needed.
-use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteUnder, UnderCanvas, Viewport, REMOTE_FRAME_REDIRECT};
+use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteUnder, UnderCanvas, Viewport, MAX_REMOTE_NAME, REMOTE_FRAME_REDIRECT};
 use rabbithole_engine::gfx::Canvas;
 use rabbithole_engine::net::{
     BrokeredResponse, BrokeredSocket, Destination, FetchError, NetworkBroker, RedirectCheck,
@@ -2644,4 +2644,56 @@ fn an_overlay_with_a_remote_frame_in_it_waits_for_the_user() {
     assert_eq!(engine.remove_overlays(&mut pays, true), Removed { left: Some(Left::SignIn), ..Default::default() });
     let mut tiny = engine.load_html(&page(&format!("<iframe src='{CHILD}/x' style='width:1px;height:1px'></iframe>")), url(OWNER), VIEW);
     assert_eq!(engine.remove_overlays(&mut tiny, false).hidden, 1);
+}
+
+/// An advertisement can carry its whole document in the name of its frame.
+#[test]
+fn remote_frames_hand_over_a_long_name_once_and_whole() {
+    for len in [4096, 4097, 20_000, 200_000, MAX_REMOTE_NAME] {
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!(r#"<iframe name="{}" src="https://child.test/a"></iframe>"#, "x".repeat(len)), url(OWNER), VIEW);
+        let sent = first(&owner, &mut page);
+        assert_eq!(sent.name.len(), len);
+        assert!(page.release_remote_request(sent.id, sent.navigation));
+        check(&owner, &mut page, "document.querySelector('iframe').style.width='350px';true");
+        wait(&owner, &mut page, |p| p.remote_frames().iter().any(|f| f.rect.w == 350.));
+        assert!(page.remote_frames()[0].name.is_empty(), "a new size does not repeat the name");
+        assert!(page.take_console().is_empty());
+    }
+}
+
+#[test]
+fn a_frame_with_a_name_over_the_limit_loads_without_it_and_says_so() {
+    let (mut owner, _) = isolated(OWNER);
+    let html = format!(r#"<iframe name="{}" src="https://child.test/a?secret"></iframe>"#, "x".repeat(MAX_REMOTE_NAME + 1));
+    let mut page = owner.load_html(&html, url(OWNER), VIEW);
+    let sent = first(&owner, &mut page);
+    assert!(sent.name.is_empty());
+    assert_eq!(sent.request.url.path, "/a");
+    let lines = page.take_console();
+    assert!(lines.iter().any(|(level, line)| level == "warn" && line.contains("https://child.test starts without its name") && !line.contains("secret")), "{lines:?}");
+}
+
+#[test]
+fn a_changed_name_goes_with_the_next_navigation_of_the_frame() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"<iframe name="one" src="https://child.test/a"></iframe>"#, url(OWNER), VIEW);
+    let sent = first(&owner, &mut page);
+    assert_eq!(sent.name, "one");
+    assert!(page.release_remote_request(sent.id, sent.navigation));
+    check(&owner, &mut page, "document.querySelector('iframe').name='two';true");
+    let same = page.remote_frames().remove(0);
+    assert_eq!((same.navigation, same.placement_only), (sent.navigation, true), "the document that runs is not replaced");
+    check(&owner, &mut page, "document.querySelector('iframe').src='https://child.test/b';true");
+    wait(&owner, &mut page, |p| p.remote_frames().iter().any(|f| f.navigation != sent.navigation));
+    assert_eq!(page.remote_frames()[0].name, "two");
+}
+
+#[test]
+fn without_isolation_a_frame_gets_a_name_of_any_length() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let html = format!(r#"<iframe name="{}" srcdoc="<script>parent.seen=window.name.length</script>"></iframe>"#, "x".repeat(MAX_REMOTE_NAME + 1));
+    let mut page = engine.load_html(&html, url(OWNER), VIEW);
+    wait(&engine, &mut page, |p| !p.frames_loading());
+    check(&engine, &mut page, &format!("window.seen==={}", MAX_REMOTE_NAME + 1));
 }

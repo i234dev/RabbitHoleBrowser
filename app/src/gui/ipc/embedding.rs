@@ -12,8 +12,14 @@ use std::sync::Arc;
 pub(crate) const MAX_DEPTH: usize = 4;
 pub(crate) const MAX_FRAMES: usize = 48;
 const MAX_MESSAGE: usize = rabbithole_engine::MAX_REMOTE_MESSAGE;
-const MAX_NAME: usize = 4096;
+const MAX_NAME: usize = rabbithole_engine::MAX_REMOTE_NAME;
+/// What the frames of a page may keep in the browser in names, all together.
+pub(crate) const MAX_PAGE_NAMES: usize = 8 * 1024 * 1024;
+/// A longer name is not repeated to the other frames of the page: it is data
+/// for the frame, not something to find it by.
+pub(crate) const MAX_SIBLING_NAME: usize = 4096;
 const MAX_FORM: usize = 512 * 1024;
+/// Everything in a snapshot but the names, which have their own limit.
 const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;
 
 /// Browser-issued start parameters. All embedded sites of a top document
@@ -171,7 +177,7 @@ pub(super) fn read_siblings(r: &mut Reader) -> Result<Vec<RemoteSibling>, WireEr
     for _ in 0..count {
         let token = r.u64()?;
         if !seen.insert(token) { return Err(WireError::Invalid("duplicate remote sibling")); }
-        peers.push(RemoteSibling { token, name: read_text(r, MAX_NAME)? });
+        peers.push(RemoteSibling { token, name: read_text(r, MAX_SIBLING_NAME)? });
     }
     if count != 0 && !seen.contains(&0) { return Err(WireError::Invalid("missing remote receiver")); }
     Ok(peers)
@@ -278,10 +284,21 @@ fn anchor_bytes(anchor: RemoteAnchor) -> Option<usize> {
 /// and finish their load events, without aborting the owning document.
 fn valid_descriptor_request(frame: &RemoteFrame) -> bool {
     if frame.placement_only {
-        return frame.request.body.is_none() && matches!(frame.request.method.as_str(), "GET" | "POST")
+        return frame.name.is_empty() && frame.request.body.is_none() && matches!(frame.request.method.as_str(), "GET" | "POST")
             && clean_url(&frame.request.url);
     }
     valid_request(&frame.request)
+}
+
+/// Why the browser does not take this frame, for the page's console.
+pub(crate) fn refusal(frame: &RemoteFrame) -> String {
+    let url = frame.request.url.to_string().len();
+    let form = frame.request.body.as_ref().map_or(0, |b| b.data.len());
+    if url > policy::MAX_URL { return format!("not loaded: its address has {url} bytes, the limit is {}", policy::MAX_URL); }
+    if form > MAX_FORM { return format!("not loaded: its form has {form} bytes, the limit is {MAX_FORM}"); }
+    if frame.ancestors.len() > MAX_DEPTH { return format!("not loaded: more than {MAX_DEPTH} frames deep"); }
+    if descriptor_size(frame).is_none() { return "not loaded: its address, policy or position is not valid".into(); }
+    format!("not loaded: the page has more than {MAX_FRAMES} frames of other sites, or too much data in them")
 }
 
 pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
@@ -293,8 +310,9 @@ pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
         || !valid_descriptor_request(frame) {
         return None;
     }
-    // Upper bound includes all vector lengths, scalars and optional fields.
-    Some(256 + frame.name.len() + 8 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
+    // Upper bound includes all vector lengths, scalars and optional fields,
+    // not the name: see MAX_PAGE_NAMES.
+    Some(256 + 8 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
         + frame.frame_policy.iter().map(|p| p.len() + 8).sum::<usize>()
         + frame.ancestors.iter().map(|o| o.len() + 8).sum::<usize>()
         + frame.request.body.as_ref().map_or(0, |b| b.data.len() + b.content_type.len())
@@ -321,7 +339,10 @@ impl Snapshot {
         let mut selected = Vec::new();
         let mut denied = HashSet::new();
         let mut budget = MAX_SNAPSHOT - 64;
-        for frame in frames {
+        let mut names = MAX_PAGE_NAMES;
+        for mut frame in frames {
+            // Better a frame without its name than no frame.
+            if frame.name.len() > names { frame.name = String::new(); }
             // A denial completes this navigation. Reordering frames or freeing
             // capacity must not retry a completed form or evict another frame.
             let key = (frame.id, frame.navigation);
@@ -329,6 +350,7 @@ impl Snapshot {
                 denied.insert(key);
             } else if let Some(size) = descriptor_size(&frame).filter(|n| *n <= budget) {
                 budget -= size;
+                names -= frame.name.len();
                 selected.push(frame);
             } else {
                 denied.insert(key);
@@ -393,7 +415,9 @@ impl Encode for Snapshot {
 impl Decode for Snapshot {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         // This is the last field of FromContent::RemoteFrames.
-        if r.remaining() > MAX_SNAPSHOT { return Err(WireError::Length(r.remaining() as u64)); }
+        let total = r.remaining();
+        if total > MAX_SNAPSHOT + MAX_PAGE_NAMES { return Err(WireError::Length(total as u64)); }
+        let mut names = 0;
         let revision = r.u64()?;
         if revision == 0 { return Err(WireError::Invalid("remote snapshot revision")); }
         let n = r.len(16)?;
@@ -446,6 +470,7 @@ impl Decode for Snapshot {
             };
             let ancestors = read_ancestors(r)?;
             let name = read_text(r, MAX_NAME)?;
+            names += name.len();
             if referrer { if let Some(origin) = origin_url(&ancestors[0]) { request.set_client(Initiator::of(&origin)); request = request.with_referer(origin); } }
             let scripts_disabled = bool::decode(r)?;
             let forms_disabled = bool::decode(r)?;
@@ -467,6 +492,7 @@ impl Decode for Snapshot {
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }
+        if names > MAX_PAGE_NAMES || total - names > MAX_SNAPSHOT { return Err(WireError::Length(total as u64)); }
         Ok(Self { revision, sender: Sender::default(), frames })
     }
 }

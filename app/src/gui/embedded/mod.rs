@@ -334,12 +334,20 @@ fn next_epoch(app: &mut App) -> u64 {
     epoch
 }
 
-/// The Android lab reads these lines. Desktop has no log backend here.
-fn skipped(node: &Node, reason: &str) {
+/// A frame that does not start leaves a line in the page's console.
+/// The Android lab reads the log. Desktop has no log backend here.
+fn skipped(app: &mut App, idx: usize, node: &Node, reason: &str) {
     #[cfg(target_os = "android")]
     log::info!("isolation embedded skipped reason={reason} owner={} id={}", node.owner.tab, node.spec.id);
-    #[cfg(not(target_os = "android"))]
-    let _ = (node, reason);
+    let why = match reason {
+        "policy" => "the policy of the page or its sandbox does not allow it",
+        "size" => "too many frames, or too large for what is left of the page's budget",
+        "partitions" => "the page has frames of too many sites",
+        "processes" => "all the processes for frames are in use",
+        other => other,
+    };
+    let url = node.spec.request.url.origin();
+    if let Some(tab) = app.tabs.get_mut(idx) { tab.console.push("warn", format!("Frame of {url} not loaded: {why}")); }
 }
 
 fn pixels(view: ViewSize) -> u64 {
@@ -614,18 +622,18 @@ impl Tree {
         let site = sites::key_for_url(&request.url);
         if (spec.forms_disabled && request.method != "GET")
             || !rabbithole_engine::allows_frame_target(&spec.frame_policy, &spec.ancestors[0], &request.url, handoffs != 0) {
-            skipped(&self.nodes[pos], "policy");
+            skipped(app, idx, &self.nodes[pos], "policy");
             self.stop(app, idx, pos);
             return;
         }
         let root = root_view(app, idx);
         let Some(view) = self.view_of(pos, root) else {
-            skipped(&self.nodes[pos], "size");
+            skipped(app, idx, &self.nodes[pos], "size");
             self.stop(app, idx, pos);
             return;
         };
         if !spec.origin_sandboxed && !self.resources.contains_key(&site) && self.resources.len() >= MAX_PARTITIONS {
-            skipped(&self.nodes[pos], "partitions");
+            skipped(app, idx, &self.nodes[pos], "partitions");
             self.stop(app, idx, pos);
             return;
         }
@@ -656,6 +664,7 @@ impl Tree {
                 Place::Full => {
                     #[cfg(target_os = "android")]
                     log::info!("isolation embedded admission rejected tab={tab} epoch={epoch} site-limit");
+                    skipped(app, idx, &self.nodes[pos], "processes");
                     self.fail(app, idx, pos, Kind::ProcessLimit, Some(&request));
                     return;
                 }
@@ -706,6 +715,7 @@ impl Tree {
             } else {
                 log::info!("isolation embedded start failed tab={tab} epoch={epoch}");
             }
+            skipped(app, idx, &self.nodes[pos], if full { "processes" } else { "its process did not start" });
             let kind = if full { Kind::ProcessLimit } else { Kind::Unavailable };
             self.fail(app, idx, pos, kind, Some(&request));
             return;
@@ -853,7 +863,8 @@ impl Tree {
                 let hidden = !self.nodes[pos].shown();
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
-                if !frame.placement_only || spec.name != frame.name || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
+                // (The name came with the navigation and does not change after.)
+                if !frame.placement_only || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
                     || spec.origin_sandboxed != frame.origin_sandboxed || spec.sandbox_flags != frame.sandbox_flags
                     || spec.forms_disabled != frame.forms_disabled || spec.popups_disabled != frame.popups_disabled || spec.apps_disabled != frame.apps_disabled || spec.top_disabled != frame.top_disabled || spec.top_unasked != frame.top_unasked || spec.request.url != frame.request.url
                     || spec.request.method != frame.request.method || spec.frame_policy != frame.frame_policy {
@@ -894,6 +905,13 @@ impl Tree {
             // One copy of any POST lives only in the pending navigation.
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
+            // Kept for a reload of the frame, so all of the page's count.
+            let names: usize = self.nodes.iter().map(|n| n.spec.name.len()).sum();
+            if names + frame.name.len() > embedding::MAX_PAGE_NAMES {
+                frame.name = String::new();
+                let line = format!("Frame of {} starts without its name: the frames of the page have too much in their names", frame.request.url.origin());
+                app.tabs[idx].console.push("warn", line);
+            }
             let pos = self.nodes.len();
             self.nodes.push(Node { owner, spec: frame, delegation, fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false, waiting: None });
             self.launch(app, idx, pos, request.unwrap(), 0);
@@ -963,7 +981,7 @@ impl Tree {
             let peers = members.iter().filter_map(|&(j, r)| {
                 let token = if r == receiver { 0 } else { self.proof(receiver, r) };
                 if r != receiver && token == 0 { return None; }
-                let name = self.nodes[j].spec.name.clone();
+                let name = Some(&self.nodes[j].spec.name).filter(|n| n.len() <= embedding::MAX_SIBLING_NAME).cloned().unwrap_or_default();
                 Some(rabbithole_engine::RemoteSibling { token, name })
             }).collect();
             document.handle.send(ToContent::RemoteSiblings { origin: origin.clone(), peers });

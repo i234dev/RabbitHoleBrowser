@@ -136,8 +136,18 @@ impl Worker {
         if self.dirty && !self.active {
             self.engine.flush_display_list(page);
         }
-        let (frames, denied) = Snapshot::select(page.remote_frame_layers(), &self.remote.denied);
+        let layers = page.remote_frame_layers();
+        let refused: Vec<_> = layers.iter().filter(|f| !f.placement_only)
+            .map(|f| ((f.id, f.navigation), f.name.len(), f.request.url.clone(), embedding::refusal(f))).collect();
+        let (frames, denied) = Snapshot::select(layers, &self.remote.denied);
         let next: Vec<_> = frames.iter().map(Placement::from).collect();
+        for (key, name, url, why) in &refused {
+            if denied.contains(key) && !self.remote.denied.contains(key) {
+                page.warn_frame(url, why);
+            } else if *name > 0 && frames.iter().any(|f| (f.id, f.navigation) == *key && f.name.is_empty()) {
+                page.warn_frame(url, "starts without its name: the frames of the page have too much in their names");
+            }
+        }
         for &(id, navigation) in denied.difference(&self.remote.denied) {
             page.release_remote_request(id, navigation);
             let _ = self.tx.send(Inbox::Ui(ToContent::RemoteLoaded { id, navigation, document: 0 }));

@@ -1369,6 +1369,7 @@ mod tests {
         };
         let placement = RemoteFrame {
             id: 12,
+            name: String::new(),
             request: Arc::new(Request::new("POST", frame_url).with_dest(Destination::IFrame)),
             placement_only: true,
             anchor: RemoteAnchor::Viewport,

@@ -48,6 +48,12 @@ const MAX_POLICIES: usize = 16;
 const MAX_SOURCE_LIST: usize = 4096;
 const MAX_FORM_BYTES: usize = 512 * 1024;
 
+/// Longest frame name handed to the process of a cross-site frame. Names carry
+/// data (an advertisement can put its whole document there). They have no limit
+/// in the specification, but this one reaches the browser process. A frame with
+/// a longer name loads with an empty one: half of it would be broken data.
+pub const MAX_REMOTE_NAME: usize = 1024 * 1024;
+
 /// Bound the payload before retaining a navigation or scheduling beforeunload.
 pub(super) fn allowed_remote_payload(request: &Request) -> bool {
     match (&*request.method, request.body.as_ref()) {
@@ -815,10 +821,15 @@ impl Engine {
             request.set_client(page.client());
         }
         self.discard_frame_document(page, i);
+        let mut name: String = page.doc.attr(node, "name").unwrap_or_default().into();
+        if name.len() > MAX_REMOTE_NAME {
+            page.warn_frame(&request.url, &format!("starts without its name: {} bytes, the limit is {MAX_REMOTE_NAME}", name.len()));
+            name = String::new();
+        }
         let frame = &mut page.frames.children[i];
         let id = frame.id;
         frame.remote = Some(Box::new(RemoteNavigation {
-            name: page.doc.attr(node, "name").unwrap_or_default().into(),
+            name,
             serial: new_frame_id(), request: Arc::new(request), placement_only: false,
             frame_policy, loaded_document: None, sandbox,
         }));
@@ -968,6 +979,13 @@ impl Page {
         frames
     }
 
+    /// Tell the page's console what happened to a frame of another site.
+    pub fn warn_frame(&mut self, url: &Url, what: &str) {
+        let line = format!("Frame of {} {what}", url.origin());
+        if std::env::var_os("RH_JS_LOG").is_some() { eprintln!("[js:warn] {line}"); }
+        self.script.console.push(("warn".into(), line));
+    }
+
     /// Called once the browser owns the navigation or the embedder rejected
     /// it. Keep geometry and message routing alive without retaining a form
     /// body or making a resize look like a new navigation. Already queued
@@ -990,6 +1008,8 @@ impl Page {
                     remote.request = Arc::new(placement);
                 }
                 remote.placement_only = true;
+                // The new document has its name by now.
+                remote.name = String::new();
                 return true;
             }
             if frame.page.as_mut().is_some_and(|page| page.release_remote_request(id, navigation)) {

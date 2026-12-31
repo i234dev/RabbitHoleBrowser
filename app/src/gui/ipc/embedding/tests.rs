@@ -85,7 +85,7 @@ fn snapshot_anchor_round_trips_independently_of_interactivity() {
     let modes = [RemoteAnchor::Document, RemoteAnchor::Viewport, RemoteAnchor::Sticky(a), RemoteAnchor::Sticky(mixed)];
     for interactive in [false, true] {
         let frames = modes.into_iter().enumerate().map(|(i, anchor)| RemoteFrame {
-            anchor, interactive, placement_only: i != 0, ..frame(i as u64 + 1)
+            anchor, interactive, placement_only: i != 0, name: String::new(), ..frame(i as u64 + 1)
         }).collect();
         let data = to_bytes(&snapshot(frames));
         let decoded = from_bytes::<Snapshot>(&data).unwrap();
@@ -257,6 +257,34 @@ fn oversized_posts_and_snapshots_exhaust_only_their_own_budget() {
 }
 
 #[test]
+fn long_names_travel_whole_up_to_the_limits_of_a_frame_and_of_its_page() {
+    let named = |id, len| RemoteFrame { name: "x".repeat(len), ..frame(id) };
+    for len in [4096, 4097, 20_000, 200_000, MAX_NAME] {
+        let (selected, denied) = Snapshot::select(vec![named(1, len)], &HashSet::new());
+        assert!(denied.is_empty());
+        assert_eq!(from_bytes::<Snapshot>(&to_bytes(&snapshot(selected))).unwrap().frames[0].name.len(), len);
+    }
+    // The page's share: the frame past it starts, without its name.
+    let full = (MAX_PAGE_NAMES / MAX_NAME) as u64;
+    let (selected, denied) = Snapshot::select((1..=full + 1).map(|id| named(id, MAX_NAME)).collect(), &HashSet::new());
+    assert!(denied.is_empty());
+    assert_eq!(selected.iter().filter(|f| f.name.len() == MAX_NAME).count() as u64, full);
+    assert!(selected.last().unwrap().name.is_empty());
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(selected))).is_ok());
+    let over = snapshot((1..=full + 1).map(|id| named(id, MAX_NAME)).collect());
+    assert!(from_bytes::<Snapshot>(&to_bytes(&over)).is_err(), "the browser counts them too");
+}
+
+#[test]
+fn a_refused_frame_says_which_limit_it_passed() {
+    let mut long = frame(1);
+    Arc::make_mut(&mut long.request).url = Url::parse_absolute(&format!("{CHILD}?{}", "x".repeat(policy::MAX_URL))).unwrap();
+    assert!(refusal(&long).contains("its address has"), "{}", refusal(&long));
+    let deep = RemoteFrame { ancestors: vec![TOP.into(); MAX_DEPTH + 1], ..frame(1) };
+    assert!(refusal(&deep).contains("frames deep"));
+}
+
+#[test]
 fn frame_source_lists_have_independent_count_and_byte_limits() {
     let mut candidate = frame(1);
     candidate.frame_policy = vec!["x".repeat(4096); 16];
@@ -352,6 +380,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
     let mut large = frame(3);
     large.name = "x".repeat(MAX_NAME + 1);
     assert_eq!(descriptor_size(&large), None);
+    assert!(refusal(&large).starts_with("not loaded"));
     assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![large]))).is_err());
     let oversized = Embedding { name: "x".repeat(MAX_NAME + 1), ..params.clone() };
     assert!(from_bytes::<Embedding>(&to_bytes(&oversized)).is_err());
@@ -408,6 +437,7 @@ fn messages_check_routes_origin_and_size_before_delivery() {
 fn placement_carries_no_body_and_denial_survives_free_capacity() {
     let mut placed = frame(3);
     placed.placement_only = true;
+    placed.name.clear();
     placed.request = Arc::new(Request::new("POST", placed.request.url.clone()));
     let data = to_bytes(&snapshot(vec![placed.clone()]));
     let decoded = from_bytes::<Snapshot>(&data).unwrap();
@@ -419,6 +449,8 @@ fn placement_carries_no_body_and_denial_survives_free_capacity() {
     assert_eq!(to_bytes(&decoded), data);
 
     let denied = HashSet::from([(3, 7)]);
+    let named = RemoteFrame { name: "late".into(), ..placed.clone() };
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![named]))).is_err(), "a placement brings no name");
     let (selected, rejected) = Snapshot::select(vec![placed.clone(), frame(4)], &denied);
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].id, 4);
@@ -470,7 +502,7 @@ fn sibling_lists_and_message_routes_have_independent_bounds() {
     for n in 0..valid.len() { assert!(from_bytes::<ToContent>(&valid[..n]).is_err()); }
     for bad in [
         vec![sibling(1)], vec![sibling(0), sibling(0)], vec![sibling(0), sibling(8), sibling(8)],
-        vec![sibling(0), RemoteSibling { name: "x".repeat(MAX_NAME + 1), token: 3 }],
+        vec![sibling(0), RemoteSibling { name: "x".repeat(MAX_SIBLING_NAME + 1), token: 3 }],
         (0..=MAX_FRAMES as u64).map(sibling).collect(),
     ] {
         assert!(from_bytes::<ToContent>(&list(bad)).is_err());
