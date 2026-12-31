@@ -1288,6 +1288,38 @@ fn reused_table_layout_keeps_widening_for_its_columns() {
 
 /// An empty box moved by relative offsets adds no scrollable overflow
 /// (WPT css-overflow overflow-empty-child-box).
+/// A table with a caption gives its margins, position and effects to the box around both, and
+/// its collapsed borders are worked out again in each layout: a change of any of them lands once.
+#[test]
+fn style_changes_of_captioned_tables_match_a_full_layout() {
+    let changes = [
+        "margin: 5px 0 9px 30px", "margin: 0 auto", "float: right", "float: right; margin-left: 12px", "clear: both", "opacity: .5", "opacity: .7", "opacity: 1",
+        "position: relative; left: 14px; top: 3px", "position: relative; left: 4px; top: 6px", "position: absolute; left: 60px; top: 20px; z-index: 2", "transform: translate(8px, 2px)", "transform: translate(3px)",
+        "filter: blur(1px)", "margin: 5px; opacity: .5; transform: translate(4px); z-index: 1; position: relative", "",
+    ];
+    for collapse in ["collapse", "separate"] {
+        for caption in ["", "<caption>Caption</caption>", "<caption style='caption-side: bottom'>Caption</caption>"] {
+            for around in ["block", "flex", "grid"] {
+                for shown in ["table", "inline-table"] {
+                    let (engine, mut page) = load(&format!(
+                        "<!doctype html><style>body {{ margin: 0 }} main {{ display: {around}; width: 500px }} table {{ display: {shown}; border-collapse: {collapse}; border: 3px solid }}</style>
+                         <main><p>before</p><table id=t>{caption}<tr><td id=c>one<td>two</table><p>after</p></main>"
+                    ));
+                    let (table, cell) = (id(&page, "t"), id(&page, "c"));
+                    for (i, change) in changes.iter().enumerate() {
+                        let what = format!("{collapse} {caption} in {around}, {shown}: {change}");
+                        page.doc.set_attr(table, "style", Some(change));
+                        check(&engine, &mut page, &what);
+                        // The same table again when only what is in it changes.
+                        page.doc.set_attr(cell, "style", Some(if i % 2 == 0 { "padding: 6px" } else { "border: 5px solid" }));
+                        check(&engine, &mut page, &format!("{what}, then its cell"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn empty_relative_box_adds_no_scrollable_overflow() {
     let (engine, mut page) = load(
