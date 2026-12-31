@@ -41,6 +41,8 @@ beacon.
 ### Changes to be aware of
 
 - Parts of a page can still blank out for a moment in a strong flick on Android.
+- Some adverts and other frames embedded from another site stay blank, or show
+  that the process limit was reached on Android.
 - A page that runs a colour transition over thousands of elements needs more work
   for each frame: with 5,000, 8.9 ms instead of 7.6 in a page made to measure it.
 - An agent that reads a page can now receive text at `opacity: 0`, which a person
