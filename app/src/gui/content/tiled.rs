@@ -892,7 +892,12 @@ impl TiledBase {
                 break;
             }
             if let Some(t) = self.tiles.get_mut(&k) {
-                t.content = Content::Dropped;
+                if t.dirty.is_some() {
+                    // (The canvas has it as it was: it is not to be taken from there.)
+                    self.tiles.remove(&k);
+                } else {
+                    t.content = Content::Dropped;
+                }
                 scrollstats::count(Stat::TilesEvicted);
             }
             over = over.saturating_sub(TILE_BYTES);
@@ -1198,6 +1203,34 @@ mod tests {
         let out = store.update(out.canvas, Some(0), &mk(list1, Some(vec![everything])));
         let (canvas, _) = settle_margin(&mut store, out.canvas, &|| mk(list1, Some(Vec::new())));
         assert_eq!(canvas.data, window(&whole1, (0, 0), size), "pixels of the old list are on the canvas");
+    }
+
+    /// A tile that changed and whose old pixels are let go of before the new ones are there.
+    #[test]
+    fn a_changed_tile_let_go_of_by_the_budget_is_rastered_again() {
+        if RasterPool::global().threads() == 0 {
+            return;
+        }
+        let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
+        let size = (300u32, 1500u32);
+        let list0: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
+        let mut changed = items(90);
+        changed.push(DisplayItem::Rect { rect: Rect::new(20.0, 1400.0, 60.0, 40.0), color: Color::rgb(230, 50, 50), radius: 0.0 });
+        let list1: &'static [DisplayItem] = Box::leak(changed.into_boxed_slice());
+        let new = raster_whole(list1, 300, 2100, &TileView::new(1.0), fonts);
+        let mk = |list: &'static [DisplayItem], view: (i32, i32), damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage, focus_row: 100, view_rows: view, scroll_dir: 0, list_changed: true };
+        for damage in [Rect::new(20.0, 1400.0, 60.0, 40.0), Rect::new(0.0, 1290.0, 300.0, 240.0)] {
+            let mut store = TiledBase::new();
+            store.set_prepaint(true);
+            store.use_pool = true;
+            let out = store.update(Canvas::new(size.0, size.1), None, &mk(list0, (0, 1500), None));
+            store.set_limits(4 * TILE_BYTES, None);
+            let out = store.update(out.canvas, Some(0), &mk(list1, (0, 200), Some(vec![damage])));
+            assert!(store.bytes() <= 4 * TILE_BYTES);
+            // The page scrolls there: painted at once.
+            let out = store.update(out.canvas, Some(0), &mk(list1, (1300, 1500), Some(Vec::new())));
+            assert_eq!(out.canvas.data, window(&new, (0, 0), size));
+        }
     }
 
     /// The UI may have scrolled further than the page knows, to tiles the page rasters in the background:
