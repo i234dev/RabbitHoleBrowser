@@ -3612,7 +3612,7 @@ impl App {
             }
             FromContent::OpenTab(request) => self.open_page_tab(idx, request),
             // (Only a frame's document has another one above it.)
-            FromContent::NavigateTop(_) => {}
+            FromContent::NavigateTop(_) | FromContent::FrameName(_) => {}
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
             FromContent::NoDocument { .. } => self.no_document(idx),

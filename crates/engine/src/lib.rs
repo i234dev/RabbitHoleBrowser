@@ -3615,6 +3615,9 @@ enum UnloadArena {
 }
 
 impl Page {
+    /// `window.name` as the scripts of this document left it.
+    pub fn window_name(&self) -> Option<String> { self.script.host.as_ref()?.window_name() }
+
     /// Whether this document is refused `url` because it is a local resource;
     /// says so in the page's console.
     pub(crate) fn refuses_local(&mut self, url: &Url) -> bool {

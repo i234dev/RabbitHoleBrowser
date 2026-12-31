@@ -98,6 +98,8 @@ pub(crate) fn origin_url(origin: &str) -> Option<Url> {
     (url.is_http() && !url.host.is_empty() && url.origin() == origin).then_some(url)
 }
 
+pub(super) fn read_name(r: &mut Reader) -> Result<String, WireError> { read_text(r, MAX_NAME) }
+
 fn read_ancestors(r: &mut Reader) -> Result<Vec<String>, WireError> {
     let n = r.len(8)?;
     if !(1..=MAX_DEPTH).contains(&n) { return Err(WireError::Invalid("remote frame depth")); }

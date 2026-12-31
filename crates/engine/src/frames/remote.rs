@@ -87,6 +87,14 @@ pub(crate) struct InheritedPolicy {
     object: Vec<String>,
 }
 
+impl super::ChildFrame {
+    /// Remember the name of the document that is about to go.
+    fn keep_name(&mut self) {
+        let Some(name) = self.page.as_ref().and_then(|p| p.script.host.as_ref()).and_then(|h| h.window_name()) else { return };
+        self.name_kept = (self.name_given.as_ref() != Some(&name)).then_some(name);
+    }
+}
+
 impl Page {
     fn source_lists(&self, object: bool) -> Vec<String> {
         use rabbithole_net::csp::fallback_list;
@@ -820,12 +828,12 @@ impl Engine {
         if redirected {
             request.set_client(page.client());
         }
-        self.discard_frame_document(page, i);
-        let mut name: String = page.doc.attr(node, "name").unwrap_or_default().into();
+        let mut name = page.next_frame_name(i).unwrap_or_default();
         if name.len() > MAX_REMOTE_NAME {
             page.warn_frame(&request.url, &format!("starts without its name: {} bytes, the limit is {MAX_REMOTE_NAME}", name.len()));
             name = String::new();
         }
+        self.discard_frame_document(page, i);
         let frame = &mut page.frames.children[i];
         let id = frame.id;
         frame.remote = Some(Box::new(RemoteNavigation {
@@ -903,6 +911,7 @@ impl Engine {
         self.leave_frame_fullscreen(page, i);
         let frame = &mut page.frames.children[i];
         let id = frame.id;
+        frame.keep_name();
         frame.pending = None;
         frame.stale = false;
         frame.initial_document = false;
@@ -977,6 +986,19 @@ impl Page {
         let mut frames = Vec::new();
         self.collect_remote_frames(&mut frames, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], None, true, compositor, &[]);
         frames
+    }
+
+    /// The name for the next document of frame `i`: the one its document has
+    /// (`window.name` outlives it, whatever the site of the next), or the
+    /// attribute if the page changed that since.
+    pub(super) fn next_frame_name(&mut self, i: usize) -> Option<String> {
+        let attr = self.doc.attr(self.frames.children[i].node, "name").map(str::to_string);
+        let given = attr.clone().unwrap_or_default();
+        let frame = &mut self.frames.children[i];
+        frame.keep_name();
+        if frame.name_given.as_ref() != Some(&given) { frame.name_kept = None; }
+        frame.name_given = Some(given);
+        frame.name_kept.clone().or(attr)
     }
 
     /// Tell the page's console what happened to a frame of another site.

@@ -594,6 +594,10 @@ pub struct ChildFrame {
     remote: Option<Box<remote::RemoteNavigation>>,
     sandbox: remote::Sandbox,
     requested_policy: Vec<String>,
+    /// The `name` attribute when the last document was created, and the name
+    /// that one left if it was another.
+    name_given: Option<String>,
+    name_kept: Option<String>,
     pending: Option<PendingFrameDocument>,
     /// A location navigation superseded the child resource that delayed
     /// the owner. Its replacement has its own navigation lifecycle.
@@ -2023,7 +2027,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, marks: Vec::new(), plane: None, implied_fullscreen: false, popup: false });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), name_given: None, name_kept: None, pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, marks: Vec::new(), plane: None, implied_fullscreen: false, popup: false });
                     if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
                         page.doc.track_frame_owner(node);
                     }
@@ -2459,6 +2463,7 @@ impl Engine {
         let mut loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         loaded.referrer = blank_referrer(page.url.clone(), &page.navigation_source_url(), loader.sandbox.opaque_origin);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
+        let name_given = name.clone().unwrap_or_default();
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
         let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
@@ -2500,7 +2505,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, marks: Vec::new(), plane: None, implied_fullscreen: false, popup });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), name_given: Some(name_given), name_kept: None, pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, marks: Vec::new(), plane: None, implied_fullscreen: false, popup });
         if !popup {
             page.doc.track_frame_owner(node);
         }
@@ -3217,7 +3222,7 @@ impl Engine {
         // A blob: document also takes the creator's origin, which was
         // matched with its container's above.
         let takes_creator_origin = about_or_javascript || loaded.url.scheme == "blob";
-        let name = if popup { self.frames.borrow().name(id) } else { page.doc.attr(node, "name").map(|s| s.to_string()) };
+        let name = if popup { self.frames.borrow().name(id) } else { page.next_frame_name(i) };
         let scripts_disabled = sandbox.scripts_disabled || frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
         let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);

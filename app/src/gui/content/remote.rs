@@ -48,6 +48,8 @@ pub(super) struct State {
     pub(super) revision: u64,
     sent: Vec<Placement>,
     denied: HashSet<(u64, u64)>,
+    /// The browser has this name for the document of this frame.
+    name: std::cell::RefCell<String>,
 }
 
 impl State {
@@ -82,7 +84,8 @@ impl State {
             if parent.forms_disabled { engine.disable_remote_forms(); }
             if !parent.popups_disabled { engine.allow_remote_popups(); }
         }
-        State { enabled: true, ..Default::default() }
+        let name = config.embedding.as_ref().map(|parent| parent.name.clone()).unwrap_or_default();
+        State { enabled: true, name: name.into(), ..Default::default() }
     }
 
     /// Whether the page has remote children placed, i.e. may need mattes.
@@ -128,8 +131,19 @@ impl Worker {
         self.send(FromContent::Loading { load: self.loads, phase: None });
     }
 
+    /// Tell the browser the name the document has now, if it is a new one.
+    pub(super) fn send_frame_name(&self) {
+        if !self.remote.enabled || self.config.embedding.is_none() { return; }
+        let Some(mut name) = self.page.as_ref().and_then(|p| p.window_name()) else { return };
+        if name.len() > rabbithole_engine::MAX_REMOTE_NAME { name = String::new(); }
+        if *self.remote.name.borrow() == name { return; }
+        self.remote.name.replace(name.clone());
+        (self.sink)(self.tab_id, self.epoch, FromContent::FrameName(name));
+    }
+
     pub(super) fn sync_remote_frames(&mut self) {
         if !self.remote.enabled { return; }
+        self.send_frame_name();
         let Some(page) = self.page.as_mut() else { return };
         // Hidden owners still create and navigate frames. Keep their
         // placement current without producing a raster while inactive.

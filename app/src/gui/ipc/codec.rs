@@ -2079,6 +2079,7 @@ impl Encode for FromContent {
             FromContent::Arrived(_) => unreachable!("browser-only answer"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
             FromContent::NavigateTop(request) => { w.tag(50); request.encode(w); }
+            FromContent::FrameName(name) => { w.tag(53); name.encode(w); }
             FromContent::Pdf { bytes, pages } => { w.tag(52); w.byte_vec(bytes); pages.encode(w); }
             FromContent::Redirected { load, url, referrer_policy } => { w.tag(41); load.encode(w); url.encode(w); referrer_policy.encode(w); }
             FromContent::NoDocument { load } => { w.tag(42); load.encode(w); }
@@ -2231,6 +2232,7 @@ impl FromContent {
             47 => FromContent::LoadSeen(u32::decode(r)?),
             48 => FromContent::FormState(Vec::decode(r)?),
             50 => FromContent::NavigateTop(Request::decode(r)?),
+            53 => FromContent::FrameName(super::embedding::read_name(r)?),
             52 => FromContent::Pdf { bytes: r.byte_vec()?, pages: Option::decode(r)? },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
@@ -2333,7 +2335,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
-            F::FormState(_) => 48, F::TextField(_) => 49, F::NavigateTop(_) => 50, F::Pdf { .. } => 52,
+            F::FormState(_) => 48, F::TextField(_) => 49, F::NavigateTop(_) => 50, F::FrameName(_) => 53, F::Pdf { .. } => 52,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) | F::NetworkAccess(_) => unreachable!("not a protocol variant"),
         }
@@ -2583,6 +2585,7 @@ mod tests {
             F::NavigateTop(request()),
             F::OverlaysDone { ask: 7, done: OverlaysDone { hidden: true, freed: false, consent: true, once: true, left: Some(Left::Typed) }, rules: vec![".wall".into()] },
             F::Pdf { bytes: vec![1, 2, 3], pages: Some(4) },
+            F::FrameName("ñame".into()),
         ]
     }
 
@@ -2810,7 +2813,7 @@ mod tests {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
         assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58, 59, 60, 61, 62, 63, 64]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49, 50, 51, 52]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48, 49, 50, 51, 52, 53]).collect::<Vec<_>>());
     }
 
     #[test]

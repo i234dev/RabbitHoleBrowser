@@ -1045,6 +1045,8 @@ impl Worker {
         // (Before the page is left: the next one may be in another process.)
         if matches!(msg, FromContent::Navigate { .. } | FromContent::HistoryGo(_) | FromContent::History(_)) {
             self.send_form_state(true);
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            self.send_frame_name();
         }
         (self.sink)(self.tab_id, self.epoch, msg);
     }

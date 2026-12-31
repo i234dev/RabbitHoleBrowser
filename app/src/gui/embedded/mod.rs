@@ -309,6 +309,52 @@ impl Departures {
     }
 }
 
+/// The name each frame has now, if its document changed it: the next document
+/// of the frame gets that one, unless the page gave the frame another.
+#[derive(Default)]
+struct Names(Vec<Name>);
+
+struct Name {
+    owner: Route,
+    id: u64,
+    /// Of the name the page gave.
+    given: u64,
+    now: String,
+}
+
+impl Names {
+    fn hash(name: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn changed(&mut self, spec: &RemoteFrame, owner: Route, now: String) {
+        let old = self.0.iter().position(|n| n.owner == owner && n.id == spec.id).map(|i| self.0.remove(i));
+        let given = old.map_or_else(|| Self::hash(&spec.name), |n| n.given);
+        if self.0.len() == embedding::MAX_FRAMES { self.0.remove(0); }
+        let kept: usize = self.0.iter().map(|n| n.now.len()).sum();
+        let now = if kept + now.len() > embedding::MAX_PAGE_NAMES { String::new() } else { now };
+        self.0.push(Name { owner, id: spec.id, given, now });
+    }
+
+    /// For a navigation the page starts, with the name it gives.
+    fn next(&mut self, owner: Route, id: u64, given: &str) -> Option<String> {
+        let i = self.0.iter().position(|n| n.owner == owner && n.id == id)?;
+        if self.0[i].given != Self::hash(given) {
+            self.0.remove(i);
+            return None;
+        }
+        Some(self.0[i].now.clone())
+    }
+
+    /// For one the document of the frame starts.
+    fn now(&self, owner: Route, id: u64) -> Option<&String> {
+        self.0.iter().find(|n| n.owner == owner && n.id == id).map(|n| &n.now)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tree {
     /// Secret key of the descendant proofs, random per tree (OS-seeded SipHash).
@@ -322,6 +368,7 @@ pub(super) struct Tree {
     resources: HashMap<String, Resources>,
     nodes: Vec<Node>,
     departures: Departures,
+    names: Names,
     input: input::Input,
     display: view::Display,
     /// The user has just pressed a refused frame to open it.
@@ -444,6 +491,7 @@ impl Tree {
         let mut pending = vec![route];
         while let Some(owner) = pending.pop() {
             self.departures.forget_owner(owner);
+            self.names.0.retain(|n| n.owner != owner);
             self.ports.detach(owner);
             self.peers.remove(&owner.epoch);
             self.nodes.retain(|node| {
@@ -905,6 +953,7 @@ impl Tree {
             // One copy of any POST lives only in the pending navigation.
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
+            if let Some(name) = self.names.next(owner, frame.id, &frame.name) { frame.name = name; }
             // Kept for a reload of the frame, so all of the page's count.
             let names: usize = self.nodes.iter().map(|n| n.spec.name.len()).sum();
             if names + frame.name.len() > embedding::MAX_PAGE_NAMES {
@@ -1063,6 +1112,10 @@ impl Tree {
         if redirected {
             // Redirect metadata may only make this less privileged.
             next.navigation_redirect = Some(rabbithole_engine::net::NavigationRedirectContext::from_parts("cross-site", false));
+        }
+        let node = &self.nodes[pos];
+        if let Some(name) = self.names.now(node.owner, node.spec.id).cloned() {
+            self.nodes[pos].spec.name = name;
         }
         // Every real navigation gets a fresh epoch, even within the same
         // site. Delayed input and queued replies cannot cross it.
@@ -1348,6 +1401,11 @@ impl Tree {
             }
             FromContent::ScrollTo { x, y } => { doc.scroll_to(x, y); }
             FromContent::ScrollBy { dx, dy, .. } if active => self.scroll_by(app, pos, dx, dy),
+            FromContent::FrameName(name) => {
+                let node = &self.nodes[pos];
+                self.names.changed(&node.spec, node.owner, name);
+                return;
+            }
             FromContent::Navigate { request, .. } => self.navigate(app, idx, pos, request),
             // The host has rebuilt it from this frame's document and matched
             // it with the user's input.
@@ -1856,6 +1914,42 @@ mod tests {
         tree.asked = false;
         for node in &mut tree.nodes { node.document = None; }
         assert_eq!(tree.may_cost(), Give::Typed);
+    }
+
+    /// `window.name` belongs to the frame, not to the document or its site.
+    #[test]
+    fn the_next_document_of_a_frame_gets_the_name_it_has_now() {
+        let _renderers = crate::gui::content::StandInRenderers::new();
+        let mut covering = Covering::new("frame-name");
+        let idx = covering.app.active;
+        covering.tree.nodes[0].spec.name = "x".repeat(20_000);
+        let go = |covering: &mut Covering| {
+            let request = Request::get(Url::parse_absolute("https://127.0.0.1:1/next").unwrap());
+            covering.tree.event(&mut covering.app, idx, covering.route, FromContent::Navigate { request, push_history: true });
+        };
+        covering.tree.event(&mut covering.app, idx, covering.route, FromContent::FrameName(String::new()));
+        go(&mut covering);
+        assert_eq!(covering.tree.nodes[0].spec.name, "", "a name the document took away reaches no other site");
+        let owner = covering.tree.nodes[0].owner;
+        let id = covering.tree.nodes[0].spec.id;
+        assert_eq!(covering.tree.names.next(owner, id, &"x".repeat(20_000)).as_deref(), Some(""), "nor when the page moves the frame");
+        assert_eq!(covering.tree.names.next(owner, id, "another"), None, "the page gave it a new one");
+        assert_eq!(covering.tree.names.now(owner, id), None);
+    }
+
+    #[test]
+    fn the_names_kept_for_a_page_have_a_limit() {
+        let (handle, _rx) = ContentHandle::detached(CHILD | 9, 9, None);
+        let mut tree = Tree::with_frame_for_test(handle);
+        let (owner, mut spec) = (tree.nodes[0].owner, tree.nodes[0].spec.clone());
+        for id in 1..=embedding::MAX_FRAMES as u64 + 5 {
+            spec.id = id;
+            tree.names.changed(&spec, owner, "x".repeat(1024 * 1024));
+        }
+        assert_eq!(tree.names.0.len(), embedding::MAX_FRAMES);
+        assert!(tree.names.0.iter().map(|n| n.now.len()).sum::<usize>() <= embedding::MAX_PAGE_NAMES);
+        tree.detach(owner);
+        assert!(tree.names.0.is_empty());
     }
 
     #[test]

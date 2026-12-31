@@ -691,6 +691,17 @@ impl ScriptHost {
         agent::multi_realm(self.agent.realm_mut())
     }
 
+    /// `window.name` as the document has it now. A frame keeps it when it goes
+    /// on to another document. None when a script made something else of it.
+    pub fn window_name(&self) -> Option<String> {
+        let realm = self.agent.realm_mut();
+        let outer = realm.current_realm;
+        if outer != self.index { realm.switch_realm(self.index); }
+        let name = realm.get_own_property(realm.global(), &rabbithole_js::PropertyKey::from("name"));
+        if outer != self.index { realm.switch_realm(outer); }
+        Some(name?.value.as_str()?.to_rust_string())
+    }
+
     /// Process-wide id of this host's realm.
     pub fn realm_serial(&self) -> u64 {
         self.serial

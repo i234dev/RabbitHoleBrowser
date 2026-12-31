@@ -649,6 +649,9 @@ pub enum FromContent {
     /// The page asks to navigate (links, forms, scripts); the UI routes it
     /// (internal pages, new tabs) and answers with `ToContent::Navigate`.
     Navigate { request: Request, push_history: bool },
+    /// A frame's document of another site changed its `window.name`, which
+    /// the next one of the frame gets.
+    FrameName(String),
     /// The browser's forwarder stopped a context navigation before IPC.
     ContextHandoff { site: String, command: ToContent },
     /// The tab has been busy with one task for `HANG_AFTER`, said once per

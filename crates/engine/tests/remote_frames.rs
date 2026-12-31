@@ -2697,3 +2697,21 @@ fn without_isolation_a_frame_gets_a_name_of_any_length() {
     wait(&engine, &mut page, |p| !p.frames_loading());
     check(&engine, &mut page, &format!("window.seen==={}", MAX_REMOTE_NAME + 1));
 }
+
+/// `window.name` outlives the document, also without another process.
+#[test]
+fn a_local_frame_keeps_the_name_its_document_left() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(r#"<iframe name=first srcdoc="<script>parent.seen=[name];name='own'</script>"></iframe>"#, url(OWNER), VIEW);
+    wait(&engine, &mut page, |p| !p.frames_loading());
+    let next = |name: &str| format!("var f=document.querySelector('iframe');{name}f.srcdoc='<script>parent.seen.push(window.name)<\\/script>'+Math.random();true");
+    check(&engine, &mut page, &next(""));
+    let done = |engine: &Engine, page: &mut Page, n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.eval_in_page(page, "seen.length") != n.to_string() && Instant::now() < deadline { engine.tick(page); std::thread::sleep(Duration::from_millis(2)); }
+    };
+    done(&engine, &mut page, 2);
+    check(&engine, &mut page, &next("f.name='second';"));
+    done(&engine, &mut page, 3);
+    assert_eq!(engine.eval_in_page(&mut page, "seen.join()"), "'first,own,second'");
+}
