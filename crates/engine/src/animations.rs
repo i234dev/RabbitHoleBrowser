@@ -18,6 +18,7 @@ use rabbithole_style::props::motion::{OffsetPosition as MotionPosition, OffsetRo
 use grid_tracks::Operation as GridOperation;
 use rabbithole_style::{AnimationComposition as Composite, TrackListItem};
 use std::collections::HashMap;
+use rabbithole_gfx::fxhash::FxHashMap;
 use std::rc::Rc;
 
 use rabbithole_dom::NodeId;
@@ -3537,7 +3538,22 @@ struct Sampled {
     values: Vec<rabbithole_css::Declaration>,
     style: Rc<ComputedStyle>,
     vars: rabbithole_style::ElementVars,
+    /// They are inherited values of transitions only.
+    transitions: bool,
+    /// The elements that took the last value and changed in nothing but `color`, until the next restyle
+    /// (it itself first): they take the next one without another cascade.
+    followers: Option<Rc<[Follower]>>,
 }
+
+/// An element that takes a color, or its `::marker` too.
+#[derive(Debug, Clone, Copy)]
+struct Follower {
+    node: NodeId,
+    marker: bool,
+}
+
+/// An element or its `::marker`, with the styles before and after.
+type Recolored = (NodeId, Rc<ComputedStyle>, Rc<ComputedStyle>);
 
 /// The custom properties some keyframes were resolved with.
 #[derive(Debug, Clone)]
@@ -3817,14 +3833,21 @@ pub struct AnimationState {
     /// The view transition of the page, if one captured its old state.
     pub(crate) vt: Option<Box<crate::view_transition::VtState>>,
     transitions: Vec<Transition>,
+    /// The places in `transitions` of those of each element, while a frame of many is applied (none
+    /// starts or ends then).
+    places: Option<FxHashMap<NodeId, Vec<u32>>>,
     animations: Vec<Animation>,
     /// Base (un-animated) style of elements with effects.
     base: HashMap<NodeId, Rc<ComputedStyle>>,
     /// Only properties already registered at the previous style change
     /// can transition between typed values. The registry is shared.
     registrations: Option<rabbithole_style::registered::Registry>,
-    /// Targets with animated custom properties installed in the style engine.
+    /// Targets whose animated custom properties and inherited values went down the tree.
     sampled: HashMap<NodeId, Sampled>,
+    /// Elements whose effects are to be applied again: a restyle took them out of the tree.
+    settled: Vec<NodeId>,
+    /// A query container has another size since the effects were last looked at: their values can depend on it.
+    pub(crate) containers_changed: bool,
     events: Vec<QueuedEvent>,
     /// Engine time (ms) of the next frame needed.
     next_due: Option<f64>,
@@ -3890,6 +3913,8 @@ struct ScriptFrames {
     parent: usize,
     /// The property registrations (pointer identity).
     registry: usize,
+    /// The root's font size and, if they can be in units of a container, what those are of.
+    units: (f32, Option<(f32, f32)>),
     /// The custom properties they refer to.
     vars: Option<Box<VarDeps>>,
     frames: Vec<ScriptKeyframe>,
@@ -3983,9 +4008,45 @@ impl AnimationState {
         self.with_transitions.iter().filter_map(|n| self.base.get(n).cloned().or_else(|| tree_style(styles, *n).cloned()).map(|s| (*n, s))).collect()
     }
 
+    /// Has `node` effects, or does it take a value that an effect of an ancestor sends down?
+    pub(crate) fn reaches(&self, doc: &rabbithole_dom::Document, node: NodeId) -> bool {
+        if self.has_effects(node) { return true; }
+        let mut up = doc.flat_parent(node).filter(|_| !self.sampled.is_empty());
+        while let Some(n) = up {
+            if self.sampled.contains_key(&n) { return true; }
+            up = doc.flat_parent(n);
+        }
+        false
+    }
+
     /// The style of `node` without animation effects, when it has any.
     pub(crate) fn base_style(&self, node: NodeId) -> Option<Rc<ComputedStyle>> {
         self.base.get(&node).cloned()
+    }
+
+    /// Put the styles without effects in `styles` while a cascade reads them. A child computed on its own
+    /// takes its inherited values from the tree, and what a running effect makes of its parent is of
+    /// this moment: nobody computes the child again when the effect goes on or ends. The values that
+    /// do go down with each frame come from the sampled style, those of transitions excepted: a child's
+    /// after-change style inherits from the parent's (CSS Transitions §3). [`give_back`] ends it.
+    pub(crate) fn lend_bases(&mut self, styles: &mut rabbithole_style::StyledTree) -> Vec<Lent> {
+        self.sampled.values_mut().for_each(|s| s.followers = None);
+        self.base.keys().filter(|n| !is_pseudo(**n)).filter_map(|&n| self.lend_base(styles, n, true)).collect()
+    }
+
+    fn lend_base(&self, styles: &mut rabbithole_style::StyledTree, node: NodeId, after_change: bool) -> Option<Lent> {
+        let base = self.base.get(&node)?;
+        let below = self.sampled.get(&node).filter(|s| !(after_change && s.transitions)).map_or(base, |s| &s.style);
+        let slot = styles.styles.get_mut(node)?.as_mut()?;
+        if Rc::ptr_eq(slot, below) { return None; }
+        let lent = if slot.display == below.display { below.clone() } else {
+            // (What is below an element on its way to `display: none` stays rendered.)
+            let mut style = (**below).clone();
+            style.display = slot.display;
+            Rc::new(style)
+        };
+        let shown = std::mem::replace(slot, lent.clone());
+        Some(Lent { node, lent, shown })
     }
 
     /// Elements whose running effects change only `transform`, `translate`,
@@ -4021,8 +4082,15 @@ impl AnimationState {
             .any(|n| !doc.is_connected(key_node(n)))
     }
 
+    /// The transitions of `node`, in order.
+    fn transitions_of(&self, node: NodeId) -> impl Iterator<Item = &Transition> {
+        let known = self.places.as_ref().map(|p| p.get(&node).map_or(&[][..], |v| &v[..]));
+        let all = if known.is_none() { &self.transitions[..] } else { &[] };
+        known.unwrap_or_default().iter().map(|&i| &self.transitions[i as usize]).chain(all.iter().filter(move |t| t.node == node))
+    }
+
     pub(crate) fn has_effects(&self, node: NodeId) -> bool {
-        self.transitions.iter().any(|t| t.node == node) || self.animations.iter().any(|a| a.node == node) || self.script_nodes.contains(&node)
+        self.transitions_of(node).next().is_some() || self.animations.iter().any(|a| a.node == node) || self.script_nodes.contains(&node)
     }
 }
 
@@ -4055,6 +4123,54 @@ fn tree_style(tree: &rabbithole_style::StyledTree, key: NodeId) -> Option<&Rc<Co
         Some(rabbithole_css::PseudoElement::Backdrop) => tree.marker.get(key_node(key)).and_then(|s| s.as_ref()),
         Some(p) => tree.pseudo(key_node(key), p),
     }
+}
+
+/// An element whose style in the tree is the one without its effects for a while.
+pub(crate) struct Lent {
+    node: NodeId,
+    lent: Rc<ComputedStyle>,
+    shown: Rc<ComputedStyle>,
+}
+
+/// The styles with their effects come back, but for the elements that have a new one.
+/// Returns those that were lent.
+pub(crate) fn give_back(styles: &mut rabbithole_style::StyledTree, lent: impl IntoIterator<Item = Lent>) -> HashMap<NodeId, Rc<ComputedStyle>> {
+    lent.into_iter().map(|l| {
+        if let Some(slot) = styles.styles.get_mut(l.node).and_then(|s| s.as_mut()).filter(|s| Rc::ptr_eq(s, &l.lent)) {
+            *slot = l.shown;
+        }
+        (l.node, l.lent)
+    }).collect()
+}
+
+/// `style` with another `color`, and the borders drawn in it.
+fn with_color(style: &ComputedStyle, color: Color, components: &Option<std::sync::Arc<rabbithole_style::ComputedColor>>) -> ComputedStyle {
+    let mut s = style.clone();
+    s.color = color;
+    s.color_components = components.clone();
+    let (sides, current) = (&mut s.border_color, &s.border_color_is_current);
+    for (side, current) in [(&mut sides.top, current.top), (&mut sides.right, current.right), (&mut sides.bottom, current.bottom), (&mut sides.left, current.left)] {
+        if current { *side = color; }
+    }
+    s
+}
+
+/// Are two computed styles the same but for `color` (and the borders drawn in it)?
+fn differs_in_color_only(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    if std::ptr::eq(old, new) { return true; }
+    // (An effect changes the color of a style without its borders.)
+    with_color(new, old.color, &old.color_components) == with_color(old, old.color, &old.color_components)
+}
+
+/// Has the element a transition of its own for the inherited values that go down with a parent's
+/// transition (`which`: color, visibility)? It goes its own way to the after-change value.
+fn goes_its_own_way(style: &ComputedStyle, which: (bool, bool)) -> bool {
+    if style.transitions.is_empty() { return false; }
+    static PLACES: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let place = |p: Prop| ALL.iter().position(|q| *q == p).expect("an animated property");
+    let &(color, visibility) = PLACES.get_or_init(|| (place(Prop::Color), place(Prop::Visibility)));
+    let own = |i: usize| transition_for(style, i).is_some_and(|t| t.duration.max(0.0) + t.delay > 0.0);
+    (!which.0 || own(color)) && (!which.1 || own(visibility))
 }
 
 fn style_of(page: &Page, key: NodeId) -> Option<&Rc<ComputedStyle>> {
@@ -4151,7 +4267,16 @@ impl Engine {
         }
         let now = now_ms(self);
         page.anim.generation += 1;
-        let mut touched: Vec<NodeId> = Vec::new();
+        let mut touched = std::mem::take(&mut page.anim.settled);
+        let containers = std::mem::take(&mut page.anim.containers_changed);
+        if !page.anim.script_nodes.is_empty() {
+            // The keyframes of a script can say `inherit` or use units of the root or of a container, and the
+            // element's own style be the one it was. (Those of CSS keep what they were resolved with.)
+            let changed: std::collections::HashSet<NodeId> = changes.iter().map(|c| c.0).collect();
+            let all = containers || page.doc.html_element().is_some_and(|r| changed.contains(&r));
+            let around = |n: NodeId| if is_pseudo(n) { Some(key_node(n)) } else { page.doc.flat_parent(n) };
+            touched.extend(page.anim.script_nodes.iter().filter(|&&n| all || around(n).is_some_and(|p| changed.contains(&p))));
+        }
         // Animations whose keyframes use container units follow a resized container.
         if page.anim.animations.iter().any(|a| a.cq.is_some()) {
             let env = crate::media_env(page.viewport, false);
@@ -4323,6 +4448,80 @@ impl Engine {
         }
         if page.anim.active() {
             page.anim.next_due = Some(now);
+        }
+    }
+
+    /// Does anything below `node` take the value its transition gives to `color` or `visibility` now?
+    fn followed_below(&self, page: &Page, node: NodeId, which: (bool, bool)) -> bool {
+        use rabbithole_css::PseudoElement::*;
+        // (All have a `::marker`; list items show it.)
+        let marker = page.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::ListItem);
+        [Before, After, FirstLetter, FirstLine].into_iter().chain(marker.then_some(Marker)).any(|p| page.styles.pseudo(node, p).is_some())
+            || page.doc.flat_child_elements(node).into_iter().any(|c| page.styles.get(c).is_some_and(|s| !goes_its_own_way(s, which)))
+    }
+
+    /// The effects of the pseudo-elements of `node` that were computed again have a new base.
+    fn rebased_pseudos(&self, page: &mut Page, node: NodeId, old: &[(rabbithole_css::PseudoElement, Option<Rc<ComputedStyle>>)]) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for (which, _) in old {
+            let which = if *which == rabbithole_css::PseudoElement::Marker && page.doc.top_layer.contains(&node) { &rabbithole_css::PseudoElement::Backdrop } else { which };
+            let Some(key) = rabbithole_script::pseudo_key(node, Some(*which)).filter(|k| page.anim.has_effects(*k)) else { continue };
+            if let Some(new) = style_of(page, key).cloned() {
+                page.anim.base.insert(key, new);
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// A restyle changed elements that a transition of an ancestor goes down to: what they and the ones around
+    /// them inherit is the ancestor's after-change style until the effects are applied again.
+    /// `changed` gets the styles without that transition.
+    pub(crate) fn settle_transitions(&self, page: &mut Page, changed: &mut [Change]) {
+        if !page.anim.sampled.values().any(|s| s.transitions) { return; }
+        let mut roots: Vec<NodeId> = Vec::new();
+        for (node, ..) in changed.iter() {
+            let mut up = Some(key_node(*node));
+            while let Some(n) = up {
+                if !roots.contains(&n) && page.anim.sampled.get(&n).is_some_and(|s| s.transitions) { roots.push(n); }
+                up = page.doc.flat_parent(n);
+            }
+        }
+        if roots.is_empty() { return; }
+        let base_url = page.base_url.to_string();
+        // (The outermost first: the ones below read it.)
+        let depth = |mut n: NodeId| { let mut d = 0; while let Some(p) = page.doc.flat_parent(n) { n = p; d += 1; } d };
+        roots.sort_by_cached_key(|&n| (depth(n), n));
+        for &root in &roots {
+            page.anim.sampled.remove(&root);
+            if let (Some(slot), Some(base)) = (page.styles.styles.get_mut(root).and_then(|s| s.as_mut()), page.anim.base.get(&root)) {
+                // (One that changed itself has its new style already.)
+                if !changed.iter().any(|c| c.0 == root) { *slot = base.clone(); }
+            }
+        }
+        // (All below the outermost is computed with it.)
+        let inner = |n: NodeId| { let mut up = page.doc.flat_parent(n); while let Some(p) = up { if roots.contains(&p) { return true; } up = page.doc.flat_parent(p); } false };
+        let outer: Vec<NodeId> = roots.iter().copied().filter(|&n| !inner(n)).collect();
+        page.anim.settled.extend(&roots);
+        for root in outer {
+            let opts = rabbithole_style::StyleOptions { state: &page.state, resolve_url: &crate::resolve_url, document_base: &base_url };
+            let Some(engine) = page.incr.style_engine_mut() else { return };
+            let parent = page.doc.flat_parent(root).and_then(|p| page.anim.lend_base(&mut page.styles, p, true));
+            let updates = engine.sample_properties(&page.doc, &mut page.styles, &opts, root, Vec::new(), None, true);
+            give_back(&mut page.styles, parent);
+            for change in updates {
+                page.incr.style_patched(change.node);
+                crate::incremental::redraw_inline_svg(page, change.node);
+                let again = self.rebased_pseudos(page, change.node, &change.pseudo_old);
+                page.anim.settled.extend(again);
+                if let Some(new) = change.new.filter(|_| page.anim.has_effects(change.node)) {
+                    if !changed.iter().any(|c| c.0 == change.node) { page.anim.base.insert(change.node, new); }
+                    page.anim.settled.push(change.node);
+                }
+            }
+        }
+        for (node, _, new) in changed.iter_mut() {
+            if new.is_some() { *new = style_of(page, *node).cloned(); }
         }
     }
 
@@ -4838,7 +5037,7 @@ impl Engine {
 
     fn css_animation_style(&self, page: &Page, node: NodeId, base: &ComputedStyle, now: f64) -> ComputedStyle {
         let mut style = base.clone();
-        for t in page.anim.transitions.iter().filter(|t| t.node == node) {
+        for t in page.anim.transitions_of(node) {
             // A follower keeps the pace of the parent transition it mirrors
             // (scripts seek that one).
             let clock = if t.hidden {
@@ -4896,6 +5095,7 @@ impl Engine {
 
     fn apply_node_overlay(&self, page: &mut Page, node: NodeId, now: f64, pending: &mut Vec<NodeId>) -> bool {
         let Some(base) = page.anim.base.get(&node).cloned() else { return false };
+        let shown = if is_pseudo(node) { None } else { page.styles.get(node).cloned() };
         self.refresh_css_frames(page, node, &base);
         let mut style = self.css_animation_style(page, node, &base, now);
         if page.anim.script_nodes.contains(&node) {
@@ -4903,17 +5103,67 @@ impl Engine {
         }
         // (Animated custom properties are not sampled on pseudo-elements.)
         let mut samples = if is_pseudo(node) { Vec::new() } else { style.sampled_declarations(&base) };
-        // (What a transition changes, the descendants follow with one of their own.)
-        let inherited = (!is_pseudo(node) && (page.anim.script_nodes.contains(&node) || page.anim.animations.iter().any(|a| a.node == node)))
-            .then(|| inherited_samples(&style, &base)).unwrap_or_default();
+        let mut inherited = if is_pseudo(node) { Vec::new() } else { inherited_samples(&style, &base) };
+        // (What a transition changes, the descendants with one of their own do not follow.)
+        let which = (style.color != base.color || style.color_components != base.color_components, (style.visibility, style.visibility_collapse) != (base.visibility, base.visibility_collapse));
+        let mut transitions = false;
+        if !inherited.is_empty() && !page.anim.script_nodes.contains(&node) && !page.anim.animations.iter().any(|a| a.node == node) {
+            if self.followed_below(page, node, which) { transitions = samples.is_empty(); } else { inherited.clear(); }
+        }
+        let which = if let (Some(s), true) = (page.anim.sampled.get(&node), samples.is_empty() && inherited.is_empty()) {
+            transitions = s.transitions;
+            let has = |name: &str| s.values.iter().any(|d| d.name == *name);
+            (has("color"), has("visibility"))
+        } else { which };
         let own = (!inherited.is_empty()).then(|| (style.color, style.color_components.clone(), style.visibility, style.visibility_collapse));
         samples.extend(inherited);
         let restore = samples.is_empty() && page.anim.sampled.remove(&node).is_some();
         let mut recascaded = false;
+        // The elements below that changed (`plain`: with the styles before and after, and nothing else of them).
+        let (mut below, mut plain): (Vec<NodeId>, Option<[Vec<Recolored>; 2]>) = (Vec::new(), Some(Default::default()));
+        let followers = page.anim.sampled.get(&node).filter(|s| transitions && which == (true, false) && !restore && Rc::ptr_eq(&s.base, &base)
+            && samples.len() == 1 && vars_of(page, node).as_ref() == Some(&s.vars))
+            .and_then(|s| s.followers.clone())
+            .filter(|f| f[1..].iter().all(|f| !page.anim.base.contains_key(&f.node)));
         let kept = page.anim.sampled.get(&node).filter(|s| Rc::ptr_eq(&s.base, &base) && s.values == samples && vars_of(page, node).as_ref() == Some(&s.vars)).map(|s| s.style.clone());
         if let Some(sampled) = kept {
             // Nothing recomputed the element since and the values are the same.
             style = self.sampled_overlay(page, node, &sampled, now);
+        } else if let (Some(list), Some(last)) = (&followers, page.anim.sampled.get(&node).map(|s| s.style.clone())) {
+            recascaded = true;
+            let mut known: FxHashMap<*const ComputedStyle, (Rc<ComputedStyle>, Rc<ComputedStyle>)> = FxHashMap::default();
+            // (Equal ones become one: the next frame has fewer to make.)
+            let mut made: Vec<Rc<ComputedStyle>> = Vec::new();
+            let mut take = |slot: &mut Rc<ComputedStyle>| {
+                // (The old one is kept: its address is the key.)
+                let new = known.entry(Rc::as_ptr(slot)).or_insert_with(|| {
+                    let new = with_color(slot, style.color, &style.color_components);
+                    let new = made.iter().find(|m| ***m == new).cloned().unwrap_or_else(|| {
+                        let new = Rc::new(new);
+                        if made.len() < 16 { made.push(new.clone()); }
+                        new
+                    });
+                    (slot.clone(), new)
+                }).1.clone();
+                (std::mem::replace(slot, new.clone()), new)
+            };
+            let [elements, markers] = plain.as_mut().expect("just made");
+            for f in list.iter() {
+                if f.node != node {
+                    let Some((old, new)) = page.styles.styles.get_mut(f.node).and_then(|s| s.as_mut()).map(&mut take) else { continue };
+                    below.push(f.node);
+                    elements.push((f.node, old, new));
+                }
+                if let Some((old, new)) = page.styles.marker.get_mut(f.node).and_then(|s| s.as_mut()).filter(|_| f.marker).map(&mut take) {
+                    markers.push((f.node, old, new));
+                }
+            }
+            let sampled = Rc::new(with_color(&last, style.color, &style.color_components));
+            // (The effects over it are those over the base, that had its other values.)
+            style = if style.border_color == base.border_color { with_color(&style, style.color, &style.color_components) } else { self.sampled_overlay(page, node, &sampled, now) };
+            let kept = page.anim.sampled.get_mut(&node).expect("it has followers");
+            kept.style = sampled;
+            kept.values = samples;
         } else if !samples.is_empty() || restore {
             let values = samples.clone();
             let _units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
@@ -4924,11 +5174,44 @@ impl Engine {
                 document_base: &base_url,
             };
             if let Some(engine) = page.incr.style_engine_mut() {
-                let updates = engine.sample_properties(&page.doc, &mut page.styles, &opts, node, samples);
+                let parent = page.doc.flat_parent(node).and_then(|p| page.anim.lend_base(&mut page.styles, p, false));
+                let apart = |style: &ComputedStyle| goes_its_own_way(style, which);
+                let updates = engine.sample_properties(&page.doc, &mut page.styles, &opts, node, samples, transitions.then_some(&apart as &dyn Fn(&ComputedStyle) -> bool), false);
+                give_back(&mut page.styles, parent);
                 recascaded = !updates.is_empty();
+                let taken = page.styles.get(node).cloned();
+                let took = |s: &ComputedStyle| taken.as_ref().is_some_and(|t| t.color == s.color && t.color_components == s.color_components);
+                let own_marker = updates.iter().any(|c| c.node == node && c.pseudo_changed);
+                let mut follow = (transitions && which == (true, false) && !restore && taken.as_ref().is_some_and(|t| differs_in_color_only(&base, t)))
+                    .then(|| vec![Follower { node, marker: own_marker }]);
+                // (Siblings share their styles.)
+                let mut compared: Option<(Rc<ComputedStyle>, Rc<ComputedStyle>)> = None;
+                let mut only_color = |a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>| {
+                    if compared.as_ref().is_some_and(|(x, y)| Rc::ptr_eq(x, a) && Rc::ptr_eq(y, b)) { return true; }
+                    let only = differs_in_color_only(a, b);
+                    if only { compared = Some((a.clone(), b.clone())); }
+                    only
+                };
                 for change in updates.into_iter().rev() {
-                    page.incr.style_patched(change.node);
-                    crate::incremental::redraw_inline_svg(page, change.node);
+                    if crate::incremental::redraw_inline_svg(page, change.node) { plain = None; }
+                    // Of its pseudo-elements the `::marker` alone, and in its color.
+                    let marker = match &change.pseudo_old[..] {
+                        [(rabbithole_css::PseudoElement::Marker, Some(old))] => page.styles.marker[change.node].clone().filter(|new| only_color(old, new)).map(|new| (change.node, old.clone(), new)),
+                        _ => None,
+                    };
+                    if change.pseudo_changed && marker.is_none() { (plain, follow) = (None, None); }
+                    if marker.as_ref().is_some_and(|m| !took(&m.2)) { follow = None; }
+                    if let (Some([_, markers]), Some(m)) = (&mut plain, marker) { markers.push(m); }
+                    if change.node != node {
+                        below.push(change.node);
+                        let pair = change.old.as_ref().zip(change.new.as_ref()).filter(|(a, b)| only_color(a, b));
+                        if !pair.is_some_and(|(_, b)| took(b)) || page.anim.base.contains_key(&change.node) { follow = None; }
+                        if let Some(list) = &mut follow { list.push(Follower { node: change.node, marker: change.pseudo_changed }); }
+                        match (pair, &mut plain) {
+                            (Some((old, new)), Some([elements, _])) => elements.push((change.node, old.clone(), new.clone())),
+                            _ => plain = None,
+                        }
+                    }
                     if change.node != node && page.anim.has_effects(change.node) {
                         if let Some(new) = change.new {
                             page.anim.base.insert(change.node, new);
@@ -4937,11 +5220,12 @@ impl Engine {
                             }
                         }
                     }
+                    pending.extend(self.rebased_pseudos(page, change.node, &change.pseudo_old));
                 }
                 if !restore {
                     if let Some((sampled, vars)) = page.styles.get(node).cloned().zip(vars_of(page, node)) {
                         style = self.sampled_overlay(page, node, &sampled, now);
-                        page.anim.sampled.insert(node, Sampled { base, values, style: sampled, vars });
+                        page.anim.sampled.insert(node, Sampled { base, values, style: sampled, vars, transitions, followers: follow.map(Rc::from) });
                     }
                 }
             }
@@ -4983,17 +5267,21 @@ impl Engine {
                 let clean = page.incr.layout_current() && !page.incr.has_box_damage();
                 let inside_svg = crate::incremental::redraw_inline_svg(page, node);
                 let patch = clean && !crate::incremental::paint_patch_off();
-                if patch && inside_svg && old.is_some_and(|old| {
+                if inside_svg { plain = None; }
+                if patch && below.is_empty() && !recascaded && inside_svg && old.is_some_and(|old| {
                     let mut same = (*style).clone();
                     same.opacity = old.opacity;
                     same.transform = old.transform.clone();
                     same == *old
                 }) {
                     page.incr.style_patched_image_only();
-                } else if patch && page.layout.patch_paint_style(&page.doc, node, &style) {
+                } else if patch && below.is_empty() && !recascaded && page.layout.patch_paint_style(&page.doc, node, &style) {
+                    page.incr.style_patched_paint_only();
+                } else if patch && self.recolor(page, node, shown.as_ref(), plain) {
                     page.incr.style_patched_paint_only();
                 } else {
                     page.incr.style_patched(node);
+                    below.iter().for_each(|&n| page.incr.style_patched(n));
                     if !moved {
                         page.note_moved_images(None);
                     }
@@ -5002,8 +5290,37 @@ impl Engine {
                     page.note_moved_images(Some(node));
                 }
             }
+        } else if recascaded {
+            let patch = page.incr.layout_current() && !page.incr.has_box_damage() && !crate::incremental::paint_patch_off();
+            if patch && self.recolor(page, node, shown.as_ref(), plain) {
+                page.incr.style_patched_paint_only();
+            } else {
+                page.incr.style_patched(node);
+                below.iter().for_each(|&n| page.incr.style_patched(n));
+            }
         }
         changed || recascaded
+    }
+
+    /// `node` (it showed `shown`) and the elements `below` it differ from what was laid out in nothing but
+    /// `color`: give the boxes and the text the new one in place. False: lay them out.
+    fn recolor(&self, page: &mut Page, node: NodeId, shown: Option<&Rc<ComputedStyle>>, below: Option<[Vec<Recolored>; 2]>) -> bool {
+        let (Some(shown), Some([mut changes, markers]), Some(now)) = (shown, below, page.styles.get(node).cloned()) else { return false };
+        if shown.color == now.color || page.styles.any_first_letter || page.styles.any_first_line || !page.doc.top_layer.is_empty() { return false; }
+        // (The ones below were compared when they changed.)
+        if !differs_in_color_only(shown, &now) { return false; }
+        if !Rc::ptr_eq(shown, &now) { changes.push((node, shown.clone(), now)); }
+        let mut styles: FxHashMap<*const ComputedStyle, Rc<ComputedStyle>> = FxHashMap::default();
+        for (_, old, new) in &changes {
+            if let Some(known) = styles.get(&Rc::as_ptr(old)) {
+                if !Rc::ptr_eq(known, new) && **known != **new { return false; }
+            } else {
+                styles.insert(Rc::as_ptr(old), new.clone());
+            }
+        }
+        let nodes = changes.into_iter().map(|(n, old, _)| (n, old)).collect();
+        let markers = markers.into_iter().map(|(n, old, new)| (n, (old.color, new.color))).collect();
+        page.layout.recolor(&page.doc, node, &rabbithole_layout::Recolor::new(styles, nodes, markers))
     }
 
     /// Apply the script effects in effect on `node` (composite order up to
@@ -5059,13 +5376,16 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
+            let units = |cq: bool| (page.styles.root_font_size, cq.then(|| rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false))));
+            let units_now = page.anim.script_frames.get(&e.id).map(|f| units(f.units.1.is_some()));
             let needs_vars = page.anim.script_frames.get(&e.id).is_some_and(|f| f.vars.is_some());
             let vars = if needs_vars { vars_of(page, node) } else { None };
             let fresh = page.anim.script_frames.get_mut(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key
-                && f.vars.as_mut().is_none_or(|v| vars.as_ref().is_some_and(|now| v.current(now, &page.doc, key_node(node)))));
+                && Some(f.units) == units_now && f.vars.as_mut().is_none_or(|v| vars.as_ref().is_some_and(|now| v.current(now, &page.doc, key_node(node)))));
             if !fresh {
-                let (frames, vars) = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, vars, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
+                let units = units(e.frames.iter().any(|f| f.decls.iter().any(|(_, v)| v.contains("var(") || v.as_bytes().windows(2).any(|w| w.eq_ignore_ascii_case(b"cq")))));
+                let (frames, vars) = self.resolve_script_frames(page, node, base, &e.frames, units.1);
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, units, vars, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
@@ -5109,7 +5429,7 @@ impl Engine {
 
     /// Computed values of script keyframes, as `@keyframes` frames are
     /// computed for CSS animations.
-    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> (Vec<ScriptKeyframe>, Option<Box<VarDeps>>) {
+    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe], container: Option<(f32, f32)>) -> (Vec<ScriptKeyframe>, Option<Box<VarDeps>>) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
@@ -5120,6 +5440,7 @@ impl Engine {
         let resolved = frames
             .iter()
             .map(|f| {
+                if let Some((w, h)) = container { rabbithole_style::values::set_container_unit_basis(w, h); }
                 let text: String = f.decls.iter().filter(|(p, _)| key_allows(node, p)).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
                 counting.extend(decls.iter().filter(|d| may_count_siblings(&d.value)).cloned());
@@ -5243,14 +5564,13 @@ impl Engine {
 
     /// `nodes` were restyled without a reported change: their current
     /// style (equal to the animated one) is their new base style.
-    pub(crate) fn refresh_animation_bases(&self, page: &mut Page, nodes: &[NodeId]) {
+    /// `lent`: what the restyle compared them with, and found them equal to.
+    pub(crate) fn refresh_animation_bases(&self, page: &mut Page, nodes: &[NodeId], lent: &HashMap<NodeId, Rc<ComputedStyle>>) {
         let now = now_ms(self);
         for &n in nodes {
-            if !page.anim.base.contains_key(&n) {
-                continue;
-            }
-            let Some(s) = style_of(page, n).cloned() else { continue };
-            page.anim.base.insert(n, s);
+            let (Some(base), Some(s)) = (page.anim.base.get(&n), lent.get(&n)) else { continue };
+            if Rc::ptr_eq(base, s) { continue; }
+            page.anim.base.insert(n, s.clone());
             self.apply_overlay(page, n, now);
         }
     }
@@ -5679,6 +5999,12 @@ impl Engine {
         let before = page.incr.generation();
         let _font_units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         if let Some(engine) = page.incr.style_engine_mut() { engine.begin_sample_frame(); }
+        // (Looking through all of them for each element is slow with thousands.)
+        page.anim.places = (page.anim.transitions.len() > 32).then(|| {
+            let mut places: FxHashMap<NodeId, Vec<u32>> = FxHashMap::default();
+            for (i, t) in page.anim.transitions.iter().enumerate() { places.entry(t.node).or_default().push(i as u32); }
+            places
+        });
         for n in &nodes {
             let previous = style_of(page, *n).cloned();
             if !page.anim.has_effects(*n) {
@@ -5722,6 +6048,7 @@ impl Engine {
                 });
             }
         }
+        page.anim.places = None;
         if let Some(engine) = page.incr.style_engine_mut() { engine.end_sample_frame(); }
         page.anim.next_due = Some(now + 16.0);
         page.incr.generation() != before || tl_changed

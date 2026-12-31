@@ -763,6 +763,7 @@ impl Engine {
         let incr = &mut page.incr;
         let mut anim_changes: Vec<crate::animations::Change> = Vec::new();
         let mut anim_full = fresh;
+        let mut lent = HashMap::new();
         // Elements this flush started rendering (incremental restyles).
         let mut newly_styled: Vec<NodeId> = Vec::new();
         // Elements restyled (only collected while inline SVGs exist).
@@ -788,7 +789,9 @@ impl Engine {
             incr.layout_full = true;
         } else {
             let se = incr.style.as_mut().expect("style engine");
+            let borrowed = page.anim.lend_bases(&mut page.styles);
             let mut out = se.update(&page.doc, &mut page.styles, &log, &opts, &page.sheets);
+            lent = crate::animations::give_back(&mut page.styles, borrowed);
             previous_styles = std::mem::take(&mut out.previous);
             page.content.restyled(&page.doc, &log, Some(&out));
             if debug_enabled() {
@@ -895,8 +898,8 @@ impl Engine {
             if verify_enabled() {
                 let mut check = StyleEngine::new(&page.sheets, &env);
                 let full = check.full(&page.doc, &page.sheets, &opts);
-                let vars = incr.style.as_ref().map_or(Ok(()), |se| check_vars(&page.doc, &page.styles, se, &check, &|n| page.anim.has_effects(n)));
-                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.has_effects(n)).and(vars) {
+                let vars = incr.style.as_ref().map_or(Ok(()), |se| check_vars(&page.doc, &page.styles, se, &check, &|n| page.anim.reaches(&page.doc, n)));
+                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.reaches(&page.doc, n)).and(vars) {
                     panic!("RH_VERIFY_INCREMENTAL: {e}");
                 }
             }
@@ -1066,13 +1069,14 @@ impl Engine {
                 })
                 .collect()
         };
-        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) || !self.var_targets(page).is_empty() {
+        if anim_full || !anim_changes.is_empty() || page.anim.containers_changed || page.anim.has_removed_targets(&page.doc) || !self.var_targets(page).is_empty() {
+            if !anim_full { self.settle_transitions(page, &mut anim_changes); }
             self.animations_after_style(page, anim_changes, anim_full);
         }
         // (The view transition tree follows the rules as they change.)
         self.vt_update_styles(page);
         if !restyled_bases.is_empty() && !anim_full {
-            self.refresh_animation_bases(page, &restyled_bases);
+            self.refresh_animation_bases(page, &restyled_bases, &lent);
         }
         if check_css_images {
             page.release_unused_css_images();
@@ -1231,6 +1235,7 @@ impl Engine {
                 }
             }
             page.state.containers = Arc::new(found);
+            page.anim.containers_changed = !page.anim.is_idle();
         }
         clamped
     }
@@ -2431,7 +2436,7 @@ impl Engine {
         };
         let _font_units = rabbithole_style::cascade::font_unit_scope(Some(page.fonts.clone()), &page.sheets, &env, &opts);
         let full_styles = StyleEngine::new(&page.sheets, &env).full(&page.doc, &page.sheets, &opts);
-        check_styles(&page.doc, &page.styles, &full_styles, &|n| page.anim.has_effects(n))?;
+        check_styles(&page.doc, &page.styles, &full_styles, &|n| page.anim.reaches(&page.doc, n))?;
         let ctx = LayoutContext {
             doc: &page.doc,
             styles: &page.styles,
