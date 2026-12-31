@@ -228,8 +228,8 @@ committed records.
 ## Rendering compared with Chrome
 
 Two of thirteen public pages captured above the fold in Google Chrome 158 and
-RabbitHole 0.2.77 on Windows 11 at 1280 × 800, with time for both to settle.
-The pairs show rendering capability, not speed. The full set, from a plain
+RabbitHole 0.2.77 on Windows 11 at 1280 × 800 on 19 December 2026, with time
+for both to settle. The pairs show rendering capability, not speed. The full set, from a plain
 documentation page to a map application, with the conditions and a note on
 every visible difference, is in [docs/compare.md](docs/compare.md).
 
