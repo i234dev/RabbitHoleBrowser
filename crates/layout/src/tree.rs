@@ -831,10 +831,15 @@ impl LayoutBox {
 
     /// Anonymous blocks and unpositioned table rows and row groups pass
     /// through the containing block for sticky boxes in normal flow.
-    pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
+    fn passes_containing_block(&self) -> bool {
         let table_part = self.formatting == Formatting::TableRow
             || matches!(self.style.display, rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup);
-        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) {
+        self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned())
+    }
+
+    /// The area a sticky box in the flow of this one keeps to.
+    pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
+        if self.passes_containing_block() {
             return inherited;
         }
         let mut cb = self.content_rect;
@@ -1033,7 +1038,7 @@ impl LayoutBox {
     pub fn visit_user_scroll_containers(&self, mut visit: impl FnMut(ScrollInfo, bool, Rect) -> bool) {
         /// What a box is reached through.
         #[derive(Clone, Copy)]
-        struct Way {
+        struct Way<'a> {
             /// The clips of the boxes in the flow, of the absolutely
             /// positioned ones and of the fixed ones.
             clips: [Option<Rect>; 3],
@@ -1043,8 +1048,8 @@ impl LayoutBox {
             map: Option<Matrix>,
             /// How far sticky boxes can carry it: left, up, right, down.
             slack: [f32; 4],
-            /// The containing block of a sticky child.
-            cb: Rect,
+            /// The box whose contents a sticky child keeps to.
+            around: &'a LayoutBox,
             fixed: bool,
         }
         // Does the box, or anything in it, take the pointer?
@@ -1052,7 +1057,12 @@ impl LayoutBox {
             (b.style.pointer_events != PointerEvents::None && b.style.visibility != rabbithole_style::Visibility::Hidden)
                 || b.children.iter().any(reachable)
         }
-        fn walk(b: &LayoutBox, mut way: Way, visit: &mut impl FnMut(ScrollInfo, bool, Rect) -> bool) -> bool {
+        fn walk<'a>(b: &'a LayoutBox, way: &Way<'a>, visit: &mut impl FnMut(ScrollInfo, bool, Rect) -> bool) -> bool {
+            // (Most boxes are neither, and hold nothing.)
+            if b.children.is_empty() && !b.scroll_container {
+                return true;
+            }
+            let mut way = *way;
             let kind = match (b.flow, b.style.position) {
                 (Flow::Absolute, Position::Fixed) => 2,
                 (Flow::Absolute, _) => 1,
@@ -1065,7 +1075,8 @@ impl LayoutBox {
                 way.fixed = true;
             }
             if b.style.position == Position::Sticky {
-                let (inset, m, cb) = (&b.style.inset, b.sticky_margin_rect_for(way.cb.w), way.cb);
+                let cb = way.around.flow_containing_block(Rect::default());
+                let (inset, m) = (&b.style.inset, b.sticky_margin_rect_for(cb.w));
                 let to = |set: bool, by: f32| if set { by.max(0.0) } else { 0.0 };
                 way.slack[0] += to(!inset.right.is_auto(), m.x - cb.x);
                 way.slack[1] += to(!inset.bottom.is_auto(), m.y - cb.y);
@@ -1073,7 +1084,7 @@ impl LayoutBox {
                 way.slack[3] += to(!inset.top.is_auto(), cb.bottom() - m.bottom());
             }
             // (A writing mode wrapper gives its turn as its transform.)
-            if let Some(own) = b.transform_matrix().filter(|_| b.wm_transform.is_none()) {
+            if let Some(own) = b.style.has_transform().then(|| b.transform_matrix()).flatten().filter(|_| b.wm_transform.is_none()) {
                 way.map = Some(way.map.map_or(own, |outer| rabbithole_style::multiply_matrix(outer, own)));
             }
             let slack = way.slack;
@@ -1096,15 +1107,17 @@ impl LayoutBox {
             }
             way.clips[0] = clip;
             // (Of what is positioned, a box clips what it contains.)
-            if crate::block::contains_absolutes(&b.style) { way.clips[1] = clip; }
-            if b.style.establishes_fixed_containing_block() { way.clips[2] = clip; }
-            way.coordinates = b.child_coordinates(way.coordinates);
-            way.map = b.child_coordinates(way.map);
-            way.cb = b.flow_containing_block(way.cb);
-            b.children.iter().all(|c| walk(c, way, visit))
+            if way.clips[1] != clip && crate::block::contains_absolutes(&b.style) { way.clips[1] = clip; }
+            if way.clips[2] != clip && b.style.establishes_fixed_containing_block() { way.clips[2] = clip; }
+            if b.wm_transform.is_some() {
+                way.coordinates = b.child_coordinates(way.coordinates);
+                way.map = b.child_coordinates(way.map);
+            }
+            if !b.passes_containing_block() { way.around = b; }
+            b.children.iter().all(|c| walk(c, &way, visit))
         }
-        let way = Way { clips: [None; 3], coordinates: None, map: None, slack: [0.0; 4], cb: Rect::default(), fixed: false };
-        walk(self, way, &mut visit);
+        let way = Way { clips: [None; 3], coordinates: None, map: None, slack: [0.0; 4], around: self, fixed: false };
+        walk(self, &way, &mut visit);
     }
 
     fn user_scroll_info(&self, node: NodeId, axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
