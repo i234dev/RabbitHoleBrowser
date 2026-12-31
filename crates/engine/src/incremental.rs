@@ -763,7 +763,7 @@ impl Engine {
         let incr = &mut page.incr;
         let mut anim_changes: Vec<crate::animations::Change> = Vec::new();
         let mut anim_full = fresh;
-        let mut lent = HashMap::new();
+        let mut lent = Default::default();
         // Elements this flush started rendering (incremental restyles).
         let mut newly_styled: Vec<NodeId> = Vec::new();
         // Elements restyled (only collected while inline SVGs exist).
@@ -789,7 +789,7 @@ impl Engine {
             incr.layout_full = true;
         } else {
             let se = incr.style.as_mut().expect("style engine");
-            let borrowed = page.anim.lend_bases(&mut page.styles);
+            let borrowed = page.anim.lend_bases(&page.doc, &mut page.styles);
             let mut out = se.update(&page.doc, &mut page.styles, &log, &opts, &page.sheets);
             lent = crate::animations::give_back(&mut page.styles, borrowed);
             previous_styles = std::mem::take(&mut out.previous);

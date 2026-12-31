@@ -4029,9 +4029,11 @@ impl AnimationState {
     /// this moment: nobody computes the child again when the effect goes on or ends. The values that
     /// do go down with each frame come from the sampled style, those of transitions excepted: a child's
     /// after-change style inherits from the parent's (CSS Transitions §3). [`give_back`] ends it.
-    pub(crate) fn lend_bases(&mut self, styles: &mut rabbithole_style::StyledTree) -> Vec<Lent> {
+    /// Nobody inherits from an element without others in it: it keeps its style.
+    pub(crate) fn lend_bases(&mut self, doc: &rabbithole_dom::Document, styles: &mut rabbithole_style::StyledTree) -> Vec<Lent> {
+        if self.base.is_empty() { return Vec::new(); }
         self.sampled.values_mut().for_each(|s| s.followers = None);
-        self.base.keys().filter(|n| !is_pseudo(**n)).filter_map(|&n| self.lend_base(styles, n, true)).collect()
+        self.base.keys().filter(|n| !is_pseudo(**n) && !childless(doc, **n)).filter_map(|&n| self.lend_base(styles, n, true)).collect()
     }
 
     fn lend_base(&self, styles: &mut rabbithole_style::StyledTree, node: NodeId, after_change: bool) -> Option<Lent> {
@@ -4125,6 +4127,12 @@ fn tree_style(tree: &rabbithole_style::StyledTree, key: NodeId) -> Option<&Rc<Co
     }
 }
 
+/// Has the element no others in it? (Those of a host or a slot can be elsewhere in the document.)
+fn childless(doc: &rabbithole_dom::Document, node: NodeId) -> bool {
+    !doc.children(node).any(|c| doc.element(c).is_some())
+        && (doc.shadow_roots.is_empty() || doc.shadow_root(node).is_none() && !doc.is_element(node, "slot"))
+}
+
 /// An element whose style in the tree is the one without its effects for a while.
 pub(crate) struct Lent {
     node: NodeId,
@@ -4134,7 +4142,7 @@ pub(crate) struct Lent {
 
 /// The styles with their effects come back, but for the elements that have a new one.
 /// Returns those that were lent.
-pub(crate) fn give_back(styles: &mut rabbithole_style::StyledTree, lent: impl IntoIterator<Item = Lent>) -> HashMap<NodeId, Rc<ComputedStyle>> {
+pub(crate) fn give_back(styles: &mut rabbithole_style::StyledTree, lent: impl IntoIterator<Item = Lent>) -> FxHashMap<NodeId, Rc<ComputedStyle>> {
     lent.into_iter().map(|l| {
         if let Some(slot) = styles.styles.get_mut(l.node).and_then(|s| s.as_mut()).filter(|s| Rc::ptr_eq(s, &l.lent)) {
             *slot = l.shown;
@@ -5110,12 +5118,15 @@ impl Engine {
         }
         // (Animated custom properties are not sampled on pseudo-elements.)
         let mut samples = if is_pseudo(node) { Vec::new() } else { style.sampled_declarations(&base) };
-        let mut inherited = if is_pseudo(node) { Vec::new() } else { inherited_samples(&style, &base) };
-        // (What a transition changes, the descendants with one of their own do not follow.)
         let which = (style.color != base.color || style.color_components != base.color_components, (style.visibility, style.visibility_collapse) != (base.visibility, base.visibility_collapse));
         let mut transitions = false;
-        if !inherited.is_empty() && !page.anim.script_nodes.contains(&node) && !page.anim.animations.iter().any(|a| a.node == node) {
-            if self.followed_below(page, node, which) { transitions = samples.is_empty(); } else { inherited.clear(); }
+        let mut inherited = Vec::new();
+        if !is_pseudo(node) && (which.0 || which.1) {
+            // (What a transition changes, the descendants with one of their own do not follow. Most have none
+            // that does, such as a label with its text.)
+            let only = !page.anim.script_nodes.contains(&node) && !page.anim.animations.iter().any(|a| a.node == node);
+            if !only || self.followed_below(page, node, which) { inherited = inherited_samples(&style, &base); }
+            transitions = only && !inherited.is_empty() && samples.is_empty();
         }
         let which = if let (Some(s), true) = (page.anim.sampled.get(&node), samples.is_empty() && inherited.is_empty()) {
             transitions = s.transitions;
@@ -5284,7 +5295,7 @@ impl Engine {
                     page.incr.style_patched_image_only();
                 } else if patch && below.is_empty() && !recascaded && page.layout.patch_paint_style(&page.doc, node, &style) {
                     page.incr.style_patched_paint_only();
-                } else if patch && self.recolor(page, node, shown.as_ref(), plain) {
+                } else if patch && !below.is_empty() && self.recolor(page, node, shown.as_ref(), plain) {
                     page.incr.style_patched_paint_only();
                 } else {
                     page.incr.style_patched(node);
@@ -5572,12 +5583,14 @@ impl Engine {
     /// `nodes` were restyled without a reported change: their current
     /// style (equal to the animated one) is their new base style.
     /// `lent`: what the restyle compared them with, and found them equal to.
-    pub(crate) fn refresh_animation_bases(&self, page: &mut Page, nodes: &[NodeId], lent: &HashMap<NodeId, Rc<ComputedStyle>>) {
+    pub(crate) fn refresh_animation_bases(&self, page: &mut Page, nodes: &[NodeId], lent: &FxHashMap<NodeId, Rc<ComputedStyle>>) {
         let now = now_ms(self);
         for &n in nodes {
-            let (Some(base), Some(s)) = (page.anim.base.get(&n), lent.get(&n)) else { continue };
-            if Rc::ptr_eq(base, s) { continue; }
-            page.anim.base.insert(n, s.clone());
+            let Some(base) = page.anim.base.get(&n) else { continue };
+            // (One without others in it was compared with what it shows.)
+            let Some(s) = lent.get(&n).or_else(|| style_of(page, n).filter(|_| childless(&page.doc, n))).cloned() else { continue };
+            if Rc::ptr_eq(base, &s) { continue; }
+            page.anim.base.insert(n, s);
             self.apply_overlay(page, n, now);
         }
     }
@@ -6007,7 +6020,7 @@ impl Engine {
         let _font_units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         if let Some(engine) = page.incr.style_engine_mut() { engine.begin_sample_frame(); }
         // (Looking through all of them for each element is slow with thousands.)
-        page.anim.places = (page.anim.transitions.len() > 32).then(|| {
+        page.anim.places = (page.anim.transitions.len() > 256).then(|| {
             let mut places: FxHashMap<NodeId, Vec<u32>> = FxHashMap::default();
             for (i, t) in page.anim.transitions.iter().enumerate() { places.entry(t.node).or_default().push(i as u32); }
             places
