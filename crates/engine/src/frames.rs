@@ -31,7 +31,7 @@ mod matte;
 mod under;
 pub use under::{RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
 pub(crate) use remote::refuses_embedding;
-pub use remote::{allows_embedded_headers, allows_frame_response, allows_frame_target, remote_frame_color, MAX_REMOTE_NAME, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
+pub use remote::{allows_embedded_headers, allows_frame_response, allows_frame_target, remote_frame_color, MAX_REMOTE_NAME, MAX_POLICIES, MAX_SOURCE_LIST, frame_policy_fits, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
 /// Most frames one document hosts, and deepest nesting.
@@ -2183,7 +2183,9 @@ impl Engine {
                 loader.frame_network_policy(page, node, page.frames.children[i].popup);
                 let c = &mut page.frames.children[i];
                 if !allowed {
+                    let target = match &c.source { FrameSource::Url(url) => Some(url.clone()), _ => None };
                     c.block_navigation(self);
+                    if let Some(url) = target { page.warn_blocked_frame(node, &url); }
                     continue;
                 }
                 let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
@@ -3711,6 +3713,7 @@ impl Engine {
             || self.requires_remote_frame(&req.url, sandbox.opaque) && !remote::allowed_remote_payload(&req) {
             frame.stale = false;
             frame.block_navigation(self);
+            if !allowed { page.warn_blocked_frame(node, &req.url); }
             return;
         }
         let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };

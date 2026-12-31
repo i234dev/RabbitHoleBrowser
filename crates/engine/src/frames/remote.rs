@@ -44,8 +44,20 @@ pub fn allows_frame_response(url: &Url, headers: &[(String, String)], ancestors:
     !frame_response_blocked(&csp, xfo.as_deref(), url, ancestors).0
 }
 
-const MAX_POLICIES: usize = 16;
-const MAX_SOURCE_LIST: usize = 4096;
+/// The source lists a frame's navigation is checked against. One header line
+/// and all of a response's headers have the same limits (`ipc::policy`). A
+/// list is carried whole or the frame does not load: part of one allows
+/// something else.
+pub const MAX_POLICIES: usize = 64;
+pub const MAX_SOURCE_LIST: usize = 64 * 1024;
+const MAX_FRAME_POLICY: usize = 256 * 1024;
+
+/// Whether these lists can be handed over.
+pub fn frame_policy_fits(policy: &[String]) -> bool {
+    policy.len() <= MAX_POLICIES && policy.iter().all(|list| list.len() <= MAX_SOURCE_LIST)
+        && policy.iter().map(String::len).sum::<usize>() <= MAX_FRAME_POLICY
+}
+
 const MAX_FORM_BYTES: usize = 512 * 1024;
 
 /// Longest frame name handed to the process of a cross-site frame. Names carry
@@ -66,14 +78,14 @@ pub(super) fn allowed_remote_payload(request: &Request) -> bool {
 /// Check the owner's effective source lists, including every redirect.
 /// Each string contains just source expressions, never a full CSP header.
 pub fn allows_frame_target(policy: &[String], owner_origin: &str, target: &Url, redirected: bool) -> bool {
-    if policy.len() > MAX_POLICIES || owner_origin.len() > MAX_SOURCE_LIST || !target.is_http() {
+    if !frame_policy_fits(policy) || owner_origin.len() > 4096 || !target.is_http() {
         return false;
     }
     let Some(owner) = Url::parse_absolute(owner_origin).filter(|url| url.is_http() && url.origin() == owner_origin) else {
         return false;
     };
     policy.iter().all(|sources| {
-        if sources.len() > MAX_SOURCE_LIST || !sources.bytes().all(|b| (32..=126).contains(&b) && !matches!(b, b';' | b',')) {
+        if !sources.bytes().all(|b| (32..=126).contains(&b) && !matches!(b, b';' | b',')) {
             return false;
         }
         let list: Vec<String> = sources.split_ascii_whitespace().map(str::to_string).collect();
@@ -96,7 +108,23 @@ impl super::ChildFrame {
 }
 
 impl Page {
+    /// The page's policy blocks everything when it is over the limits.
     fn source_lists(&self, object: bool) -> Vec<String> {
+        self.whole_source_lists(object).unwrap_or_else(|| vec!["'none'".into()])
+    }
+
+    /// The console line of a frame that the policy of the page blocked.
+    pub(super) fn warn_blocked_frame(&mut self, node: NodeId, url: &Url) {
+        let object = self.doc.is_element(node, "object");
+        if !url.is_http() { return; }
+        if self.whole_source_lists(object).is_none() {
+            self.warn_frame(url, &format!("not loaded: the frame sources in the Content Security Policy of the page are over the limit ({MAX_POLICIES} lists, {MAX_SOURCE_LIST} bytes each, {MAX_FRAME_POLICY} in all)"));
+        } else if !allows_frame_target(&self.source_lists(object), &origin_of(self), url, false) {
+            self.warn_frame(url, "not loaded: the Content Security Policy of the page does not allow it");
+        }
+    }
+
+    fn whole_source_lists(&self, object: bool) -> Option<Vec<String>> {
         use rabbithole_net::csp::fallback_list;
         let effective = if object { "object-src" } else { "frame-src" };
         let mut lists = self.frames.inherited_policy.as_ref().map(|inherited| {
@@ -109,12 +137,10 @@ impl Page {
             let sources = list.iter().filter(|s| !s.starts_with('\'') || s.eq_ignore_ascii_case("'self'") || s.eq_ignore_ascii_case("'none'"))
                 .map(String::as_str).collect::<Vec<_>>().join(" ");
             if lists.contains(&sources) { continue; }
-            if lists.len() >= MAX_POLICIES || sources.len() > MAX_SOURCE_LIST {
-                return vec!["'none'".into()];
-            }
             lists.push(sources);
+            if !frame_policy_fits(&lists) { return None; }
         }
-        lists
+        Some(lists)
     }
 }
 
@@ -820,6 +846,7 @@ impl Engine {
             if !frame_policy.contains(list) { frame_policy.push(list.clone()); }
         }
         if !allows_frame_target(&frame_policy, &origin_of(page), &request.url, redirected) {
+            page.warn_frame(&request.url, "not loaded: the Content Security Policy of the page does not allow it");
             self.install_frame(page, i, Err("Blocked by Content Security Policy".into()), None, out);
             return;
         }
@@ -832,6 +859,10 @@ impl Engine {
         if name.len() > MAX_REMOTE_NAME {
             page.warn_frame(&request.url, &format!("starts without its name: {} bytes, the limit is {MAX_REMOTE_NAME}", name.len()));
             name = String::new();
+        }
+        for (what, len, limit) in [("allow attribute", page.doc.attr(node, "allow").map_or(0, str::len), MAX_ALLOW),
+            ("Permissions-Policy of the page", page.permissions_policy.as_ref().map_or(0, |h| h.len()), MAX_PERMISSIONS_HEADER)] {
+            if len > limit { page.warn_frame(&request.url, &format!("gets no permissions: the {what} has {len} bytes, the limit is {limit}")); }
         }
         self.discard_frame_document(page, i);
         let frame = &mut page.frames.children[i];
@@ -1030,8 +1061,9 @@ impl Page {
                     remote.request = Arc::new(placement);
                 }
                 remote.placement_only = true;
-                // The new document has its name by now.
+                // The browser has these, and the new document its name.
                 remote.name = String::new();
+                remote.frame_policy = Vec::new();
                 return true;
             }
             if frame.page.as_mut().is_some_and(|page| page.release_remote_request(id, navigation)) {

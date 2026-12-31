@@ -911,11 +911,11 @@ impl Tree {
                 let hidden = !self.nodes[pos].shown();
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
-                // (The name came with the navigation and does not change after.)
+                // (The name and the source lists came with the navigation.)
                 if !frame.placement_only || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
                     || spec.origin_sandboxed != frame.origin_sandboxed || spec.sandbox_flags != frame.sandbox_flags
                     || spec.forms_disabled != frame.forms_disabled || spec.popups_disabled != frame.popups_disabled || spec.apps_disabled != frame.apps_disabled || spec.top_disabled != frame.top_disabled || spec.top_unasked != frame.top_unasked || spec.request.url != frame.request.url
-                    || spec.request.method != frame.request.method || spec.frame_policy != frame.frame_policy {
+                    || spec.request.method != frame.request.method {
                     self.stop(app, idx, pos);
                     continue;
                 }
@@ -944,7 +944,13 @@ impl Tree {
             let request = frame.ancestors.first()
                 .filter(|_| chain_ok && (frame.origin_sandboxed || sites::key_for_url(&frame.request.url) != sites::key_for_url(&url)))
                 .and_then(|origin| embedding::navigation(&frame.request, origin, frame.origin_sandboxed));
-            if self.nodes.len() >= embedding::MAX_FRAMES || request.is_none() {
+            let bytes = |policy: &[String]| policy.iter().map(String::len).sum::<usize>();
+            let policies = self.nodes.iter().map(|n| bytes(&n.spec.frame_policy)).sum::<usize>() + bytes(&frame.frame_policy);
+            if policies > embedding::MAX_PAGE_POLICIES {
+                let line = format!("Frame of {} not loaded: the frames of the page have too much in their Content Security Policies", frame.request.url.origin());
+                app.tabs[idx].console.push("warn", line);
+            }
+            if self.nodes.len() >= embedding::MAX_FRAMES || policies > embedding::MAX_PAGE_POLICIES || request.is_none() {
                 if let Some(handle) = self.handle(app, idx, owner) {
                     handle.send(ToContent::RemoteLoaded { id: frame.id, navigation: frame.navigation, document: 0 });
                 }

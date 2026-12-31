@@ -85,7 +85,7 @@ fn snapshot_anchor_round_trips_independently_of_interactivity() {
     let modes = [RemoteAnchor::Document, RemoteAnchor::Viewport, RemoteAnchor::Sticky(a), RemoteAnchor::Sticky(mixed)];
     for interactive in [false, true] {
         let frames = modes.into_iter().enumerate().map(|(i, anchor)| RemoteFrame {
-            anchor, interactive, placement_only: i != 0, name: String::new(), ..frame(i as u64 + 1)
+            anchor, interactive, placement_only: i != 0, name: String::new(), frame_policy: Vec::new(), ..frame(i as u64 + 1)
         }).collect();
         let data = to_bytes(&snapshot(frames));
         let decoded = from_bytes::<Snapshot>(&data).unwrap();
@@ -287,14 +287,19 @@ fn a_refused_frame_says_which_limit_it_passed() {
 #[test]
 fn frame_source_lists_have_independent_count_and_byte_limits() {
     let mut candidate = frame(1);
-    candidate.frame_policy = vec!["x".repeat(4096); 16];
+    candidate.frame_policy = vec!["x".repeat(4096); rabbithole_engine::MAX_POLICIES];
     assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).is_ok());
     candidate.frame_policy.push("'self'".into());
     assert!(descriptor_size(&candidate).is_none());
     assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).is_err());
-    candidate.frame_policy = vec!["x".repeat(4097)];
+    let one = rabbithole_engine::MAX_SOURCE_LIST;
+    candidate.frame_policy = vec!["x".repeat(one)];
+    assert_eq!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).unwrap().frames[0].frame_policy, candidate.frame_policy);
+    candidate.frame_policy = vec!["x".repeat(one); 5];
+    assert!(descriptor_size(&candidate).is_none(), "all of them have a limit too");
+    candidate.frame_policy = vec!["x".repeat(one + 1)];
     assert!(descriptor_size(&candidate).is_none());
-    assert_eq!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate]))).unwrap_err(), WireError::Length(4097));
+    assert_eq!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate]))).unwrap_err(), WireError::Length(one as u64 + 1));
 }
 
 #[test]
@@ -438,6 +443,7 @@ fn placement_carries_no_body_and_denial_survives_free_capacity() {
     let mut placed = frame(3);
     placed.placement_only = true;
     placed.name.clear();
+    placed.frame_policy.clear();
     placed.request = Arc::new(Request::new("POST", placed.request.url.clone()));
     let data = to_bytes(&snapshot(vec![placed.clone()]));
     let decoded = from_bytes::<Snapshot>(&data).unwrap();

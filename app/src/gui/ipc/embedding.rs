@@ -15,6 +15,8 @@ const MAX_MESSAGE: usize = rabbithole_engine::MAX_REMOTE_MESSAGE;
 const MAX_NAME: usize = rabbithole_engine::MAX_REMOTE_NAME;
 /// What the frames of a page may keep in the browser in names, all together.
 pub(crate) const MAX_PAGE_NAMES: usize = 8 * 1024 * 1024;
+/// The same for the source lists their navigations are checked against.
+pub(crate) const MAX_PAGE_POLICIES: usize = 4 * 1024 * 1024;
 /// A longer name is not repeated to the other frames of the page: it is data
 /// for the frame, not something to find it by.
 pub(crate) const MAX_SIBLING_NAME: usize = 4096;
@@ -286,7 +288,7 @@ fn anchor_bytes(anchor: RemoteAnchor) -> Option<usize> {
 /// and finish their load events, without aborting the owning document.
 fn valid_descriptor_request(frame: &RemoteFrame) -> bool {
     if frame.placement_only {
-        return frame.name.is_empty() && frame.request.body.is_none() && matches!(frame.request.method.as_str(), "GET" | "POST")
+        return frame.name.is_empty() && frame.frame_policy.is_empty() && frame.request.body.is_none() && matches!(frame.request.method.as_str(), "GET" | "POST")
             && clean_url(&frame.request.url);
     }
     valid_request(&frame.request)
@@ -307,7 +309,7 @@ pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
     if frame.id == 0 || frame.navigation == 0 || !rect_ok(frame.rect) || !rect_ok(frame.clip)
         || frame.name.len() > MAX_NAME || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
         || !frame.ancestors.iter().all(|s| origin_url(s).is_some())
-        || frame.frame_policy.len() > 16 || frame.frame_policy.iter().any(|s| s.len() > 4096)
+        || !rabbithole_engine::frame_policy_fits(&frame.frame_policy)
         || frame.containers.len() > frame.ancestors.len() || !frame.containers.iter().all(valid_container)
         || !valid_descriptor_request(frame) {
         return None;
@@ -483,8 +485,8 @@ impl Decode for Snapshot {
             let origin_sandboxed = bool::decode(r)?;
             let sandbox_flags = r.u32()?;
             let count = r.len(8)?;
-            if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
-            let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
+            if count > rabbithole_engine::MAX_POLICIES { return Err(WireError::Invalid("remote frame policies")); }
+            let frame_policy = (0..count).map(|_| read_text(r, rabbithole_engine::MAX_SOURCE_LIST)).collect::<Result<Vec<_>, _>>()?;
             let fullscreen = bool::decode(r)?;
             let dark = bool::decode(r)?;
             let count = r.len(3)?;

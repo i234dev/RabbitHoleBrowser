@@ -1,6 +1,6 @@
 //! Runtime opt-in only. A fake network broker records every actual request.
 //! No external site, process launcher or platform-specific sandbox needed.
-use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteUnder, UnderCanvas, Viewport, MAX_REMOTE_NAME, REMOTE_FRAME_REDIRECT};
+use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteUnder, UnderCanvas, Viewport, MAX_POLICIES, MAX_REMOTE_NAME, MAX_SOURCE_LIST, REMOTE_FRAME_REDIRECT};
 use rabbithole_engine::gfx::Canvas;
 use rabbithole_engine::net::{
     BrokeredResponse, BrokeredSocket, Destination, FetchError, NetworkBroker, RedirectCheck,
@@ -711,7 +711,7 @@ fn remote_frames_validate_bounded_source_lists_for_broker_redirects() {
     assert!(!allows_frame_target(&["'self'".into()], OWNER, &url(CHILD), true));
     assert!(!allows_frame_target(&[], "null", &url(CHILD), false));
     assert!(!allows_frame_target(&[], OWNER, &url("data:text/html,test"), false));
-    for bad in [vec!["*".into(); 17], vec!["* ".repeat(2049)], vec!["* ;".into()], vec!["".into()]] {
+    for bad in [vec!["*".into(); MAX_POLICIES + 1], vec!["* ".repeat(MAX_SOURCE_LIST / 2 + 1)], vec!["* ;".into()], vec!["".into()]] {
         assert!(!allows_frame_target(&bad, OWNER, &url(CHILD), false));
     }
 }
@@ -2714,4 +2714,41 @@ fn a_local_frame_keeps_the_name_its_document_left() {
     check(&engine, &mut page, &next("f.name='second';"));
     done(&engine, &mut page, 3);
     assert_eq!(engine.eval_in_page(&mut page, "seen.join()"), "'first,own,second'");
+}
+
+fn with_policies(policies: &[String]) -> (Engine, Page) {
+    let (mut owner, _) = isolated(OWNER);
+    let mut loaded = owner.loader.load_html("<iframe src='https://child.test/a'></iframe>", url(OWNER), VIEW);
+    loaded.csp_headers = policies.iter().map(|policy| (policy.clone(), false)).collect();
+    let page = owner.build_page(loaded, VIEW);
+    (owner, page)
+}
+
+#[test]
+fn a_long_content_security_policy_goes_whole_with_the_frame() {
+    let sources = |n: usize| (0..n).map(|i| format!("https://source-{i}.test")).collect::<Vec<_>>().join(" ");
+    // Over 4 KiB, and more than 16 policies: each one must allow the frame.
+    let mut policies = vec![format!("frame-src {} https://child.test", sources(1000))];
+    policies.extend((0..20).map(|i| format!("frame-src https://child.test https://only-{i}.test")));
+    let (owner, mut page) = with_policies(&policies);
+    let sent = first(&owner, &mut page);
+    assert_eq!(sent.frame_policy.len(), 21);
+    assert_eq!(sent.frame_policy[0], format!("{} https://child.test", sources(1000)));
+    assert!(page.release_remote_request(sent.id, sent.navigation));
+    assert!(page.remote_frames()[0].frame_policy.is_empty(), "the browser has them");
+    // The last source decides: nothing is cut.
+    let (owner, mut page) = with_policies(&[format!("frame-src {}", sources(1000))]);
+    wait(&owner, &mut page, |p| !p.frames_loading());
+    assert!(page.remote_frames().is_empty());
+    let lines = page.take_console();
+    assert!(lines.iter().any(|(_, line)| line.contains("https://child.test not loaded") && line.contains("does not allow")), "{lines:?}");
+}
+
+#[test]
+fn a_content_security_policy_over_the_limit_blocks_the_frame_and_says_so() {
+    let (owner, mut page) = with_policies(&[format!("frame-src https://child.test {}", "https://long.test ".repeat(MAX_SOURCE_LIST / 18 + 1))]);
+    wait(&owner, &mut page, |p| !p.frames_loading());
+    assert!(page.remote_frames().is_empty());
+    let lines = page.take_console();
+    assert!(lines.iter().any(|(_, line)| line.contains("https://child.test not loaded") && line.contains("over the limit")), "{lines:?}");
 }

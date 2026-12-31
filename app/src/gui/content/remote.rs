@@ -24,7 +24,6 @@ struct Placement {
     sandbox_flags: u32,
     popups_disabled: bool,
     ancestors: Vec<String>,
-    frame_policy: Vec<String>,
     containers: Vec<rabbithole_engine::FrameContainer>,
     fullscreen: bool,
     dark: bool,
@@ -36,7 +35,7 @@ impl From<&RemoteFrame> for Placement {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
             interactive: frame.interactive, warped: frame.warped, scripts_disabled: frame.scripts_disabled,
             origin_sandboxed: frame.origin_sandboxed, sandbox_flags: frame.sandbox_flags,
-            forms_disabled: frame.forms_disabled, popups_disabled: frame.popups_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
+            forms_disabled: frame.forms_disabled, popups_disabled: frame.popups_disabled, ancestors: frame.ancestors.clone(),
             containers: frame.containers.clone(), fullscreen: frame.fullscreen, dark: frame.dark,
         }
     }
