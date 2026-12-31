@@ -152,20 +152,14 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.86)
+## Status (v0.2.87)
 
-This release holds up phones less on long and heavy pages, and can remove the
-overlays that cover a page and block its scrolling; payments and sign-ins are
-never removed. Lists with many videos play on Android, galleries made of web
-components are laid out right, and some pages that stayed blank show their
-content. The arrow keys move the caret in every editable text, and Back on
-Android closes a dialog of the page first.
-On the official CSS tests the named assertions passing went from 97.78 % to
-97.79 % against 0.2.85 on the same machine (see the table below).
-Speedometer 3.1 against 0.2.85 is 0.1 % slower on macOS, 0.3 % slower on Linux
-and 0.6 % slower on Windows, and some of its workloads are slower.
-See the
-[release notes](CHANGELOG.md#0286) for the full list and known limits.
+This release scrolls the menu or list that is on top under your finger or the
+wheel, and on Android the parts of a page that change while you scroll blank out
+less often. Text that appears with a transition no longer stays hidden, and
+thumbnails with a caption stay inside their frame. Agents that use the MCP server
+get table rows whole and can read text that a page has not revealed yet. See the
+[release notes](CHANGELOG.md#0287) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
