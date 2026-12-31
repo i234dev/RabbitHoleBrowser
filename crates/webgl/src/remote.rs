@@ -47,6 +47,7 @@ impl Context {
         }
         context.remote = true;
         context.translate_shaders = true;
+        context.float_blend = device.float_blend();
         context.device = std::sync::Mutex::new(Some(device));
         context.device_call(|d, cx| d.drawing_buffer(cx))?;
         Ok(context)
@@ -168,6 +169,10 @@ impl Context {
     /// GPU of a phone filters 32-bit float textures.
     pub fn float_linear(&self) -> bool {
         self.device.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_none_or(|d| d.float_linear())
+    }
+    /// Whether the page may be offered `EXT_float_blend`.
+    pub fn float_blend(&self) -> bool {
+        self.float_blend
     }
     /// An upload without bytes, for a device that wants none.
     fn no_data(fmt: &Format) -> Pixels {

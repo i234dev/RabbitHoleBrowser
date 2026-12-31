@@ -474,11 +474,11 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             if !store.has_room(id, w, h) {
                 return Err(OUT_OF_MEMORY);
             }
-            // What webgl.js is told of a context of the GPU process: 1, or 2
-            // when its device cannot filter float textures.
+            // What webgl.js is told of a context of the GPU process: 1, plus 2
+            // when its device cannot filter 32-bit float textures and 4 when it
+            // cannot blend into them.
             let kind = match &remote {
-                Some(_) if float_linear(&ctx) => Reply::Number(1.0),
-                Some(_) => Reply::Number(2.0),
+                Some(_) => Reply::Number((1 + 2 * u8::from(!float_linear(&ctx)) + 4 * u8::from(!ctx.float_blend())).into()),
                 None => Reply::Void,
             };
             let context = DrawingContext {

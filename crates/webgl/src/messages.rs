@@ -154,7 +154,7 @@ pub(crate) enum ToService<'a> {
 pub(crate) enum ToClient<'a> {
     /// `refusal`: 0 none, 1 over budget, 2 it could not be made. `float_linear`:
     /// the device filters float textures.
-    Created { seq: u32, refusal: u8, float_linear: bool },
+    Created { seq: u32, refusal: u8, float_linear: bool, float_blend: bool },
     Data { seq: u32, bytes: &'a [u8] },
     /// `len` bytes of picture in `slot`; `new_block` comes with the slot's block.
     Shared { seq: u32, slot: u8, len: u32, new_block: bool },
@@ -296,7 +296,7 @@ impl<'a> ToService<'a> {
 impl<'a> ToClient<'a> {
     pub(crate) fn encode(&self) -> Vec<u8> {
         match *self {
-            Self::Created { seq, refusal, float_linear } => Put::new(1).u32(seq).u8(refusal).u8(float_linear.into()),
+            Self::Created { seq, refusal, float_linear, float_blend } => Put::new(1).u32(seq).u8(refusal).u8(float_linear.into()).u8(float_blend.into()),
             Self::Data { seq, bytes } => Put::new(2).u32(seq).bytes(bytes),
             Self::Shared { seq, slot, len, new_block } => Put::new(3).u32(seq).u8(slot).u32(len).u8(new_block.into()),
             Self::Failed { seq, why } => Put::new(4).u32(seq).u8(lost_byte(why)),
@@ -309,7 +309,7 @@ impl<'a> ToClient<'a> {
     pub(crate) fn decode(bytes: &'a [u8]) -> Option<Self> {
         let mut g = Get(bytes);
         let message = match g.u8()? {
-            1 => Self::Created { seq: g.u32()?, refusal: g.u8()?, float_linear: g.flag()? },
+            1 => Self::Created { seq: g.u32()?, refusal: g.u8()?, float_linear: g.flag()?, float_blend: g.flag()? },
             2 => Self::Data { seq: g.u32()?, bytes: g.rest() },
             3 => Self::Shared { seq: g.u32()?, slot: g.u8()?, len: g.u32()?, new_block: g.flag()? },
             4 => Self::Failed { seq: g.u32()?, why: lost_from(g.u8()?)? },

@@ -24,11 +24,11 @@ return, from `crates/script/src/js/webgl.js:257`:
 - WebGL2 also `EXT_color_buffer_float`;
 - WebGL1 also `OES_standard_derivatives`, `EXT_shader_texture_lod`,
   `EXT_frag_depth`, `WEBGL_draw_buffers`, `OES_element_index_uint`, `OES_vertex_array_object`,
-  `ANGLE_instanced_arrays`, `EXT_blend_minmax`, `OES_texture_float`,
-  `OES_texture_half_float` and `OES_texture_half_float_linear`.
+  `ANGLE_instanced_arrays`, `EXT_blend_minmax`, `WEBGL_depth_texture`,
+  `WEBGL_color_buffer_float`, `OES_texture_float`, `OES_texture_half_float` and `OES_texture_half_float_linear`.
 
 Compressed-texture and `WEBGL_lose_context` extensions are not exposed. The test
-`webgl_clear_context_lock_and_aliases` checks that a WebGL1 context lists 14
+`webgl_clear_context_lock_and_aliases` checks that a WebGL1 context lists 16
 extensions, that an unknown name returns null and that
 `WEBGL_debug_renderer_info` is case-insensitive.
 
@@ -38,8 +38,18 @@ extensions, that an unknown name returns null and that
 shader directive `#extension GL_EXT_draw_buffers`. `gl_FragData[i]` reaches
 attachment i and `gl_FragColor` goes to every selected buffer. Tests:
 `webgl_draw_buffers_extension_exposes_constants_parameters_and_multiple_render_targets`
-(script) and `crates/webgl/tests/draw_buffers_ext.rs` (backend). The other
-extensions have no test of their own.
+(script) and `crates/webgl/tests/draw_buffers_ext.rs` (backend).
+
+`WEBGL_depth_texture` (WebGL1 only) allows `DEPTH_COMPONENT` textures of type
+`UNSIGNED_SHORT` or `UNSIGNED_INT` (held as 16 and 24 bits) and `DEPTH_STENCIL`
+ones of type `UNSIGNED_INT_24_8_WEBGL`: 2D, level 0, filled by rendering alone.
+Shaders read the depth in the red channel. `WEBGL_color_buffer_float` makes
+`RGBA`/`FLOAT` textures and `RGBA32F` renderbuffers color-renderable;
+`OES_texture_float` brings the same for textures, as in other browsers. `RGB`
+and half-float images are not renderable in WebGL1. Tests:
+`webgl_depth_textures_and_float_targets_come_with_their_extensions` (script) and
+`crates/webgl/tests/depth_textures.rs` (backend). The other extensions have no
+test of their own.
 
 ## Evidence convention
 

@@ -199,6 +199,11 @@ pub(crate) trait Device: std::fmt::Debug + Send + Sync {
     fn float_linear(&self) -> bool {
         true
     }
+    /// Whether 32-bit float images can be blended into: what lacks it must not
+    /// be offered `EXT_float_blend`, and such draws are refused before it.
+    fn float_blend(&self) -> bool {
+        true
+    }
     /// Starts reading the picture without waiting; false when not supported.
     fn picture_begin(&mut self) -> DeviceResult<bool> {
         Ok(false)

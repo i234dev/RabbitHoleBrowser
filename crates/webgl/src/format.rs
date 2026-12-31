@@ -121,6 +121,21 @@ pub(crate) fn resolve(internal: u32, format: u32, ty: u32, webgl2: bool) -> Resu
     Ok(sized)
 }
 
+/// The depth textures of WebGL 1 (WEBGL_depth_texture). They are held in a sized
+/// format, and unlike those of WebGL 2 may be filtered.
+pub(crate) fn resolve_depth_texture(internal: u32, format: u32, ty: u32) -> Result<Format, u32> {
+    if format != internal {
+        return Err(if is_format(format) { gl::INVALID_OPERATION } else { gl::INVALID_ENUM });
+    }
+    let held = match (internal, ty) {
+        (gl::DEPTH_COMPONENT, gl::UNSIGNED_SHORT) => gl::DEPTH_COMPONENT16,
+        (gl::DEPTH_COMPONENT, gl::UNSIGNED_INT) => gl::DEPTH_COMPONENT24,
+        (gl::DEPTH_STENCIL, gl::UNSIGNED_INT_24_8) => gl::DEPTH24_STENCIL8,
+        _ => return Err(if is_type(ty) { gl::INVALID_OPERATION } else { gl::INVALID_ENUM }),
+    };
+    sized(held).map(|f| Format { filterable: true, ..f }).ok_or(gl::INVALID_VALUE)
+}
+
 fn is_format(f: u32) -> bool {
     matches!(
         f,

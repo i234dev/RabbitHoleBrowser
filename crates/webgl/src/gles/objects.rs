@@ -107,6 +107,16 @@ pub(crate) fn params_key(p: &Params) -> [u32; 10] {
     [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.min_lod.to_bits(), p.max_lod.to_bits(), p.compare_mode, p.compare_func, p.anisotropy.to_bits()]
 }
 
+/// WebGL 1 allows LINEAR on a depth texture, where GLES 3.0 calls the texture
+/// incomplete; it then reads the nearest texel.
+fn device_params(p: &Params, kind: Kind) -> Params {
+    if kind == Kind::Depth && p.compare_mode != gl::COMPARE_REF_TO_TEXTURE {
+        // (Such a texture has no mipmaps to choose from.)
+        return Params { min: if matches!(p.min, gl::NEAREST | gl::LINEAR) { gl::NEAREST } else { p.min }, mag: gl::NEAREST, ..*p };
+    }
+    *p
+}
+
 const IDENTITY: [u32; 4] = [gl::RED, glow::GREEN, glow::BLUE, gl::ALPHA];
 
 /// WebGL 1 legacy float images use R or RG storage. Byte images have
@@ -516,7 +526,8 @@ impl Objects {
     }
 
     /// Binds a sampler object holding `p` to a device unit.
-    pub unsafe fn sampler(&mut self, g: &glow::Context, unit: u32, p: &Params) -> DeviceResult {
+    pub unsafe fn sampler(&mut self, g: &glow::Context, unit: u32, p: &Params, kind: Kind) -> DeviceResult {
+        let p = &device_params(p, kind);
         let i = unit as usize;
         if self.samplers.len() <= i {
             self.samplers.resize(i + 1, None);
@@ -684,6 +695,11 @@ mod tests {
         assert_eq!(image_bytes([3, 2, 1], gl::RGB, gl::UNSIGNED_BYTE), Some(18));
         assert_eq!(image_bytes([u32::MAX, u32::MAX, u32::MAX], gl::RGBA, gl::FLOAT), None);
         assert!(zeros(MAX_LEVEL_BYTES + 1).is_err());
+        let linear = Params { min: gl::LINEAR, mag: gl::LINEAR, ..Params::default() };
+        let asked = |kind, compare_mode| device_params(&Params { compare_mode, ..linear }, kind);
+        assert_eq!((asked(Kind::Depth, gl::NONE).min, asked(Kind::Depth, gl::NONE).mag), (gl::NEAREST, gl::NEAREST));
+        assert_eq!(asked(Kind::Depth, gl::COMPARE_REF_TO_TEXTURE).mag, gl::LINEAR);
+        assert_eq!(asked(Kind::Float, gl::NONE).min, gl::LINEAR);
         assert!(class_matches(Class::Float, Kind::Depth, false));
         assert!(!class_matches(Class::Float, Kind::Depth, true));
         assert!(!class_matches(Class::Shadow, Kind::Depth, false));

@@ -289,7 +289,7 @@ impl Client {
         // What we would refuse ourselves is not worth a question.
         crate::dimensions(create.width, create.height).map_err(|_| CreateError::Refused)?;
         let flag = Flag::default();
-        let float_linear;
+        let (float_linear, float_blend);
         let id = {
             let mut c = lock(&self.connection);
             let id = c.next_id;
@@ -297,7 +297,7 @@ impl Client {
             let create = *create;
             let answered = c.ask(|seq| ToService::Create { seq, ctx: id, create }).map_err(CreateError::Lost)?;
             match ToClient::decode(&answered.bytes) {
-                Some(ToClient::Created { refusal: 0, float_linear: has, .. }) => float_linear = has,
+                Some(ToClient::Created { refusal: 0, float_linear: linear, float_blend: blend, .. }) => (float_linear, float_blend) = (linear, blend),
                 Some(ToClient::Created { .. }) => return Err(CreateError::Refused),
                 _ => return Err(CreateError::Lost(c.die(Lost::Refused))),
             }
@@ -313,7 +313,7 @@ impl Client {
             flight: Mutex::new(None),
         });
         let remote = Remote { stream: stream.clone(), alpha: create.alpha, preserve: create.preserve };
-        let mut context = Context::new_remote(create.width, create.height, create.version == 2, Box::new(Proxy { stream, float_linear }))
+        let mut context = Context::new_remote(create.width, create.height, create.version == 2, Box::new(Proxy { stream, float_linear, float_blend }))
             .map_err(|_| CreateError::Refused)?;
         context.set_alpha_channel(create.alpha);
         context.set_depth_channel(create.depth);
@@ -624,6 +624,7 @@ impl Drop for Remote {
 struct Proxy {
     stream: Arc<Stream>,
     float_linear: bool,
+    float_blend: bool,
 }
 
 impl std::fmt::Debug for Proxy {
@@ -638,6 +639,9 @@ impl Device for Proxy {
     }
     fn float_linear(&self) -> bool {
         self.float_linear
+    }
+    fn float_blend(&self) -> bool {
+        self.float_blend
     }
     fn drawing_buffer(&mut self, _: &Context) -> DeviceResult {
         self.stream.alive()

@@ -259,6 +259,8 @@ pub struct Context {
     max_glsl_version: u32,
     current_vertex_array: u32,
     vertex_arrays: BTreeMap<u32, vertex_array::VertexArray>,
+    /// Whether 32-bit float images can be blended into (EXT_float_blend).
+    float_blend: bool,
     attribute_constants: [[f32; 4]; MAX_VERTEX_ATTRIBS as usize],
     attribute_int_constants: [Option<([u32; 4], bool)>; MAX_VERTEX_ATTRIBS as usize],
     next_id: u32,
@@ -391,6 +393,7 @@ impl Context {
             max_glsl_version: 100,
             current_vertex_array: 0,
             vertex_arrays: BTreeMap::from([(0, vertex_array::VertexArray::default())]),
+            float_blend: true,
             attribute_constants: [[0., 0., 0., 1.]; MAX_VERTEX_ATTRIBS as usize],
             attribute_int_constants: [None; MAX_VERTEX_ATTRIBS as usize],
             next_id: 1,
@@ -548,9 +551,9 @@ impl Context {
         self.scissor_enabled = on;
     }
     pub fn clear_color(&mut self, color: [f32; 4]) {
-        // WebGL 1 clamps the clear color; WebGL 2 keeps it for float buffers (normalized
-        // buffers clamp when written).
-        self.clear_color = if self.webgl2() { color } else { color.map(clamp) };
+        // WebGL 1 clamps the clear color; WebGL 2 and WEBGL_color_buffer_float keep it
+        // for float buffers (normalized buffers clamp when written).
+        self.clear_color = if self.webgl2() || self.legacy_float_targets(false) || self.legacy_float_targets(true) { color } else { color.map(clamp) };
     }
     pub fn clear_depth(&mut self, v: f32) {
         self.clear_depth = clamp(v);

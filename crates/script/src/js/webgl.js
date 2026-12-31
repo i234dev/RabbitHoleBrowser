@@ -314,8 +314,9 @@
     const common = ['WEBGL_debug_renderer_info', 'EXT_texture_filter_anisotropic', 'OES_texture_float_linear'];
     // Some phone GPUs cannot filter float textures.
     if (s.noFloatLinear) common.splice(common.indexOf('OES_texture_float_linear'), 1);
+    if (!s.noFloatBlend) common.push('EXT_float_blend');
     if (s.version === 2) return common.concat(['EXT_color_buffer_float']);
-    return common.concat(['OES_standard_derivatives', 'EXT_shader_texture_lod', 'EXT_frag_depth', 'WEBGL_draw_buffers', 'OES_element_index_uint', 'OES_vertex_array_object', 'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'OES_texture_float', 'OES_texture_half_float', 'OES_texture_half_float_linear']);
+    return common.concat(['OES_standard_derivatives', 'EXT_shader_texture_lod', 'EXT_frag_depth', 'WEBGL_draw_buffers', 'OES_element_index_uint', 'OES_vertex_array_object', 'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'WEBGL_depth_texture', 'WEBGL_color_buffer_float', 'EXT_color_buffer_half_float', 'OES_texture_float', 'OES_texture_half_float', 'OES_texture_half_float_linear']);
   }
   function makeExtension(ctx, s, name) {
     const proto = extensionProtos[name] || (extensionProtos[name] = (() => { const C = function () { illegal(); }; defineProperty(C, 'name', { value: name }); tag(C, name); return C.prototype; })());
@@ -342,8 +343,15 @@
           call(s, 'drawBuffers', list.length, ...list.concat([0, 0, 0, 0]).slice(0, 4));
         });
         break;
+      case 'WEBGL_depth_texture': constant('UNSIGNED_INT_24_8_WEBGL', 0x84FA); break;
+      case 'WEBGL_color_buffer_float': case 'EXT_color_buffer_half_float':
+        s.floatTargets = true;
+        if (name === 'WEBGL_color_buffer_float') constant('RGBA32F_EXT', 0x8814); else { constant('RGBA16F_EXT', 0x881A); constant('RGB16F_EXT', 0x881B); } constant('FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT', 0x8211); constant('UNSIGNED_NORMALIZED_EXT', 0x8C17);
+        break;
+      // (Float targets come with it, as in other browsers.)
+      case 'OES_texture_float': s.floatTargets = true; break;
       case 'EXT_blend_minmax': constant('MIN_EXT', 0x8007); constant('MAX_EXT', 0x8008); break;
-      case 'OES_texture_half_float': constant('HALF_FLOAT_OES', 0x8D61); break;
+      case 'OES_texture_half_float': s.floatTargets = true; constant('HALF_FLOAT_OES', 0x8D61); break;
       case 'OES_vertex_array_object':
         constant('VERTEX_ARRAY_BINDING_OES', 0x85B5);
         method('createVertexArrayOES', function () { return gl2.createVertexArray(); });
@@ -527,7 +535,7 @@
       required('blendColor', 4, arguments); const s = state(this), color = new Float32Array([+r, +green, +b, +a]);
       if (!call(s, 'blendColor', ...color).error) s.blendColor = Array.from(color, clamp);
     }
-    clearColor(r, green, b, a) { required('clearColor', 4, arguments); const s = state(this), color = [+(r), +(green), +(b), +(a)]; if (!call(s, 'clearColor', ...color).error) s.clearColor = s.version === 2 ? color.map(Math.fround) : color.map(clamp); }
+    clearColor(r, green, b, a) { required('clearColor', 4, arguments); const s = state(this), color = [+(r), +(green), +(b), +(a)]; if (!call(s, 'clearColor', ...color).error) s.clearColor = s.version === 2 || s.floatTargets ? color.map(Math.fround) : color.map(clamp); }
     clearDepth(depth) { required('clearDepth', 1, arguments); const s = state(this); depth = +(depth); if (!call(s, 'clearDepth', depth).error) s.clearDepth = clamp(depth); }
     colorMask(r, green, b, a) { required('colorMask', 4, arguments); const s = state(this), mask = [!!r, !!green, !!b, !!a]; if (!call(s, 'colorMask', ...mask).error) s.colorMask = mask; }
     depthMask(value) { required('depthMask', 1, arguments); const s = state(this); if (!call(s, 'depthMask', !!value).error) s.depthMask = !!value; }
@@ -563,7 +571,7 @@
       // Unknown formats and types are INVALID_ENUM; known but unsupported pairs INVALID_OPERATION.
       const [formats, types] = readEnums[s.version === 2 ? 1 : 0];
       if (!formats.includes(format >>> 0) || !types.includes(type >>> 0)) { flag(s, GL.INVALID_ENUM); return; }
-      const kind = s.version === 2 ? call(s, 'readKind').value | 0 : 0;
+      const kind = s.version === 2 || s.floatTargets ? call(s, 'readKind').value | 0 : 0;
       const [wantFormat, wantType, View] = readCombos[kind];
       if ((format >>> 0) !== wantFormat || (type >>> 0) !== wantType) { flag(s, GL.INVALID_OPERATION); return; }
       if (pixels !== null && !ArrayBuffer.isView(pixels)) throw new TypeError('Expected an ArrayBufferView');
@@ -685,8 +693,8 @@
         case 0x0CF2: case 0x0CF3: case 0x0CF4: case 0x806E: case 0x806D: case 0x0D02: case 0x0D03: case 0x0D04: if (s.version === 2) return s[{ 0x0CF2: 'unpackRowLength', 0x0CF3: 'unpackSkipRows', 0x0CF4: 'unpackSkipPixels', 0x806E: 'unpackImageHeight', 0x806D: 'unpackSkipImages', 0x0D02: 'packRowLength', 0x0D03: 'packSkipRows', 0x0D04: 'packSkipPixels' }[pname]] || 0; break;
         case GL.UNPACK_FLIP_Y_WEBGL: return s.flipY; case GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL: return s.unpackPremultiplied; case GL.UNPACK_COLORSPACE_CONVERSION_WEBGL: return s.unpackColorspace;
         case GL.IMPLEMENTATION_COLOR_READ_FORMAT: case GL.IMPLEMENTATION_COLOR_READ_TYPE: {
-          if (s.version === 2 && (call(s, 'checkFramebuffer', 0x8CA8).value !== GL.FRAMEBUFFER_COMPLETE || call(s, 'bufferSelection', true).value === GL.NONE)) { flag(s, GL.INVALID_OPERATION); return null; }
-          const combo = readCombos[s.version === 2 ? call(s, 'readKind').value | 0 : 0];
+          if (s.version === 2 ? call(s, 'checkFramebuffer', 0x8CA8).value !== GL.FRAMEBUFFER_COMPLETE || call(s, 'bufferSelection', true).value === GL.NONE : s.floatTargets && call(s, 'checkFramebuffer', GL.FRAMEBUFFER).value !== GL.FRAMEBUFFER_COMPLETE) { flag(s, GL.INVALID_OPERATION); return null; }
+          const combo = readCombos[s.version === 2 || s.floatTargets ? call(s, 'readKind').value | 0 : 0];
           return pname === GL.IMPLEMENTATION_COLOR_READ_FORMAT ? combo[0] : combo[1];
         }
         case GL.RED_BITS: case GL.GREEN_BITS: case GL.BLUE_BITS: return 8; case GL.ALPHA_BITS: return s.attrs.alpha ? 8 : 0;
@@ -1230,7 +1238,7 @@
     if (result.error) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'Software drawing buffer creation failed' })); return null; }
     const ctx = Object.create(version === 2 ? WebGL2RenderingContext.prototype : WebGLRenderingContext.prototype);
     const made = freshState(ctx, canvas, surface, attrs, version, w, h);
-    if (result.value) { remotes.set(surface.owner, ctx); made.noFloatLinear = result.value === 2; watchContext(made); }
+    if (result.value) { remotes.set(surface.owner, ctx); made.noFloatLinear = !!(result.value & 2); made.noFloatBlend = !!(result.value & 4); watchContext(made); }
     surface.ctx = ctx; surface.mode = 'webgl';
     N.canvasMarkDirty(surface);
     return ctx;

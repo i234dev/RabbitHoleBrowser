@@ -1280,7 +1280,7 @@ impl Transport for Slow {
 #[test]
 fn the_client_waits_as_long_as_the_service_shows_life() {
     let progress = ToClient::Progress.encode();
-    let created = ToClient::Created { seq: 1, refusal: 0, float_linear: true }.encode();
+    let created = ToClient::Created { seq: 1, refusal: 0, float_linear: true, float_blend: true }.encode();
     let ask = |answers: Vec<Option<Vec<u8>>>, then: Option<Vec<u8>>, busy| {
         let clock = Arc::new(AtomicUsize::new(0));
         let transport = Slow { clock: clock.clone(), answers: answers.into(), then, busy, arrived: false };
@@ -1447,7 +1447,7 @@ fn the_client_learns_that_floats_are_not_filtered() {
         let thread = std::thread::spawn(move || {
             let mut factory = |c: &Create| {
                 if lacks {
-                    Context::new_remote(c.width, c.height, c.version == 2, Box::new(crate::device_tests::Fake::without_float_linear())).ok()
+                    Context::new_remote(c.width, c.height, c.version == 2, Box::new(crate::device_tests::Fake::without_float_extras())).ok()
                 } else {
                     software(c)
                 }
@@ -1456,7 +1456,7 @@ fn the_client_learns_that_floats_are_not_filtered() {
         });
         let client = Client::new(Box::new(client));
         let (context, remote) = client.create(&attributes(4, 4, 2)).unwrap();
-        assert_eq!(context.float_linear(), !lacks);
+        assert_eq!((context.float_linear(), context.float_blend()), (!lacks, !lacks));
         drop((context, remote, client));
         assert_eq!(thread.join().unwrap(), End::Closed);
     }

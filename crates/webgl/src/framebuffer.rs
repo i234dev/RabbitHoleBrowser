@@ -238,6 +238,23 @@ impl Context {
             || (!self.webgl2() && f.kind == Kind::Float && !f.float && matches!(f.layout, Layout::Rgba | Layout::Rgb))
             || (self.webgl2() && matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable)
             || (self.webgl2() && self.has_ext("EXT_color_buffer_float") && float_renderable(f.internal))
+            || (f.internal == gl::RGBA && f.float && self.legacy_float_targets(f.bits[0] == 16))
+    }
+    /// Whether a WebGL 1 context draws into RGBA images of (half) floats. The
+    /// texture extensions bring those of the targets with them, for pages older
+    /// than the latter.
+    pub(super) fn legacy_float_targets(&self, half: bool) -> bool {
+        let [targets, textures] = if half { ["EXT_color_buffer_half_float", "OES_texture_half_float"] } else { ["WEBGL_color_buffer_float", "OES_texture_float"] };
+        !self.webgl2() && (self.has_ext(targets) || self.has_ext(textures))
+    }
+    /// EXT_float_blend: whether a draw would blend into a 32-bit float image on
+    /// a device that cannot.
+    pub(super) fn blends_unsupported_floats(&self) -> bool {
+        if self.float_blend || !self.blend_enabled() {
+            return false;
+        }
+        let Some(f) = self.framebuffers.get(&self.draw_framebuffer) else { return false };
+        f.colors.iter().zip(f.draw_buffers).any(|(a, b)| b != gl::NONE && self.attach_format(*a).is_some_and(|f| f.float && f.bits[0] == 0))
     }
     fn color_renderable(&self, a: Attach) -> bool {
         match a {
@@ -894,7 +911,8 @@ impl Context {
             return Err(Error::InvalidOperation);
         }
         let wide = format::sized(format).filter(|f| {
-            self.webgl2() && wide_format(f) && ((matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable) || (float_renderable(format) && self.has_ext("EXT_color_buffer_float")))
+            let legacy = format == gl::RGBA32F && self.has_ext("WEBGL_color_buffer_float") || format == gl::RGBA16F && self.has_ext("EXT_color_buffer_half_float");
+            legacy && !self.webgl2() || self.webgl2() && wide_format(f) && ((matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable) || (float_renderable(format) && self.has_ext("EXT_color_buffer_float")))
         });
         if wide.is_some_and(|f| matches!(f.kind, Kind::Int | Kind::Uint)) && samples > 0 {
             return Err(Error::InvalidOperation);
@@ -903,7 +921,7 @@ impl Context {
             Some(_) => [0; 6],
             None => renderbuffer_bits(format).ok_or(Error::InvalidEnum)?,
         };
-        if !webgl1_formats && !self.webgl2() {
+        if !webgl1_formats && !self.webgl2() && wide.is_none() {
             return Err(Error::InvalidEnum);
         }
         if samples > 4 {
@@ -1115,12 +1133,15 @@ impl Context {
         }
         if !fb.depth.is_none() {
             match self.attach_size(fb.depth) {
+                // WEBGL_depth_texture: a DEPTH_STENCIL texture only goes to DEPTH_STENCIL_ATTACHMENT.
+                Some(_) if !self.webgl2() && fb.depth.texture().is_some() && fb.stencil != fb.depth && self.stencil_renderable(fb.depth) => return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
                 Some((w, h)) if w > 0 && h > 0 && self.depth_renderable(fb.depth) && self.attachment_exists(fb.depth) => sizes.push((w, h)),
                 _ => return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
             }
         }
         if !fb.stencil.is_none() {
             match self.attach_size(fb.stencil) {
+                Some(_) if !self.webgl2() && fb.stencil.texture().is_some() && fb.stencil != fb.depth => return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
                 Some((w, h)) if w > 0 && h > 0 && self.stencil_renderable(fb.stencil) && self.attachment_exists(fb.stencil) => sizes.push((w, h)),
                 _ => return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
             }
@@ -1182,6 +1203,8 @@ impl Context {
         }
         self.check_attachment_point(attachment).map_err(|_| Error::InvalidEnum)?;
         let f = &self.framebuffers[&id];
+        // FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
+        let component_type = self.webgl2() || self.has_ext("WEBGL_color_buffer_float") || self.has_ext("EXT_color_buffer_half_float");
         let a = match attachment {
             gl::COLOR_ATTACHMENT0..=0x8CE3 => f.colors[(attachment - gl::COLOR_ATTACHMENT0) as usize],
             gl::DEPTH_ATTACHMENT => f.depth,
@@ -1189,7 +1212,7 @@ impl Context {
             _ => {
                 // DEPTH_STENCIL_ATTACHMENT: one image for both, and no single
                 // component type (OpenGL ES 3.0 §6.1.13).
-                if f.depth != f.stencil || (pname == 0x8211 && self.webgl2()) {
+                if f.depth != f.stencil || (pname == 0x8211 && component_type) {
                     return Err(Error::InvalidOperation);
                 }
                 f.depth
@@ -1229,7 +1252,7 @@ impl Context {
                     }),
                 }
             }
-            (_, 0x8211) if self.webgl2() => match fmt {
+            (_, 0x8211) if component_type => match fmt {
                 Some(f) if f.kind == Kind::Int => gl::INT,
                 Some(f) if f.kind == Kind::Uint => gl::UNSIGNED_INT,
                 Some(f) if f.float => gl::FLOAT,

@@ -357,6 +357,7 @@ impl Context {
             max_glsl_version: self.max_glsl_version,
             current_vertex_array: 0,
             vertex_arrays: BTreeMap::new(),
+            float_blend: self.float_blend,
             attribute_constants: self.attribute_constants,
             attribute_int_constants: self.attribute_int_constants,
             next_id: 0,

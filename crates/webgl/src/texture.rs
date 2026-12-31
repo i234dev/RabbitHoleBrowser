@@ -394,7 +394,7 @@ fn check_wide_copy(fmt: &Format, source: &Format) -> Result<()> {
 /// An integer or float read buffer's texel as one of `fmt`.
 fn wide_texel(t: [u32; 4], fmt: &Format) -> [u32; 4] {
     if fmt.float {
-        return format::from_rgba(t.map(|c| f32::from_bits(c) as f64), fmt);
+        return format::from_framebuffer_rgba(t.map(|c| f32::from_bits(c) as f64), fmt);
     }
     let signed = fmt.kind == Kind::Int;
     let mut v: [u32; 4] = std::array::from_fn(|c| {
@@ -596,6 +596,10 @@ impl Context {
         if level < 0 || w < 0 || h < 0 || d < 0 || border != 0 || level as u32 >= self.max_levels(target) {
             return Err(Error::InvalidValue);
         }
+        // WEBGL_depth_texture: one 2D level, and only rendering fills it.
+        if fmt.kind == Kind::Depth && !self.webgl2() && (target != gl::TEXTURE_2D || level != 0 || data.is_some()) {
+            return Err(Error::InvalidOperation);
+        }
         let (w, h, d) = (w as u32, h as u32, if three { d as u32 } else { 1 });
         if data.is_some() {
             check_unpack_rect(w, h, three, unpack)?;
@@ -610,7 +614,7 @@ impl Context {
         if !self.webgl2() && level > 0 && (!w.is_power_of_two() || !h.is_power_of_two()) {
             return Err(Error::InvalidValue);
         }
-        if fmt.kind == Kind::Depth && (target == gl::TEXTURE_3D || (!self.webgl2() && data.is_some())) {
+        if fmt.kind == Kind::Depth && target == gl::TEXTURE_3D {
             return Err(Error::InvalidOperation);
         }
         if self.textures[&id].immutable_levels > 0 {
@@ -664,8 +668,8 @@ impl Context {
         let at = device::Image { texture: id, face: face as u32, level };
         // An image of the read framebuffer itself: redefining it first would
         // lose the source (and may leave the framebuffer incomplete), so it is
-        // read back and uploaded.
-        if self.read_framebuffer_holds(id, face, level) && self.device_holds(at, &l) && w != 0 && h != 0 && self.wants_data() {
+        // read back and uploaded. So is what a device would copy wrong.
+        if (self.read_framebuffer_holds(id, face, level) || self.copied_by_hand(&l.fmt)) && self.device_holds(at, &l) && w != 0 && h != 0 && self.wants_data() {
             let data = self.read_back_copy(&l, source)?;
             return self.store_remote_level(id, face, level, l, Some(data));
         }
@@ -763,6 +767,9 @@ impl Context {
 
     /// Internal format of an upload, including WebGL 1 float texture extensions.
     fn resolve_format(&self, internal: u32, format: u32, ty: u32) -> Result<Format> {
+        if self.legacy_depth(internal) {
+            return format::resolve_depth_texture(internal, format, ty).map_err(err_from);
+        }
         let float = ty == gl::FLOAT && self.has_ext("OES_texture_float");
         let half = ty == gl::HALF_FLOAT_OES && self.has_ext("OES_texture_half_float");
         if !self.webgl2() && (float || half) && internal == format && matches!(format, gl::RGBA | gl::RGB | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::ALPHA) {
@@ -778,6 +785,40 @@ impl Context {
             f.filterable = true;
         }
         Ok(f)
+    }
+    /// The format copyTexImage2D gives an image of a WebGL 1 float target: the
+    /// floats of the target.
+    fn legacy_float_copy(&self, internal: u32) -> Option<Format> {
+        let source = self.read_color_format().filter(|f| f.float && !self.webgl2())?;
+        let mut fmt = format::resolve(internal, internal, gl::UNSIGNED_BYTE, false).ok()?;
+        (fmt.float, fmt.bits, fmt.renderable) = (true, source.bits, false);
+        fmt.filterable = self.has_ext(if source.bits[0] == 16 { "OES_texture_half_float_linear" } else { "OES_texture_float_linear" });
+        Some(fmt)
+    }
+    /// Whether a device would copy the wrong channel into an image of `fmt`: it
+    /// holds the alpha of these in red or green.
+    fn copied_by_hand(&self, fmt: &Format) -> bool {
+        fmt.float && matches!(fmt.layout, Layout::Alpha | Layout::LuminanceAlpha)
+    }
+    /// Whether `format` is one WEBGL_depth_texture gives to a WebGL 1 context.
+    fn legacy_depth(&self, format: u32) -> bool {
+        !self.webgl2() && matches!(format, gl::DEPTH_COMPONENT | gl::DEPTH_STENCIL) && self.has_ext("WEBGL_depth_texture")
+    }
+    /// Checks the client format and type of a sub-image against its level.
+    fn check_sub_format(&self, fmt: &Format, format: u32, ty: u32) -> Result<()> {
+        if self.webgl2() {
+            return format::resolve(fmt.internal, format, ty, true).map(|_| ()).map_err(err_from);
+        }
+        // WEBGL_depth_texture: only rendering writes a depth texture.
+        if fmt.kind == Kind::Depth {
+            return Err(Error::InvalidOperation);
+        }
+        // The type of a float image is part of it (OES_texture_float).
+        let client = self.resolve_format(fmt.internal, format, ty)?;
+        if client.float != fmt.float || (fmt.float && client.bits != fmt.bits) {
+            return Err(Error::InvalidOperation);
+        }
+        Ok(())
     }
     /// texImage from a DOM source already decoded to straight RGBA8, row 0 at the top.
     #[allow(clippy::too_many_arguments)]
@@ -852,7 +893,7 @@ impl Context {
     pub fn tex_sub_image(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, ty: u32, data: &[u8], unpack: &Unpack) -> Result<()> {
         self.alive()?;
         let (id, face, l) = self.sub_target(target, level, x, y, z, w, h, d)?;
-        format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
+        self.check_sub_format(&l.fmt, format, ty)?;
         check_unpack_rect(w as u32, h as u32, matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY), unpack)?;
         let three = matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY);
         let unpack = unpack.for_target(three);
@@ -871,7 +912,7 @@ impl Context {
         self.alive()?;
         let d = d.max(1);
         let (id, face, l) = self.sub_target(target, level, x, y, z, w as i32, h as i32, d as i32)?;
-        format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
+        self.check_sub_format(&l.fmt, format, ty)?;
         if !matches!(l.fmt.kind, Kind::Float | Kind::Uint) {
             return Err(Error::InvalidOperation);
         }
@@ -997,10 +1038,13 @@ impl Context {
         if level < 0 || w < 0 || h < 0 || border != 0 {
             return Err(Error::InvalidValue);
         }
+        if self.legacy_depth(internal) {
+            return Err(Error::InvalidOperation);
+        }
         let format = format::sized(internal).map_or(internal, |f| format::client_format(&f));
         let fmt = match format::sized(internal).filter(|f| self.webgl2() && (matches!(f.kind, Kind::Int | Kind::Uint) || f.float)) {
             Some(f) => f,
-            None => format::resolve(internal, format, gl::UNSIGNED_BYTE, self.webgl2()).map_err(err_from)?,
+            None => self.legacy_float_copy(internal).unwrap_or(format::resolve(internal, format, gl::UNSIGNED_BYTE, self.webgl2()).map_err(err_from)?),
         };
         if matches!(fmt.kind, Kind::Depth) || matches!(fmt.layout, Layout::Depth | Layout::DepthStencil) {
             return Err(Error::InvalidOperation);
@@ -1075,8 +1119,21 @@ impl Context {
         let at = device::Image { texture: id, face: face as u32, level: level as u32 };
         if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
             if self.remote {
-                let (_, _, sfmt) = self.read_wide_info().ok_or(Error::InvalidOperation)?;
+                let (sw, sh, sfmt) = self.read_wide_info().ok_or(Error::InvalidOperation)?;
                 check_wide_copy(&l.fmt, &sfmt)?;
+                if self.copied_by_hand(&l.fmt) && self.wants_data() {
+                    // The part of the rectangle inside the read buffer.
+                    let clip = |at: i32, n: i32, size: u32| ((at as i64).max(0), (at as i64 + n as i64).min(size as i64));
+                    let ((x0, x1), (y0, y1)) = (clip(x, w, sw), clip(y, h, sh));
+                    if x0 >= x1 || y0 >= y1 {
+                        return self.alive();
+                    }
+                    let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+                    let part = Level { w, h, d: 1, fmt: l.fmt, texels: Vec::new() };
+                    let data = self.read_back_copy(&part, [x0 as i32, y0 as i32, w as i32, h as i32])?;
+                    let to = [xoff + (x0 - x as i64) as i32, yoff + (y0 - y as i64) as i32, zoff];
+                    return self.device_region(id, face, level as u32, to, [w, h, 1], |_| Ok(data));
+                }
                 return self.device_copy(at, [xoff, yoff, zoff], [x, y, w, h], w as u32, h as u32);
             }
             let kept = self.textures[&id].level(face, level as u32).ok_or(Error::InvalidOperation)?;

@@ -41,8 +41,8 @@ struct Seen {
 pub(crate) struct Fake(Arc<Mutex<Seen>>);
 
 impl Fake {
-    /// A device like those of phones that cannot filter float textures.
-    pub(crate) fn without_float_linear() -> Self {
+    /// A device like those of phones that cannot filter or blend 32-bit floats.
+    pub(crate) fn without_float_extras() -> Self {
         let fake = Self::default();
         fake.seen().no_float_linear = true;
         fake
@@ -80,6 +80,9 @@ fn check_pixels(fmt: &Format, data: &Pixels, texels: usize) {
 
 impl Device for Fake {
     fn float_linear(&self) -> bool {
+        !self.seen().no_float_linear
+    }
+    fn float_blend(&self) -> bool {
         !self.seen().no_float_linear
     }
     fn wants_data(&self) -> bool {
@@ -324,7 +327,7 @@ impl Pair {
         let fake = Fake::default();
         let mut soft = if webgl2 { Context::new_webgl2(w, h) } else { Context::new(w, h) }.unwrap();
         let mut remote = Context::new_remote(w, h, webgl2, Box::new(fake.clone())).unwrap();
-        for e in ["OES_texture_float", "OES_texture_half_float", "OES_texture_float_linear", "WEBGL_draw_buffers", "ANGLE_instanced_arrays", "OES_element_index_uint", "EXT_color_buffer_float", "EXT_blend_minmax"] {
+        for e in ["OES_texture_float", "OES_texture_half_float", "OES_texture_float_linear", "WEBGL_draw_buffers", "ANGLE_instanced_arrays", "OES_element_index_uint", "EXT_color_buffer_float", "EXT_blend_minmax", "WEBGL_depth_texture", "WEBGL_color_buffer_float", "EXT_color_buffer_half_float", "OES_vertex_array_object"] {
             if rng.chance(70) {
                 soft.enable_extension(e);
                 remote.enable_extension(e);
@@ -1477,8 +1480,9 @@ fn mipmaps_check_the_base_format_before_defining_levels() {
                 c.enable_extension("OES_texture_float_linear");
                 for format in [RGBA, RGB, LUMINANCE] {
                     for ty in [HALF_FLOAT_OES, FLOAT] {
-                        let software = !c.remote;
-                        check(c, format, format, ty, software);
+                        // (A device draws into, and so filters, RGBA floats alone.)
+                        let made = !c.remote || format == RGBA;
+                        check(c, format, format, ty, made);
                     }
                 }
             }
@@ -1789,4 +1793,37 @@ fn uploads_carry_the_software_texels() {
     }
     eprintln!("{} formats, {client} client uploads, {regions} regions, {dom} DOM uploads", formats.len());
     assert!(client > 2000 && regions > 1000 && dom > 200, "{client} {regions} {dom}");
+}
+
+/// EXT_float_blend: only a device without it refuses, and only 32-bit floats.
+#[test]
+fn a_device_that_cannot_blend_floats_is_never_asked_to() {
+    for lacks in [false, true] {
+        let fake = if lacks { Fake::without_float_extras() } else { Fake::default() };
+        let mut c = Context::new_remote(4, 4, false, Box::new(fake)).unwrap();
+        c.enable_extension("OES_texture_float");
+        c.enable_extension("OES_texture_half_float");
+        let p = c.create_program();
+        for (kind, source) in [(VERTEX_SHADER, "void main(){gl_Position=vec4(0.0);}"), (FRAGMENT_SHADER, "precision mediump float;void main(){gl_FragColor=vec4(1.0);}")] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, source).unwrap();
+            c.compile_shader(s).unwrap();
+            c.attach_shader(p, s).unwrap();
+        }
+        c.link_program(p).unwrap();
+        c.use_program(p).unwrap();
+        let f = c.create_framebuffer();
+        c.bind_framebuffer(FRAMEBUFFER, f).unwrap();
+        for ty in [UNSIGNED_BYTE, HALF_FLOAT_OES, FLOAT] {
+            let t = c.create_texture();
+            c.bind_texture(TEXTURE_2D, t).unwrap();
+            c.tex_image_2d(TEXTURE_2D, 0, RGBA, 4, 4, 0, RGBA, ty, None).unwrap();
+            c.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, t, 0).unwrap();
+            for blend in [false, true] {
+                c.enable_blend(blend);
+                let refused = lacks && blend && ty == FLOAT;
+                assert_eq!(c.draw_arrays(POINTS, 0, 1), if refused { Err(Error::InvalidOperation) } else { Ok(()) }, "{ty:#x} {blend} {lacks}");
+            }
+        }
+    }
 }

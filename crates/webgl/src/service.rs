@@ -466,7 +466,8 @@ impl Connection<'_> {
                 let refusal = self.create(ctx, create);
                 let live = self.contexts.get(&ctx).and_then(Option::as_ref);
                 let float_linear = live.is_none_or(|l| l.context.float_linear());
-                self.send(ToClient::Created { seq, refusal, float_linear }, None)
+                let float_blend = live.is_none_or(|l| l.context.float_blend());
+                self.send(ToClient::Created { seq, refusal, float_linear, float_blend }, None)
             }
             ToService::Batch { ctx, outcome, commands, payload } => {
                 if self.entry(ctx)?.is_none() {

@@ -24,6 +24,8 @@ fn renderbuffer_rules_match_the_planes() {
                         let mut c = if webgl2 { Context::new_webgl2(1, 1) } else { Context::new(1, 1) }.unwrap();
                         if float {
                             c.enable_extension("EXT_color_buffer_float");
+                            c.enable_extension("WEBGL_color_buffer_float");
+                            c.enable_extension("EXT_color_buffer_half_float");
                         }
                         let rb = c.create_renderbuffer();
                         c.bind_renderbuffer(gl::RENDERBUFFER, rb).unwrap();

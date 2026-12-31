@@ -600,7 +600,7 @@ impl GlesDevice {
             let t = self.objects.textures.get(&s.texture).ok_or(Lost::Refused)?;
             self.gl.bind_texture(t.target, Some(t.tex));
             self.objects.levels(&self.gl, s.texture, s.base, s.max);
-            return self.objects.sampler(&self.gl, device_unit, &s.params);
+            return self.objects.sampler(&self.gl, device_unit, &s.params, s.kind);
         }
         self.gl.bind_sampler(device_unit, None);
         self.objects.bind_dummy(&self.gl, slot, class)
@@ -943,6 +943,9 @@ unsafe fn upload(g: &glow::Context, location: &glow::UniformLocation, base: &Bas
 impl Device for GlesDevice {
     fn float_linear(&self) -> bool {
         self.probe.has_extension("GL_OES_texture_float_linear")
+    }
+    fn float_blend(&self) -> bool {
+        self.probe.has_extension("GL_EXT_float_blend")
     }
     fn drawing_buffer(&mut self, cx: &Context) -> DeviceResult {
         self.run(|d| unsafe {

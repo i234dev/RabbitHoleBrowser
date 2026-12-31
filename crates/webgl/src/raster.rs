@@ -170,6 +170,9 @@ impl Context {
         let Some(e) = self.programs.get(&self.current_program).and_then(|p| p.executable.as_ref()) else { return Ok(()) };
         use framebuffer::BufferKind::*;
         use glsl::types::Scalar;
+        if self.blends_unsupported_floats() {
+            return Err(Error::InvalidOperation);
+        }
         // WebGL 2 §5.x: an active draw buffer without a matching output is an error
         // unless nothing can be written (rasterizer discard or a fully closed color mask).
         let writes = !self.rasterizer_discard && self.color_mask.iter().any(|m| *m);
