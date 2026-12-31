@@ -224,7 +224,7 @@ fn input_routes_match_wheel_hit_testing_across_writing_mode_wrappers() {
         routes.push((info, fixed));
         true
     });
-    let route = |at, axes| page.layout.scroll_container_under_axes(&page.doc, at, at, axes);
+    let route = |at, axes| page.scroller_at_viewport(at, axes);
     let rail = route((180., 100.), (true, false)).unwrap();
     let panel = route((310., 45.), (false, true)).unwrap();
     assert_eq!(rail.user_axes, (true, false));
@@ -253,7 +253,7 @@ fn a_visible_axis_paired_with_scrolling_or_hidden_computes_to_auto_for_input() {
                 <div id=p style="width:100px;height:80px;overflow:{pair};writing-mode:{mode}">
                   <div style="width:300px;height:270px"></div>
                 </div>"#));
-            let hit = page.layout.scroll_container_under_axes(&page.doc, (20.,20.), (20.,20.), (true,true));
+            let hit = page.scroller_at_viewport((20.,20.), (true,true));
             assert_eq!(hit.map_or((false,false), |s| s.user_axes), axes, "{mode}/{pair}");
             let mut routes = vec![];
             page.layout.root.visit_user_scroll_containers(|info, _, _| {
@@ -453,7 +453,7 @@ fn element_scroll_events_from_input_cover_an_already_queued_position() {
         } else {
             // The GUI routes wheel/touch movement and then notifies the element.
             let target = id(&page, "a");
-            assert!(e.scroll_at_view(&mut page, (40., 20.), (40., 20.), 0., 40.));
+            assert!(e.scroll_at(&mut page, 40., 20., 0., 40.));
             e.dispatch_event(&mut page, target, "scroll", rabbithole_engine::script::EventInit::simple(false, false));
         }
         assert_eq!(offset(&e, &page, "a").1, 50.);

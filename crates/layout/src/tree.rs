@@ -831,10 +831,15 @@ impl LayoutBox {
 
     /// Anonymous blocks and unpositioned table rows and row groups pass
     /// through the containing block for sticky boxes in normal flow.
-    pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
+    fn passes_containing_block(&self) -> bool {
         let table_part = self.formatting == Formatting::TableRow
             || matches!(self.style.display, rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup);
-        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) {
+        self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned())
+    }
+
+    /// The area a sticky box in the flow of this one keeps to.
+    pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
+        if self.passes_containing_block() {
             return inherited;
         }
         let mut cb = self.content_rect;
@@ -1027,36 +1032,92 @@ impl LayoutBox {
     /// coordinates. A false result stops the walk, e.g. at the UI's cap.
     /// Containers no input can reach are left out: hidden ones, those that let
     /// the pointer through, and those their ancestors clip away. The last
-    /// argument of `visit` is the part of the container its ancestors show.
+    /// argument of `visit` is where the container can be seen: the part its
+    /// ancestors show, where their transforms put it and, in a sticky box, all
+    /// the way that box can go (the page scrolls without a new layout).
     pub fn visit_user_scroll_containers(&self, mut visit: impl FnMut(ScrollInfo, bool, Rect) -> bool) {
+        /// What a box is reached through.
+        #[derive(Clone, Copy)]
+        struct Way<'a> {
+            /// The clips of the boxes in the flow, of the absolutely
+            /// positioned ones and of the fixed ones.
+            clips: [Option<Rect>; 3],
+            /// The layout-only turns of writing modes.
+            coordinates: Option<Matrix>,
+            /// Those and the transforms, up to the document.
+            map: Option<Matrix>,
+            /// How far sticky boxes can carry it: left, up, right, down.
+            slack: [f32; 4],
+            /// The box whose contents a sticky child keeps to.
+            around: &'a LayoutBox,
+            fixed: bool,
+        }
         // Does the box, or anything in it, take the pointer?
         fn reachable(b: &LayoutBox) -> bool {
             (b.style.pointer_events != PointerEvents::None && b.style.visibility != rabbithole_style::Visibility::Hidden)
                 || b.children.iter().any(reachable)
         }
-        fn walk(b: &LayoutBox, parent_fixed: bool, clip: Option<Rect>, coordinates: Option<Matrix>, visit: &mut impl FnMut(ScrollInfo, bool, Rect) -> bool) -> bool {
-            let fixed = parent_fixed || b.fixed;
-            // (A fixed box is laid out in the viewport: the clips of the page do not reach it.)
-            let clip = if b.fixed && !parent_fixed { None } else { clip };
+        fn walk<'a>(b: &'a LayoutBox, way: &Way<'a>, visit: &mut impl FnMut(ScrollInfo, bool, Rect) -> bool) -> bool {
+            // (Most boxes are neither, and hold nothing.)
+            if b.children.is_empty() && !b.scroll_container {
+                return true;
+            }
+            let mut way = *way;
+            let kind = match (b.flow, b.style.position) {
+                (Flow::Absolute, Position::Fixed) => 2,
+                (Flow::Absolute, _) => 1,
+                _ => 0,
+            };
+            let mut clip = if b.is_top_layer_root() { None } else { way.clips[kind] };
+            if b.fixed {
+                // (Laid out in the viewport: nothing sticky carries it.)
+                way.slack = [0.0; 4];
+                way.fixed = true;
+            }
+            if b.style.position == Position::Sticky {
+                let cb = way.around.flow_containing_block(Rect::default());
+                let (inset, m) = (&b.style.inset, b.sticky_margin_rect_for(cb.w));
+                let to = |set: bool, by: f32| if set { by.max(0.0) } else { 0.0 };
+                way.slack[0] += to(!inset.right.is_auto(), m.x - cb.x);
+                way.slack[1] += to(!inset.bottom.is_auto(), m.y - cb.y);
+                way.slack[2] += to(!inset.left.is_auto(), cb.right() - m.right());
+                way.slack[3] += to(!inset.top.is_auto(), cb.bottom() - m.bottom());
+            }
+            // (A writing mode wrapper gives its turn as its transform.)
+            if let Some(own) = b.style.has_transform().then(|| b.transform_matrix()).flatten().filter(|_| b.wm_transform.is_none()) {
+                way.map = Some(way.map.map_or(own, |outer| rabbithole_style::multiply_matrix(outer, own)));
+            }
+            let slack = way.slack;
+            let place = |map: Option<Matrix>, r: Rect| {
+                physical_rect(map, Rect::new(r.x - slack[0], r.y - slack[1], r.w + slack[0] + slack[2], r.h + slack[1] + slack[3]))
+            };
             if b.scroll_container {
-                if let Some(info) = b.node.and_then(|n| b.user_scroll_info(n, (true, true), coordinates)) {
-                    let seen = clip.map_or(info.viewport, |c| info.viewport.intersect(&c));
-                    if !seen.is_empty() && reachable(b) && !visit(info, fixed, seen) {
+                if let Some(info) = b.node.and_then(|n| b.user_scroll_info(n, (true, true), way.coordinates)) {
+                    let port = place(way.map, b.padding_rect());
+                    let seen = clip.map_or(port, |c| port.intersect(&c));
+                    let finite = [seen.x, seen.y, seen.w, seen.h].iter().all(|v| v.is_finite());
+                    if finite && !seen.is_empty() && reachable(b) && !visit(info, way.fixed, seen) {
                         return false;
                     }
                 }
             }
-            let clip = match b.overflow_clip_axes() {
-                (true, true) => {
-                    let edge = physical_rect(coordinates, crate::background::overflow_clip_edge(b).0);
-                    Some(clip.map_or(edge, |c| c.intersect(&edge)))
-                }
-                _ => clip,
-            };
-            let child = b.child_coordinates(coordinates);
-            b.children.iter().all(|c| walk(c, fixed, clip, child, visit))
+            if b.overflow_clip_axes() == (true, true) {
+                let edge = place(way.map, crate::background::overflow_clip_edge(b).0);
+                clip = Some(clip.map_or(edge, |c| c.intersect(&edge)));
+            }
+            way.clips[0] = clip;
+            // (Of what is positioned, a box clips what it contains.)
+            if way.clips[1] != clip && crate::block::contains_absolutes(&b.style) { way.clips[1] = clip; }
+            if way.clips[2] != clip && b.style.establishes_fixed_containing_block() { way.clips[2] = clip; }
+            if b.wm_transform.is_some() {
+                way.coordinates = b.child_coordinates(way.coordinates);
+                way.map = b.child_coordinates(way.map);
+            }
+            if !b.passes_containing_block() { way.around = b; }
+            b.children.iter().all(|c| walk(c, &way, visit))
         }
-        walk(self, false, None, None, &mut visit);
+        let way = Way { clips: [None; 3], coordinates: None, map: None, slack: [0.0; 4], around: self, fixed: false };
+        walk(self, &way, &mut visit);
     }
 
     fn user_scroll_info(&self, node: NodeId, axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
@@ -2546,7 +2607,6 @@ impl LayoutTree {
     /// Fixed boxes are tested at their layout position (scroll 0).
     pub fn node_at(&self, x: f32, y: f32) -> Option<NodeId> {
         let mut h = Hit {
-            skip_hidden: false,
             page_scroll: (0.0, 0.0),
             skip_fixed: false,
             viewport: self.viewport,
@@ -2558,15 +2618,10 @@ impl LayoutTree {
     /// tested first (they do not scroll), then the document at
     /// `(x + scroll_x, y + scroll_y)`.
     pub fn node_at_with_scroll(&self, x: f32, y: f32, page_scroll: (f32, f32)) -> Option<NodeId> {
-        self.node_at_with_scroll_opts(x, y, page_scroll, false)
-    }
-
-    fn node_at_with_scroll_opts(&self, x: f32, y: f32, page_scroll: (f32, f32), skip_hidden: bool) -> Option<NodeId> {
         let mut fixed = self.fixed_boxes();
         // Later fixed boxes / higher z-index are on top.
         fixed.sort_by_key(|b| b.style.z_index.unwrap_or(0));
         let mut h = Hit {
-            skip_hidden,
             page_scroll,
             skip_fixed: false,
             viewport: self.viewport,
@@ -2591,11 +2646,7 @@ impl LayoutTree {
     /// boxes inside a fixed box are laid out in the viewport, so they are
     /// tested against `view`, which does not move when the page scrolls.
     pub fn scroll_container_at_view(&self, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
-        self.scroll_container_at_axes(doc, view, (true, true))
-    }
-
-    fn scroll_container_at_axes(&self, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
-        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32), axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
+        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
             let (x, y) = if b.fixed { view } else { p };
             if b.overflow_contains(x, y) {
                 let child = b.child_coordinates(coordinates);
@@ -2604,54 +2655,25 @@ impl LayoutTree {
                     None => (x, y),
                 };
                 for c in b.children.iter().rev() {
-                    if let Some(s) = walk(c, point, view, axes, child) {
+                    if let Some(s) = walk(c, point, view, child) {
                         return Some(s);
                     }
                 }
             }
             if b.scroll_container && b.border_contains(x, y) {
-                return b.user_scroll_info(b.node?, axes, coordinates);
+                return b.user_scroll_info(b.node?, (true, true), coordinates);
             }
             None
         }
-        walk(&self.root, doc, view, axes, None)
+        walk(&self.root, doc, view, None)
     }
 
-    /// The scroll container a touch at `view` (viewport coordinates; `doc`
-    /// is the same point in document coordinates) scrolls: the nearest
-    /// scrollable ancestor of the topmost element under the point in the
-    /// flat tree. Unlike [`Self::scroll_container_at_view`] this
-    /// respects stacking (z-index of fixed boxes, `pointer-events`), so a
-    /// container painted under another box is not picked.
-    pub fn scroll_container_under(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
-        self.scroll_container_under_axes(document, doc, view, (true, true))
-    }
-
-    /// Find a scroller for the requested axes. A horizontal rail must not
-    /// intercept a vertical gesture intended for its scrollable ancestor.
-    pub fn scroll_container_under_axes(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
-        let page_scroll = (doc.0 - view.0, doc.1 - view.1);
-        let Some(mut node) = self.node_at_with_scroll_opts(view.0, view.1, page_scroll, true) else {
-            return self.scroll_container_at_axes(doc, view, axes);
-        };
-        loop {
-            if let Some(info) = self.box_and_coordinates(document, node).and_then(|(b, m)| b.user_scroll_info(node, axes, m)) {
-                return Some(info);
-            }
-            node = document.flat_parent(node)?;
-        }
-    }
-
-    /// Every scroller around the point that [`Self::scroll_container_under_axes`]
-    /// could give, the innermost first.
-    pub fn scroll_containers_under_axes(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Vec<ScrollInfo> {
-        let page_scroll = (doc.0 - view.0, doc.1 - view.1);
-        let Some(node) = self.node_at_with_scroll_opts(view.0, view.1, page_scroll, true) else {
-            return self.scroll_container_at_axes(doc, view, axes).into_iter().collect();
-        };
-        std::iter::successors(Some(node), |&n| document.flat_parent(n))
-            .filter_map(|n| self.box_and_coordinates(document, n).and_then(|(b, m)| b.user_scroll_info(n, axes, m)))
-            .collect()
+    /// The scroller `node` generates, if the user can scroll it along one of
+    /// `axes`. (What is under a point is for the display list to say, in
+    /// paint order.)
+    pub fn user_scroller(&self, document: &rabbithole_dom::Document, node: NodeId, axes: (bool, bool)) -> Option<ScrollInfo> {
+        let (b, coordinates) = self.box_and_coordinates(document, node)?;
+        b.user_scroll_info(node, axes, coordinates)
     }
 
     /// Human readable dump for debugging (`rabbithole dump --layout`).
@@ -2685,8 +2707,6 @@ pub fn map_point(m: Matrix, x: f32, y: f32) -> (f32, f32) {
 }
 
 struct Hit {
-    /// Boxes with `visibility: hidden` are not hit (touch scrolling).
-    skip_hidden: bool,
     page_scroll: (f32, f32),
     skip_fixed: bool,
     viewport: (f32, f32),
@@ -2719,7 +2739,7 @@ impl Hit {
         } else {
             (x, y)
         };
-        let transparent = b.style.pointer_events == PointerEvents::None || (self.skip_hidden && b.style.visibility == rabbithole_style::Visibility::Hidden);
+        let transparent = b.style.pointer_events == PointerEvents::None;
         let own = || if !transparent && b.border_contains(x, y) { b.node } else { None };
         if !b.overflow_contains(x, y) {
             return own();

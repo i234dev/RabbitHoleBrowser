@@ -924,6 +924,7 @@ impl Engine {
         page.pointer.touch.fingers.retain(|s| s.document.is_for(doc));
         let primary = parent.unwrap_or(page.pointer.touch.fingers.is_empty());
         if primary {
+            page.pointer.scroll_from = None;
             // A frame's page may still hold a finger whose end was lost.
             while let Some(old) = page.pointer.touch.fingers.first().map(|s| s.id) {
                 lift(page, old);

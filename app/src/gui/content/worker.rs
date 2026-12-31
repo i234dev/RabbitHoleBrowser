@@ -21,7 +21,7 @@ use rabbithole_engine::net::{CancelToken, Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
-use rabbithole_engine::{ClickAction, ControlKey, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
+use rabbithole_engine::{ClickAction, ControlKey, ControlKind, Engine, Modifiers, Page, ScriptOutcome, ScrollInput, ScrollStep};
 
 use super::frame::{Backdrop, Frame, Pixels, VideoLayer};
 use super::tiled;
@@ -1600,27 +1600,21 @@ impl Worker {
         scrollstats::end(Stat::TickUs, st);
     }
 
-    /// Scroll the container under viewport point (x, y) by (dx, dy); when
-    /// it cannot move, the UI scrolls the page instead (`ScrollBy`).
-    fn scroll_under(&mut self, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
-        let doc = (x + self.scroll.0, y + self.scroll.1);
-        let (scrolled, container) = match self.page.as_mut() {
-            Some(page) => {
-                let container = page.layout.scroll_container_under_axes(&page.doc, doc, (x, y), (dx != 0.0, dy != 0.0)).map(|i| i.node);
-                let moved = self.engine.scroll_at_view(page, doc, (x, y), dx, dy);
-                (moved, container)
+    /// Scroll what is under viewport point (x, y) by (dx, dy); when nothing
+    /// there can move, the UI scrolls the page instead (`ScrollBy`).
+    fn scroll_under(&mut self, x: f32, y: f32, dx: f32, dy: f32, precise: bool, input: ScrollInput) {
+        let step = self.page.as_mut().map_or(ScrollStep::Free, |page| self.engine.user_scroll_step(page, (x, y), dx, dy, input));
+        match step {
+            ScrollStep::Moved(container) => {
+                self.dirty = true;
+                // The container fires `scroll` in the next rendering update,
+                // once however many steps were queued.
+                if let Some(node) = container.filter(|n| !self.scrolled_containers.contains(n)) {
+                    self.scrolled_containers.push(node);
+                }
             }
-            None => (false, None),
-        };
-        if scrolled {
-            self.dirty = true;
-            // The container fires `scroll` in the next rendering update,
-            // once however many steps were queued.
-            if let Some(node) = container.filter(|n| !self.scrolled_containers.contains(n)) {
-                self.scrolled_containers.push(node);
-            }
-        } else if !self.page.as_ref().is_some_and(|page| self.engine.overscroll_contained(page, doc, (x, y), dx, dy)) {
-            self.send(FromContent::ScrollBy { dx, dy, precise });
+            ScrollStep::Kept => {}
+            ScrollStep::Free => self.send(FromContent::ScrollBy { dx, dy, precise }),
         }
     }
 
@@ -1974,9 +1968,9 @@ impl Worker {
                 if prevented || ui_scrolled {
                     return;
                 }
-                self.scroll_under(x, y, dx, dy, precise);
+                self.scroll_under(x, y, dx, dy, precise, ScrollInput::Wheel);
             }
-            ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy, false),
+            ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy, false, ScrollInput::Touch),
             ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => self.touch(seq, phase, id, x, y, mods, cancelable),
             ToContent::TouchPointerCancel { id, mods } => {
                 self.page_op(|engine, page| ((), engine.touch_pointer_cancel(page, id, mods)));
@@ -5196,8 +5190,7 @@ impl Worker {
             let mut bits = crate::gui::touch::action_bits(r.touch_action);
             // (Asked as the finger goes down: what it scrolls later does not count.)
             if answer && engine_phase == P::Start {
-                let doc = (x + page.page_scroll.0, y + page.page_scroll.1);
-                if engine.pull_reaches_page(page, doc, (x, y)) { bits |= crate::gui::touch::TOUCH_PULLS_PAGE; }
+                if engine.pull_reaches_page(page, (x, y)) { bits |= crate::gui::touch::TOUCH_PULLS_PAGE; }
             }
             ((r.prevented, bits, answer && engine.touch_listening(page, id)), out)
         });

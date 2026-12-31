@@ -1591,38 +1591,6 @@ fn scroll_container_offsets_children() {
 }
 
 #[test]
-fn scroll_container_under_follows_the_shadow_host() {
-    let fixture = Fixture::new(
-        "<div id=scroller style='height:100px;overflow:auto'><div><template shadowrootmode=open>
-            <div id=hit style='height:400px'></div>
-        </template></div></div>",
-        "body { margin: 0 }",
-    );
-    let tree = fixture.layout();
-    let point = (20.0, 40.0);
-    let hit = tree.node_at(point.0, point.1).expect("shadow descendant hit");
-    assert_eq!(fixture.doc.attr(hit, "id"), Some("hit"));
-    let scroller = tree.scroll_container_under(&fixture.doc, point, point).expect("scroller outside shadow tree");
-    assert_eq!(fixture.doc.attr(scroller.node, "id"), Some("scroller"));
-}
-
-#[test]
-fn scroll_container_under_follows_the_assigned_slot() {
-    let fixture = Fixture::new(
-        "<div><div id=hit style='height:400px'></div><template shadowrootmode=open>
-            <div id=scroller style='height:100px;overflow:auto'><slot></slot></div>
-        </template></div>",
-        "body { margin: 0 }",
-    );
-    let tree = fixture.layout();
-    let point = (20.0, 40.0);
-    let hit = tree.node_at(point.0, point.1).expect("slotted descendant hit");
-    assert_eq!(fixture.doc.attr(hit, "id"), Some("hit"));
-    let scroller = tree.scroll_container_under(&fixture.doc, point, point).expect("scroller in shadow tree");
-    assert_eq!(fixture.doc.attr(scroller.node, "id"), Some("scroller"));
-}
-
-#[test]
 fn z_index_order() {
     let html = "<div id=p style='position:relative;background:#010101'><div id=n style='position:absolute;z-index:-1;width:10px;height:10px;background:#020202'></div><p>text</p></div>";
     let fx = Fixture::new(html, "");
@@ -3968,11 +3936,13 @@ fn rounded_hit_single_radius_can_cross_the_center() {
 #[test]
 fn rounded_hit_scroll_targets_respect_the_padding_edge() {
     let fx = rounded_hit_fixture("height:60px;overflow:auto", "overflow:auto", "height:200px");
-    let t = fx.layout();
+    let (t, list) = (fx.layout(), fx.display_list());
     for (x, y, id) in [(2.0, 2.0, "wrap"), (20.0, 25.0, "parent")] {
         let expected = fx.doc.element_by_id(id);
         assert_eq!(t.scroll_container_at(x, y).map(|s| s.node), expected);
-        assert_eq!(t.scroll_container_under(&fx.doc, (x, y), (x, y)).map(|s| s.node), expected);
+        let hit = list.hits.hit_test(x, y, (0.0, 0.0)).expect("hit");
+        let mut scrollers = std::iter::successors(Some(hit), |&n| fx.doc.flat_parent(n)).filter_map(|n| t.user_scroller(&fx.doc, n, (true, true)));
+        assert_eq!(scrollers.next().map(|s| s.node), expected);
     }
 }
 

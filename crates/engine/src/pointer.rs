@@ -65,6 +65,8 @@ pub struct PointerState {
     /// Element of the last press: keyboard scrolling starts there when
     /// nothing is focused (browsers' "scroll target").
     pub scroll_target: Option<NodeId>,
+    /// Where the steps of the user's scroll in progress start.
+    pub(crate) scroll_from: Option<crate::userscroll::ScrollFrom>,
     /// Where the next Tab search starts after a non-focusable click.
     pub(crate) sequential_focus_start: Option<NodeId>,
     /// Target and button of the press in progress.

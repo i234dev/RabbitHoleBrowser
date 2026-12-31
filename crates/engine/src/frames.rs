@@ -1627,7 +1627,11 @@ impl Page {
     /// The child frame (iframe element, child page) at viewport point
     /// `(x, y)`, with the point in the child's viewport coordinates.
     pub(crate) fn frame_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
-        let node = self.node_at_viewport(x, y)?;
+        self.frame_at_node(self.node_at_viewport(x, y)?, x, y)
+    }
+
+    /// [`Self::frame_at_viewport`] where `node` is what is under the point.
+    pub(crate) fn frame_at_node(&self, node: NodeId, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
         let f = self.frames.get(node)?;
         if f.script_only {
             return None;
@@ -1676,7 +1680,7 @@ impl Page {
         HoverInfo { cursor, link }
     }
 
-    fn frame_mut(&mut self, node: NodeId) -> Option<&mut ChildFrame> {
+    pub(crate) fn frame_mut(&mut self, node: NodeId) -> Option<&mut ChildFrame> {
         self.frames.children.iter_mut().find(|f| f.node == node)
     }
 
@@ -3729,34 +3733,6 @@ impl Engine {
         }
         let site = self.frame_isolation.as_ref().map(|state| state.site.clone());
         FrameFetch::document(fetch_frame_document(self.loader.fetcher.signal.as_ref(), move || loader.load_request_in_site(&request, viewport, site.as_deref()).map_err(|error| error.to_string())))
-    }
-
-    /// Wheel scrolling over a frame (document point of the owner):
-    /// scroll the child's inner scroll container or the child page.
-    pub(crate) fn frame_scroll_at(&self, page: &mut Page, x: f32, y: f32, dx: f32, dy: f32) -> Option<bool> {
-        let (vx, vy) = (x - page.page_scroll.0, y - page.page_scroll.1);
-        let (node, cx, cy) = page.frame_at_viewport(vx, vy)?;
-        let c = page.frame_mut(node)?;
-        let child = c.page.as_mut()?;
-        let (sx, sy) = child.page_scroll;
-        let scrolled = if self.scroll_at(child, cx + sx, cy + sy, dx, dy) {
-            true
-        } else {
-            let (end_x, end_y) = child.viewport_scroll_end();
-            let nx = rabbithole_layout::tree::clamp_scroll(sx + dx, end_x);
-            let ny = rabbithole_layout::tree::clamp_scroll(sy + dy, end_y);
-            if (nx, ny) != (sx, sy) {
-                self.user_scroll_page(child, nx, ny);
-                true
-            } else {
-                false
-            }
-        };
-        if scrolled {
-            c.dirty = true;
-            self.paint_frames(page);
-        }
-        Some(scrolled)
     }
 
     /// A key press while an iframe has focus: `keydown`/`keyup` go to the
