@@ -268,6 +268,11 @@ fn float_targets_blend_and_copy_into_float_textures() {
 
 #[test]
 fn part_of_a_float_texture_can_be_replaced() {
+    let mut c = context(&[]);
+    texture(&mut c, NEAREST);
+    for ty in [FLOAT, HALF_FLOAT_OES] {
+        assert_eq!(c.tex_image_2d(TEXTURE_2D, 0, RGBA, 1, 1, 0, RGBA, ty, None), Err(Error::InvalidEnum));
+    }
     let mut c = context(&["OES_texture_float", "OES_texture_half_float"]);
     texture(&mut c, NEAREST);
     c.tex_image_2d(TEXTURE_2D, 0, RGBA, 2, 2, 0, RGBA, FLOAT, None).unwrap();

@@ -772,6 +772,10 @@ impl Context {
         }
         let float = ty == gl::FLOAT && self.has_ext("OES_texture_float");
         let half = ty == gl::HALF_FLOAT_OES && self.has_ext("OES_texture_half_float");
+        // Without their extension these types are unknown to WebGL 1.
+        if !self.webgl2() && !float && !half && matches!(ty, gl::FLOAT | gl::HALF_FLOAT_OES) {
+            return Err(Error::InvalidEnum);
+        }
         if !self.webgl2() && (float || half) && internal == format && matches!(format, gl::RGBA | gl::RGB | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::ALPHA) {
             let mut f = format::resolve(internal, format, gl::UNSIGNED_BYTE, false).map_err(err_from)?;
             f.float = true;
