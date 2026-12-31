@@ -815,7 +815,7 @@ mod tests {
         let d = diff_touched(&before, &after, &[(0, k(2).1)]);
         // Who lost the focus follows from who has it; what the action did not
         // aim at keeps both states.
-        assert_eq!(d.lines, ["~ spinbutton \"Places\" @e6 value=\"3\" focused", "~ combobox \"Topic\" @e7 value=\"--\" disabled ⇒ combobox \"Topic\" @e7 value=\"--\""]);
+        assert_eq!(d.lines, ["~ spinbutton \"Places\" @e6 value=\"3\" focused", "~ combobox \"Topic\" @e7 value=\"--\" disabled ⇒ combobox \"Topic\" @e7 value=\"--\" enabled"]);
         assert!(d.changed == 3 && !d.focus_only);
         // Focus that goes nowhere is said, and so is a new name.
         let d = diff_touched(&before[..1], &after[..1], &[(0, k(1).1)]);
