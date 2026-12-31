@@ -29,6 +29,8 @@ inside their frame.
 When you scroll inside a frame, its document gets the `scroll` events and not
 only `scrollend`.
 
+A flick over a carousel that snaps fires `scrollend` once, when it stops.
+
 For agents that use the MCP server, a table row with links is shown as a row, a
 match in a data table comes with its whole row and its empty cells, and `find`
 can look for tables. Text that a page keeps at `opacity: 0` until one scrolls to
