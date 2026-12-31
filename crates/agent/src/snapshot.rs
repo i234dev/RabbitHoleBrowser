@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::Rect;
 
-use crate::ax::{clip_text, esc, Ax, Kind};
+use crate::ax::{clip_text, esc, Ax, Cell, Kind};
 use crate::refs::RefMap;
 
 /// Rough token estimate (characters / 4).
@@ -361,13 +361,18 @@ impl Renderer<'_, '_> {
                     }
                 }
             }
-            Kind::Item if a.role == "row" && row_cells(a).is_some() => {
-                let cells = row_cells(a).unwrap_or_default();
-                self.brk();
-                let t = format!("row {}", cells.iter().map(|c| format!("\"{}\"", esc(&clip_text(c, self.detail.text_max)))).collect::<Vec<_>>().join(" | "));
-                self.push(depth, t, a.rect, false);
-                self.brk();
-            }
+            Kind::Item if a.role == "row" => match row_line(a, self.detail.text_max, self.detail.urls, true) {
+                Some(line) => {
+                    self.brk();
+                    self.push(depth, line, a.rect, false);
+                    self.brk();
+                }
+                None => {
+                    self.soft();
+                    self.children(&a.children, depth);
+                    self.soft();
+                }
+            },
             Kind::Item => {
                 self.soft();
                 self.children(&a.children, depth);
@@ -400,8 +405,45 @@ impl Renderer<'_, '_> {
 /// Ref label of a list cut by the renderer: `truncated:<items shown>`.
 pub const TRUNCATED: &str = "truncated:";
 
-/// Cell texts of a table row made only of text (no controls, headings or
-/// images): rendered as one `row "a" | "b"` line.
+/// Items of one cell, and characters of a row with controls, up to which the
+/// row is one line. Beyond them it is a table used for layout.
+const CELL_ITEMS: usize = 6;
+const ROW_CHARS: usize = 600;
+
+/// A table row as one line, a column after another: `row "a" | link "b" @e2`.
+fn row_line(a: &Ax, text_max: usize, urls: bool, states: bool) -> Option<String> {
+    let quoted = |t: &str| format!("\"{}\"", esc(&clip_text(t, text_max)));
+    if a.cells.is_empty() {
+        return Some(format!("row {}", row_cells(a)?.iter().map(|c| quoted(c)).collect::<Vec<_>>().join(" | ")));
+    }
+    let mut columns = Vec::new();
+    let mut controls = false;
+    let mut filled = 0;
+    for cell in &a.cells {
+        let items: Vec<&Ax> = match cell {
+            Cell::Spanned(mark) => { columns.push(quoted(mark)); filled += 1; continue; }
+            Cell::Own(items) => items.iter().map(|&i| &a.children[i]).collect(),
+        };
+        filled += usize::from(!items.is_empty());
+        if items.iter().all(|c| c.kind == Kind::Text && c.children.is_empty() && c.hidden.is_none()) {
+            columns.push(quoted(&items.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" ")));
+            continue;
+        }
+        controls = true;
+        let leaf = |c: &Ax| matches!(c.kind, Kind::Text | Kind::Image) || c.kind == Kind::Control && c.children.is_empty();
+        if items.len() > CELL_ITEMS || !items.iter().all(|c| leaf(c)) { return None; }
+        columns.push(items.iter().map(|c| match c.kind {
+            Kind::Text if c.hidden.is_none() => quoted(&c.name),
+            _ if states => leaf_text(c, text_max, urls),
+            _ => leaf_text(&Ax { states: Vec::new(), ..(*c).clone() }, text_max, urls),
+        }).collect::<Vec<_>>().join(" "));
+    }
+    let line = format!("row {}", columns.join(" | "));
+    (filled >= 2 && !(controls && line.chars().count() > ROW_CHARS)).then_some(line)
+}
+
+/// Cell texts of a row that is not a `tr`, made only of text (no controls,
+/// headings or images).
 fn row_cells(a: &Ax) -> Option<Vec<String>> {
     let mut plain = true;
     a.visit(&mut |x, _| {
@@ -412,7 +454,6 @@ fn row_cells(a: &Ax) -> Option<Vec<String>> {
     if !plain {
         return None;
     }
-    if a.cells.iter().filter(|c| !c.is_empty()).count() >= 2 { return Some(a.cells.clone()); }
     let mut cells = Vec::new();
     for c in &a.children {
         let mut t = Vec::new();
@@ -555,24 +596,37 @@ pub fn render_budget(root: &Ax, ctx: &mut RenderCtx, max_tokens: usize, urls: bo
     (out, true)
 }
 
-/// Flat (key, line) list of every item, for diffs.
+/// Flat (key, line) list of every item, for diffs. A table row is one item,
+/// its controls are items too.
 pub fn flat_items(root: &Ax) -> Vec<((usize, NodeId, u16, bool), String)> {
-    let mut out = Vec::new();
-    root.visit(&mut |a, _| match a.kind {
-        Kind::Text | Kind::Image | Kind::Control | Kind::Heading => out.push((a.key(), leaf_text(a, 160, false))),
-        Kind::Landmark | Kind::Dialog | Kind::Form | Kind::Frame => {
-            let mut s = format!("[{}", landmark_label(&a.role));
-            if !a.name.is_empty() {
-                s.push_str(&format!(" \"{}\"", esc(&a.name)));
+    fn walk(a: &Ax, in_row: bool, out: &mut Vec<((usize, NodeId, u16, bool), String)>) {
+        let mut in_row = in_row;
+        match a.kind {
+            Kind::Text if in_row => {}
+            Kind::Text | Kind::Image | Kind::Control | Kind::Heading => out.push((a.key(), leaf_text(a, 160, false))),
+            Kind::Landmark | Kind::Dialog | Kind::Form | Kind::Frame => {
+                let mut s = format!("[{}", landmark_label(&a.role));
+                if !a.name.is_empty() {
+                    s.push_str(&format!(" \"{}\"", esc(&a.name)));
+                }
+                s.push(']');
+                if let Some(r) = a.reference {
+                    s.push_str(&format!(" @e{r}"));
+                }
+                out.push((a.key(), s));
             }
-            s.push(']');
-            if let Some(r) = a.reference {
-                s.push_str(&format!(" @e{r}"));
+            Kind::Item if a.role == "row" => {
+                if let Some(line) = row_line(a, 160, false, false) {
+                    out.push((a.key(), line));
+                    in_row = true;
+                }
             }
-            out.push((a.key(), s));
+            _ => {}
         }
-        _ => {}
-    });
+        for c in &a.children { walk(c, in_row, out); }
+    }
+    let mut out = Vec::new();
+    walk(root, false, &mut out);
     out
 }
 
@@ -610,6 +664,26 @@ fn identity(line: &str) -> Option<&str> {
     Some(&line[..line[at..].find(' ').map_or(line.len(), |end| at + end)])
 }
 
+/// The refs named in a line.
+fn refs_in(line: &str) -> impl Iterator<Item = &str> {
+    line.split('@').skip(1).filter_map(|t| {
+        let end = t.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(t.len());
+        t[..end].strip_prefix('e').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn is_row(line: &str) -> bool {
+    line.starts_with("row ")
+}
+
+/// A row that changed: as it is now, and what its other cells said.
+fn changed_row(old: &str, new: &str) -> String {
+    let (before, after): (Vec<_>, Vec<_>) = (old[4..].split(" | ").collect(), new[4..].split(" | ").collect());
+    if before.len() != after.len() { return format!("~ {old} ⇒ {new}"); }
+    let was: Vec<_> = before.iter().zip(&after).filter(|(b, a)| b != a).map(|(b, _)| *b).collect();
+    format!("~ {new} (was {})", was.join(" | "))
+}
+
 /// Every line of the diff. Of a control in `touched` (the ones the action was
 /// for) only the new state is given, and a control that lost the focus is left
 /// out when another line says who has it.
@@ -624,20 +698,32 @@ pub fn diff_touched(before: &Items, after: &Items, touched: &[(usize, NodeId)]) 
     let focused = |line: &str| line.ends_with(" focused");
     let mut blurred = None;
     let mut focus_given = false;
+    // A new row names its controls: they need no line of their own.
+    let new_rows: HashSet<&str> = after.iter().filter(|(k, v)| is_row(v) && b.get(k).is_none_or(|old| *old != v)).flat_map(|(_, v)| refs_in(v)).collect();
+    let old_rows: HashSet<&str> = before.iter().filter(|(k, v)| is_row(v) && !a_keys.contains(k)).flat_map(|(_, v)| refs_in(v)).collect();
+    let told = |rows: &HashSet<&str>, line: &str| !is_row(line) && identity(line) == Some(line) && refs_in(line).any(|r| rows.contains(r));
     for (k, v) in after {
         match b.get(k) {
             Some(old) if *old == v => {}
             Some(old) => {
                 d.changed += 1;
+                if is_row(old) && is_row(v) {
+                    d.focus_only = false;
+                    d.lines.push(changed_row(old, v));
+                    continue;
+                }
                 let same_but_focus = old.trim_end_matches(" focused") == v.trim_end_matches(" focused");
                 d.focus_only &= same_but_focus;
                 focus_given |= focused(v);
                 if same_but_focus && focused(old) { blurred = Some(d.lines.len()); }
                 let known = touched.contains(&(k.0, k.1)) && identity(old).is_some() && identity(old) == identity(v);
-                d.lines.push(if known { format!("~ {v}") } else { format!("~ {old} ⇒ {v}") });
+                // "disabled ⇒ nothing" is easily read as still disabled.
+                let has = |line: &str| line.rfind('"').map_or(line, |at| &line[at..]).split(' ').any(|state| state == "disabled");
+                let enabled = if has(old) && !has(v) { " enabled" } else { "" };
+                d.lines.push(if known { format!("~ {v}{enabled}") } else { format!("~ {old} ⇒ {v}{enabled}") });
             }
             None => {
-                if before_texts.contains(v) {
+                if before_texts.contains(v) || told(&new_rows, v) {
                     continue;
                 }
                 d.added += 1;
@@ -648,9 +734,10 @@ pub fn diff_touched(before: &Items, after: &Items, touched: &[(usize, NodeId)]) 
     }
     if let Some(line) = blurred.filter(|_| focus_given) { d.lines.remove(line); }
     for (k, v) in before {
-        if !a_keys.contains(k) && !after_texts.contains(v) {
+        if !a_keys.contains(k) && !after_texts.contains(v) && !told(&old_rows, v) {
             d.removed += 1;
-            d.lines.push(format!("- {v}"));
+            // Which row it was is enough.
+            d.lines.push(format!("- {}", if is_row(v) { clip_text(v, 60) } else { v.clone() }));
         }
     }
     d.focus_only &= d.changed > 0 && d.added + d.removed == 0;
@@ -663,7 +750,7 @@ const BRIEF_RUN: usize = 8;
 const BRIEF_KEEP: usize = 3;
 
 fn plain(line: &str) -> bool {
-    line.starts_with("+ text ")
+    line.starts_with("+ text ") || line.starts_with("+ row ") && refs_in(line).next().is_none()
 }
 
 fn left_out(count: usize) -> String {
@@ -737,6 +824,13 @@ mod tests {
         assert_eq!(d.lines, ["~ textbox \"Name\" @e5 required focused ⇒ textbox \"Name\" @e5 required"]);
         let d = diff_touched(&[(k(1), "button \"Buy\" @e5".into())], &[(k(1), "button \"Bought\" @e5".into())], &[(0, k(1).1)]);
         assert_eq!(d.lines, ["~ button \"Buy\" @e5 ⇒ button \"Bought\" @e5"]);
+    }
+
+    #[test]
+    fn a_control_that_can_be_used_now_is_said_to_be_enabled() {
+        let item = |state: &str| vec![((0, 5, 0, false), format!("button \"Reserve the disabled seat\" @e5{state}"))];
+        assert_eq!(diff(&item(" disabled"), &item(""), 10).lines, ["~ button \"Reserve the disabled seat\" @e5 disabled ⇒ button \"Reserve the disabled seat\" @e5 enabled"]);
+        assert_eq!(diff(&item(""), &item(" focused"), 10).lines, ["~ button \"Reserve the disabled seat\" @e5 ⇒ button \"Reserve the disabled seat\" @e5 focused"]);
     }
 
     #[test]
