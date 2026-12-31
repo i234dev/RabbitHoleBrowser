@@ -1,17 +1,17 @@
 {
-  "browser_version": "0.2.85",
-  "source_revision_before_documentation_commit": "0b1bd19060e7d5b4b1d38ba7fd44a44595991cea",
-  "binary": "RabbitHole 0.2.85 candidate, macOS arm64 desktop executable built with the release profile on a MacBook Air M5",
+  "browser_version": "0.2.86",
+  "source_revision_before_documentation_commit": "197d6f0f02942356c8cceb172a016f6a6d9ca1a9",
+  "binary": "RabbitHole 0.2.86 candidate, macOS arm64 desktop executable built with the release profile on a MacBook Air M5",
   "profile": "release",
   "jit": "on",
-  "binary_sha256": "fd9cc708b07b49a95471519e6e906a42c0b8b42f57ef4fe7beb0d666a46d9f79",
+  "binary_sha256": "25052c4b85086ec7654551797fc56ce502b8863f93cd318e025c0f6d6ede4f37",
   "performance_measurement": false,
   "scope": "Internal about:home screenshot taken with the headless screenshot command. Metrics retain their recorded revisions, dates and test conditions.",
-  "visual_review": "The Möbius symbol, wordmark, version badge and the start of the compatibility table are visible.",
+  "visual_review": "The page shows the brand mark, RabbitHole, v0.2.86, the two website links and the Compatibility table with test262 46,405 / 46,410 and CSS pixel tests 18,053 / 19,662, both dated 2026-12-31. Nothing is cut or overlapped.",
   "viewport_css_px": [
     1100,
     902
   ],
-  "captured_utc": "2026-12-30T03:35:35Z",
-  "png_sha256": "f648c0dbb14ab02789c0f88b77cc88b51222116ebb9c4b5e8659d7386cb69249"
+  "captured_utc": "2026-12-31T06:41:17Z",
+  "png_sha256": "0ef9c94c1f9e462be95ea71a0cef856e01b7766c5b110aa6001b4e69776d6805"
 }
