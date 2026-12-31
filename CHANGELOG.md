@@ -6,6 +6,50 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.87
+
+A finger or the wheel scrolls what is on top at that point. A menu that hangs
+from the header of a page now scrolls, where before the page behind it moved or
+nothing did. Overscroll and pull to refresh follow the same rule.
+
+On Android, parts of a page that change while you scroll, such as adverts and
+embedded videos, blank out less often. Each part keeps its last picture until
+the new one is ready. In three scrolls of a long page with changing parts, the
+parts that went blank fell from 13 to 2 on a Galaxy S8 and from 15 to 2 on a
+Galaxy A50 (test builds, 31 December 2026).
+
+Text that appears with a transition no longer stays hidden. An element could
+keep the colour or the visibility that its container had half way through a
+transition, so some headlines never showed. Elements inside one that gets
+`display: none` stop their transitions and animations, and an animation starts
+again when they are shown.
+
+Tables with a caption and collapsed borders apply their margins, position,
+opacity and transform once, not twice. Thumbnails in encyclopedia articles stay
+inside their frame.
+
+When you scroll inside a frame, its document gets the `scroll` events and not
+only `scrollend`.
+
+For agents that use the MCP server, a table row with links is shown as a row, a
+match in a data table comes with its whole row and its empty cells, and `find`
+can look for tables. Text that a page keeps at `opacity: 0` until one scrolls to
+it can be read, and is marked as not visible yet. The reply to an action says
+when a control becomes enabled. `read` no longer waits for the answer to a
+beacon.
+
+### Changes to be aware of
+
+- Parts of a page can still blank out for a moment in a fast scroll on Android.
+- A page that runs a colour transition over thousands of elements needs more work
+  for each frame: with 5,000, 8.9 ms instead of 7.6 in a page made to measure it.
+- An agent that reads a page can now receive text at `opacity: 0`, which a person
+  does not see at that moment. The mark says so.
+- Some heavy pages can still stop answering for several seconds on phones like the
+  Galaxy S8 and A50.
+- Elements that a page removes from its document can stay in memory for as long as
+  the page is open.
+
 ## 0.2.86
 
 Long and heavy pages hold up a phone less. When a page changes one element, the
