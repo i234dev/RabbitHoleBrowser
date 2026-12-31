@@ -277,6 +277,18 @@ impl Context {
             Attach::None => false,
         }
     }
+    /// `read_wide` to draw into: the texels leave the image where that saves a
+    /// copy, and `write_wide` puts them back.
+    fn take_wide(&mut self, a: Attach) -> Option<Vec<[u32; 4]>> {
+        match a {
+            Attach::Renderbuffer(id) if self.renderbuffers.get(&id).is_some_and(|r| !r.wide.is_empty()) => self.renderbuffers.get_mut(&id).map(|r| std::mem::take(&mut r.wide)),
+            Attach::Texture { id, face, level, .. } if self.textures.get(&id)?.level(face, level)?.d == 1 => {
+                let t = Arc::make_mut(self.textures.get_mut(&id)?);
+                t.faces.get_mut(face)?.get_mut(level as usize)?.as_mut().map(|l| std::mem::take(&mut l.texels))
+            }
+            _ => self.read_wide(a),
+        }
+    }
     /// Canonical texels of an integer or float color attachment (GL orientation).
     fn read_wide(&self, a: Attach) -> Option<Vec<[u32; 4]>> {
         match a {
@@ -290,13 +302,13 @@ impl Context {
             Attach::None => None,
         }
     }
-    fn write_wide(&mut self, a: Attach, texels: &[[u32; 4]]) {
+    fn write_wide(&mut self, a: Attach, texels: Vec<[u32; 4]>) {
         match a {
             Attach::Renderbuffer(id) => {
                 if let Some(r) = self.renderbuffers.get_mut(&id) {
-                    if r.wide.len() == texels.len() {
-                        r.wide.copy_from_slice(texels);
-                    } else if r.wide.is_empty() && r.color.len() == texels.len() * 4 {
+                    if r.color.is_empty() {
+                        r.wide = texels;
+                    } else if r.color.len() == texels.len() * 4 {
                         for (byte, value) in r.color.iter_mut().zip(texels.iter().flatten()) {
                             *byte = (f32::from_bits(*value).clamp(0., 1.) * 255.).round() as u8;
                         }
@@ -307,9 +319,11 @@ impl Context {
                 if let Some(t) = self.textures.get_mut(&id).map(Arc::make_mut) {
                     if let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) {
                         let plane = (l.w * l.h) as usize;
-                        if let Some(dst) = l.texels.get_mut(layer as usize * plane..(layer as usize + 1) * plane) {
+                        if l.d == 1 && texels.len() == plane {
+                            l.texels = texels;
+                        } else if let Some(dst) = l.texels.get_mut(layer as usize * plane..(layer as usize + 1) * plane) {
                             if dst.len() == texels.len() {
-                                dst.copy_from_slice(texels);
+                                dst.copy_from_slice(&texels);
                             }
                         }
                     }
@@ -1384,7 +1398,7 @@ impl Context {
             let a = colors[i];
             let selected = draw_buffers[i] != gl::NONE && !a.is_none();
             if let Some(fmt) = self.attach_format(a).filter(|f| selected && wide_format(f)) {
-                wide[i] = self.read_wide(a).map(|texels| WideImage { fmt, texels });
+                wide[i] = self.take_wide(a).map(|texels| WideImage { fmt, texels });
                 wide_attach[i] = a;
                 images.push(None);
                 continue;
@@ -1420,7 +1434,9 @@ impl Context {
             self.color_mask = [false; 4];
         }
         self.drawing_to_texture = true;
-        let result = op(self);
+        // A panic while the images are taken out (WebGL calls catch them and the
+        // page keeps running) must still put them back.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(self)));
         self.drawing_to_texture = false;
         self.width = old_size.0;
         self.height = old_size.1;
@@ -1430,9 +1446,9 @@ impl Context {
         let stencil = std::mem::replace(&mut self.stencil, old_stencil);
         std::mem::swap(&mut self.extra_colors, &mut extra);
         std::mem::swap(&mut self.wide_colors, &mut wide);
-        for (i, image) in wide.iter().enumerate() {
+        for (attach, image) in wide_attach.into_iter().zip(wide) {
             if let Some(image) = image {
-                self.write_wide(wide_attach[i], &image.texels);
+                self.write_wide(attach, image.texels);
             }
         }
         if let Some(a) = images[0].as_ref().map(|(a, _)| *a) {
@@ -1449,7 +1465,7 @@ impl Context {
         if !stencil_a.is_none() {
             self.put_stencil(stencil_a, stencil);
         }
-        result
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
     pub(super) fn detach_deleted_texture(&mut self, id: u32) {
         for fb in [self.draw_framebuffer, self.read_framebuffer] {

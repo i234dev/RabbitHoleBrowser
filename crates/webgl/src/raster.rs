@@ -484,8 +484,8 @@ impl Context {
             return Ok(());
         }
         self.rasterize_triangles(&triangles, &executable, &mut fmem, work);
-        for p in &points {
-            self.rasterize_point(p, &executable, &mut fmem);
+        for points in points.chunks(POINT_BATCH) {
+            self.rasterize_points(points, &executable, &mut fmem);
         }
         for s in &segments {
             self.rasterize_line(s, &executable, &mut fmem);
@@ -579,8 +579,20 @@ impl Context {
         if triangles.is_empty() {
             return;
         }
+        let parallel = work >= PARALLEL_WORK && self.height as usize > BAND_ROWS;
+        self.in_bands(parallel, fmem, &|ctx, band, fmem| {
+            for t in triangles {
+                if t.bounds[1] < band.rows.1 && t.bounds[3] > band.rows.0 {
+                    ctx.rasterize_band(t, e, fmem, band, parallel);
+                }
+            }
+        });
+    }
+    /// Runs `draw` for every band of rows of the draw images: several of
+    /// [`BAND_ROWS`] on the raster threads, each with its own copy of the
+    /// shader's memory, or a single one here.
+    fn in_bands(&mut self, parallel: bool, fmem: &mut [u32], draw: &(dyn Fn(&Context, &mut Band, &mut [u32]) + Sync)) {
         let (w, h) = (self.width as usize, self.height as usize);
-        let parallel = work >= PARALLEL_WORK && h > BAND_ROWS;
         let rows = if parallel { BAND_ROWS } else { h.max(1) };
         let mut rgba = std::mem::take(&mut self.rgba);
         let mut depth = std::mem::take(&mut self.depth);
@@ -628,11 +640,7 @@ impl Context {
                         seen.push(id);
                     }
                 }
-                for t in triangles {
-                    if t.bounds[1] < band.rows.1 && t.bounds[3] > band.rows.0 {
-                        ctx.rasterize_band(t, e, fmem, band, parallel);
-                    }
-                }
+                draw(ctx, band, fmem);
             };
             let threads = if parallel { std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS).min(bands.len()) } else { 1 };
             if threads <= 1 {
@@ -759,46 +767,52 @@ impl Context {
                 if !done || warming {
                     continue;
                 }
-                if let Some(a) = e.frag_depth {
-                    // Shader-written depth: late depth test (GLES 3.0 §4.1.5).
-                    stored_depth = self.stored_depth(f32::from_bits(fmem[a as usize]).clamp(0.0, 1.0));
-                    if self.depth_test && !band.depth_passes(self, stored_depth, local) {
-                        band.stencil_apply(self, local, t.front_facing, Some(false));
-                        continue;
-                    }
-                }
-                let Some((color_at, _kind)) = e.color else { continue };
-                let c = color_at as usize;
-                // Blend normalized source and destination before applying write masks.
-                // Buffer bytes stay raw RGBA; canvas premultiplication is separate.
-                let cells = [fmem[c], fmem[c + 1], fmem[c + 2], fmem[c + 3]];
-                if !band.store_wide(self, 0, local, cells) {
-                    if let Some(dst) = band.rgba.get_mut(local * 4..local * 4 + 4) {
-                        self.blend_bytes(cells, dst, !self.alpha_channel);
-                    }
-                }
-                for &(buffer, addr) in &e.extra_outputs {
-                    let a = addr as usize;
-                    let cells = [fmem[a], fmem[a + 1], fmem[a + 2], fmem[a + 3]];
-                    if band.store_wide(self, buffer, local, cells) {
-                        continue;
-                    }
-                    if let Some(Some(img)) = band.extra.get_mut(buffer - 1) {
-                        if let Some(dst) = img.get_mut(local * 4..local * 4 + 4) {
-                            self.blend_bytes(cells, dst, false);
-                        }
-                    }
-                }
-                band.samples += 1;
-                band.stencil_apply(self, local, t.front_facing, Some(true));
-                if self.depth_test && self.depth_mask {
-                    if let Some(d) = band.depth.get_mut(local) {
-                        *d = stored_depth;
-                    }
-                }
+                self.write_fragment(e, fmem, band, local, t.front_facing, stored_depth);
             }
         }
         band.derivs = derivs.into_inner();
+    }
+    /// What follows the fragment shader: late depth test, blending, masks and
+    /// the writes to every image of the band.
+    #[inline(always)]
+    fn write_fragment(&self, e: &Executable, fmem: &[u32], band: &mut Band, local: usize, front_facing: bool, mut stored_depth: f32) {
+        if let Some(a) = e.frag_depth {
+            // Shader-written depth: late depth test (GLES 3.0 §4.1.5).
+            stored_depth = self.stored_depth(f32::from_bits(fmem[a as usize]).clamp(0.0, 1.0));
+            if self.depth_test && !band.depth_passes(self, stored_depth, local) {
+                band.stencil_apply(self, local, front_facing, Some(false));
+                return;
+            }
+        }
+        let Some((color_at, _kind)) = e.color else { return };
+        let c = color_at as usize;
+        // Blend normalized source and destination before applying write masks.
+        // Buffer bytes stay raw RGBA; canvas premultiplication is separate.
+        let cells = [fmem[c], fmem[c + 1], fmem[c + 2], fmem[c + 3]];
+        if !band.store_wide(self, 0, local, cells) {
+            if let Some(dst) = band.rgba.get_mut(local * 4..local * 4 + 4) {
+                self.blend_bytes(cells, dst, !self.alpha_channel);
+            }
+        }
+        for &(buffer, addr) in &e.extra_outputs {
+            let a = addr as usize;
+            let cells = [fmem[a], fmem[a + 1], fmem[a + 2], fmem[a + 3]];
+            if band.store_wide(self, buffer, local, cells) {
+                continue;
+            }
+            if let Some(Some(img)) = band.extra.get_mut(buffer - 1) {
+                if let Some(dst) = img.get_mut(local * 4..local * 4 + 4) {
+                    self.blend_bytes(cells, dst, false);
+                }
+            }
+        }
+        band.samples += 1;
+        band.stencil_apply(self, local, front_facing, Some(true));
+        if self.depth_test && self.depth_mask {
+            if let Some(d) = band.depth.get_mut(local) {
+                *d = stored_depth;
+            }
+        }
     }
     /// Blends normalized fragment output `cells` into four RGBA8 bytes under the color mask.
     fn blend_bytes(&self, cells: [u32; 4], dst: &mut [u8], opaque: bool) {
@@ -822,7 +836,22 @@ const BAND_ROWS: usize = 16;
 /// Estimated shading work (samples × fragment code size) above which a draw
 /// runs on several threads.
 const PARALLEL_WORK: usize = 4 * 1024 * 1024;
+/// The same for points, whose draws are smaller: a cloud is drawn in parts.
+const PARALLEL_POINT_WORK: usize = 256 * 1024;
+/// Points prepared together: bounded, so what is kept of them is too.
+const POINT_BATCH: usize = 64 * 1024;
 pub(crate) const MAX_THREADS: usize = 8;
+
+/// A point in window space, its square cut to the viewport.
+struct Dot {
+    x: (i64, i64),
+    y: (i64, i64),
+    /// Window position, depth and 1/w.
+    at: [f64; 4],
+    size: f64,
+    /// Where its varyings start.
+    cells: usize,
+}
 
 /// The framebuffer images of one band of rows during a triangle pass.
 struct Band<'a> {
@@ -1045,7 +1074,7 @@ impl Context {
     }
     /// Shades one fragment with ready varying cells; applies depth test, blending and masks.
     #[allow(clippy::too_many_arguments)]
-    fn shade(&mut self, e: &Executable, fmem: &mut [u32], x: i64, y: i64, depth: f32, iw: f64, cells: &[u32], point_coord: Option<[f32; 2]>) {
+    fn shade(&mut self, e: &Executable, fmem: &mut [u32], x: i64, y: i64, depth: f32, iw: f64, cells: &[u32]) {
         let rect = self.clip_rect(true);
         if x < rect[0] || y < rect[1] || x >= rect[2] || y >= rect[3] {
             return;
@@ -1071,10 +1100,6 @@ impl Context {
         }
         if let Some(a) = e.front_facing {
             fmem[a as usize] = 1;
-        }
-        if let (Some(a), Some(pc)) = (e.point_coord, point_coord) {
-            fmem[a as usize] = pc[0].to_bits();
-            fmem[a as usize + 1] = pc[1].to_bits();
         }
         if let Some(a) = e.frag_depth {
             fmem[a as usize] = depth.to_bits();
@@ -1112,6 +1137,10 @@ impl Context {
     }
     fn cells(e: &Executable, varyings: &[f64]) -> Vec<u32> {
         let mut out = Vec::with_capacity(varyings.len());
+        Self::push_cells(e, varyings, &mut out);
+        out
+    }
+    fn push_cells(e: &Executable, varyings: &[f64], out: &mut Vec<u32>) {
         let mut offset = 0;
         for var in &e.varyings {
             for j in 0..var.cells as usize {
@@ -1120,24 +1149,100 @@ impl Context {
             }
             offset += var.cells as usize;
         }
-        out
     }
     /// Points are squares of gl_PointSize pixels around the vertex (GLES 3.0 §3.4).
-    fn rasterize_point(&mut self, v: &Vertex, e: &Executable, fmem: &mut [u32]) {
-        let p = &v.position;
-        if (0..3).any(|i| p[i] < -p[3] || p[i] > p[3]) {
+    /// Bands of rows are shaded on several threads when there is enough to do,
+    /// each with its points in draw order.
+    fn rasterize_points(&mut self, points: &[Vertex], e: &Executable, fmem: &mut [u32]) {
+        let rect = self.clip_rect(true);
+        let mut dots: Vec<Dot> = Vec::new();
+        let mut cells: Vec<u32> = Vec::new();
+        let mut samples = 0usize;
+        for v in points {
+            let p = &v.position;
+            if (0..3).any(|i| p[i] < -p[3] || p[i] > p[3]) {
+                continue;
+            }
+            let Some(at) = self.to_window(p) else { continue };
+            let size = v.point_size.clamp(1.0, 64.0);
+            let span = |c: f64, lo: i64, hi: i64| {
+                let (a, b) = ((c - size / 2.0).round() as i64, (c + size / 2.0).round() as i64);
+                (a.max(lo), b.max(a + 1).min(hi))
+            };
+            let (x, y) = (span(at[0], rect[0], rect[2]), span(at[1], rect[1], rect[3]));
+            if x.0 >= x.1 || y.0 >= y.1 {
+                continue;
+            }
+            samples += ((x.1 - x.0) * (y.1 - y.0)) as usize;
+            dots.push(Dot { x, y, at, size, cells: cells.len() });
+            Self::push_cells(e, &v.varyings, &mut cells);
+        }
+        let work = samples.saturating_mul(e.fragment.program.code.len() / 4 + e.varyings.len() + 1);
+        let h = self.height as usize;
+        if dots.is_empty() {
             return;
         }
-        let Some(w) = self.to_window(p) else { return };
-        let size = v.point_size.clamp(1.0, 64.0);
-        let cells = Self::cells(e, &v.varyings);
-        let (x0, x1) = ((w[0] - size / 2.0).round() as i64, (w[0] + size / 2.0).round() as i64);
-        let (y0, y1) = ((w[1] - size / 2.0).round() as i64, (w[1] + size / 2.0).round() as i64);
-        for y in y0..y1.max(y0 + 1) {
-            for x in x0..x1.max(x0 + 1) {
-                let s = ((x as f64 + 0.5 - (w[0] - size / 2.0)) / size) as f32;
-                let t = (0.5 - (y as f64 + 0.5 - w[1]) / size) as f32;
-                self.shade(e, fmem, x, y, w[2] as f32, w[3], &cells, Some([s, t]));
+        let parallel = work >= PARALLEL_POINT_WORK && h > BAND_ROWS;
+        #[cfg(test)]
+        let parallel = parallel && !self.serial_vertices;
+        if !parallel {
+            return self.in_bands(false, fmem, &|ctx, band, fmem| dots.iter().for_each(|d| ctx.rasterize_point(d, &cells[d.cells..], e, fmem, band)));
+        }
+        // The points of each band, in order. (Bands count from the image's first row.)
+        let band_of = |y: i64| (if self.drawing_to_texture { y } else { h as i64 - 1 - y }) as usize / BAND_ROWS;
+        let mut bins: Vec<Vec<u32>> = vec![Vec::new(); h.div_ceil(BAND_ROWS)];
+        for (i, d) in dots.iter().enumerate() {
+            let (a, b) = (band_of(d.y.0), band_of(d.y.1 - 1));
+            bins[a.min(b)..=a.max(b)].iter_mut().for_each(|bin| bin.push(i as u32));
+        }
+        let unit = BAND_ROWS * self.width as usize;
+        self.in_bands(true, fmem, &|ctx, band, fmem| {
+            for &i in &bins[band.first / unit] {
+                let d = &dots[i as usize];
+                ctx.rasterize_point(d, &cells[d.cells..], e, fmem, band);
+            }
+        });
+    }
+    /// Shades the pixels of a point inside `band`.
+    fn rasterize_point(&self, d: &Dot, cells: &[u32], e: &Executable, fmem: &mut [u32], band: &mut Band) {
+        let depth = d.at[2] as f32;
+        let stored_depth = self.stored_depth(depth);
+        for y in d.y.0.max(band.rows.0)..d.y.1.min(band.rows.1) {
+            for x in d.x.0..d.x.1 {
+                let local = self.pixel_index(x, y).wrapping_sub(band.first);
+                if !band.stencil_apply(self, local, true, None) {
+                    continue;
+                }
+                if self.depth_test && e.frag_depth.is_none() && !band.depth_passes(self, stored_depth, local) {
+                    band.stencil_apply(self, local, true, Some(false));
+                    continue;
+                }
+                // (Written for every fragment: the shader may change them.)
+                let mut offset = 0;
+                for var in &e.varyings {
+                    let n = var.cells as usize;
+                    fmem[var.fs as usize..var.fs as usize + n].copy_from_slice(&cells[offset..offset + n]);
+                    offset += n;
+                }
+                if let Some(a) = e.frag_coord {
+                    let a = a as usize;
+                    fmem[a..a + 4].copy_from_slice(&[(x as f32 + 0.5).to_bits(), (y as f32 + 0.5).to_bits(), depth.to_bits(), (d.at[3] as f32).to_bits()]);
+                }
+                if let Some(a) = e.front_facing {
+                    fmem[a as usize] = 1;
+                }
+                if let Some(a) = e.point_coord {
+                    let s = ((x as f64 + 0.5 - (d.at[0] - d.size / 2.0)) / d.size) as f32;
+                    let t = (0.5 - (y as f64 + 0.5 - d.at[1]) / d.size) as f32;
+                    fmem[a as usize] = s.to_bits();
+                    fmem[a as usize + 1] = t.to_bits();
+                }
+                if let Some(a) = e.frag_depth {
+                    fmem[a as usize] = depth.to_bits();
+                }
+                if e.fragment.run(fmem, &TexAccess(self, None)) == glsl::Outcome::Done {
+                    self.write_fragment(e, fmem, band, local, true, stored_depth);
+                }
             }
         }
     }
@@ -1185,7 +1290,7 @@ impl Context {
                 }
                 offset += var.cells as usize;
             }
-            self.shade(e, fmem, x, y, depth, iw, &cells, None);
+            self.shade(e, fmem, x, y, depth, iw, &cells);
         }
     }
 }
@@ -1567,6 +1672,71 @@ precision highp float;in vec3 c;flat in int id;out vec4 o;void main(){o=vec4(c.x
         crate::pool::run_parallel(4, &|| std::thread::yield_now());
         assert!(crate::waited() > waited);
         assert_eq!(ms() - start, workers, "pixels do not count");
+    }
+
+    /// Points of several rows each, over one another, in every kind of image.
+    #[test]
+    fn points_shaded_in_bands_give_the_serial_result() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        let _one = pool_test_lock();
+        let vs = "attribute vec2 a;varying vec4 v;void main(){float n=fract(sin(dot(a,vec2(12.9,78.2)))*43758.5);v=vec4(fract(n*7.0),fract(n*31.0),n,0.5);gl_Position=vec4(a+n*0.2,n*2.0-1.0,1.0);gl_PointSize=1.0+n*24.0;}";
+        let fs = "#extension GL_EXT_frag_depth : enable\nprecision highp float;varying vec4 v;uniform float late;void main(){vec2 p=gl_PointCoord-0.5;if(dot(p,p)>0.2)discard;gl_FragColor=vec4(v.xyz+gl_FragCoord.y/640.0,v.w);WRITE}";
+        let (v, _) = grid(64);
+        for late in [false, true] {
+            for offscreen in [None, Some(gl::UNSIGNED_BYTE), Some(gl::FLOAT)] {
+                for blend in [false, true] {
+                    let mut pictures = Vec::new();
+                    for serial in [true, false] {
+                        let mut c = Context::new(64, 64).unwrap();
+                        ["EXT_frag_depth", "OES_texture_float", "WEBGL_depth_texture"].iter().for_each(|e| c.enable_extension(e));
+                        c.set_stencil_channel(true);
+                        let p = c.create_program();
+                        for (kind, source) in [(gl::VERTEX_SHADER, vs.to_string()), (gl::FRAGMENT_SHADER, fs.replace("WRITE", if late { "gl_FragDepthEXT=v.y;" } else { "" }))] {
+                            let s = c.create_shader(kind).unwrap();
+                            c.shader_source(s, &source).unwrap();
+                            c.compile_shader(s).unwrap();
+                            assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
+                            c.attach_shader(p, s).unwrap();
+                        }
+                        c.link_program(p).unwrap();
+                        c.use_program(p).unwrap();
+                        let b = c.create_buffer();
+                        c.bind_buffer(gl::ARRAY_BUFFER, b).unwrap();
+                        c.buffer_data(gl::ARRAY_BUFFER, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                        c.vertex_attrib_pointer(0, 2, gl::FLOAT, false, 0, 0).unwrap();
+                        c.enable_vertex_attrib_array(0, true).unwrap();
+                        if let Some(ty) = offscreen {
+                            let f = c.create_framebuffer();
+                            c.bind_framebuffer(gl::FRAMEBUFFER, f).unwrap();
+                            for (point, format, ty) in [(gl::COLOR_ATTACHMENT0, gl::RGBA, ty), (gl::DEPTH_STENCIL_ATTACHMENT, gl::DEPTH_STENCIL, gl::UNSIGNED_INT_24_8)] {
+                                let t = c.create_texture();
+                                c.bind_texture(gl::TEXTURE_2D, t).unwrap();
+                                c.tex_image_2d(gl::TEXTURE_2D, 0, format, 64, 64, 0, format, ty, None).unwrap();
+                                c.framebuffer_texture_2d(gl::FRAMEBUFFER, point, gl::TEXTURE_2D, t, 0).unwrap();
+                            }
+                            c.bind_texture(gl::TEXTURE_2D, 0).unwrap();
+                        }
+                        c.clear_depth(1.0);
+                        c.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT).unwrap();
+                        c.enable_depth_test(true);
+                        c.enable_blend(blend);
+                        c.blend_func(gl::SRC_ALPHA, gl::ONE).unwrap();
+                        c.serial_vertices = serial;
+                        PARALLEL_THREADS.lock().unwrap().clear();
+                        c.draw_arrays(gl::POINTS, 0, 64 * 64).unwrap();
+                        let threads = PARALLEL_THREADS.lock().unwrap().len();
+                        // (Other tests may use the threads meanwhile: only this side is certain.)
+                        assert!(serial || threads > 0);
+                        let picture = if offscreen == Some(gl::FLOAT) { c.read_pixels_wide(0, 0, 64, 64).unwrap() } else { c.read_pixels(0, 0, 64, 64).unwrap() };
+                        assert!(picture.iter().any(|b| *b != 0));
+                        pictures.push((picture, c.samples_passed()));
+                    }
+                    assert!(pictures[0] == pictures[1], "late {late} {offscreen:?} blend {blend}");
+                }
+            }
+        }
     }
 
     #[test]
