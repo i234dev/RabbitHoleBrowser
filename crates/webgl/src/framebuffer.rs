@@ -1115,13 +1115,13 @@ impl Context {
         }
         if !fb.depth.is_none() {
             match self.attach_size(fb.depth) {
-                Some((w, h)) if w > 0 && h > 0 && self.depth_renderable(fb.depth) => sizes.push((w, h)),
+                Some((w, h)) if w > 0 && h > 0 && self.depth_renderable(fb.depth) && self.attachment_exists(fb.depth) => sizes.push((w, h)),
                 _ => return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
             }
         }
         if !fb.stencil.is_none() {
             match self.attach_size(fb.stencil) {
-                Some((w, h)) if w > 0 && h > 0 && self.stencil_renderable(fb.stencil) => sizes.push((w, h)),
+                Some((w, h)) if w > 0 && h > 0 && self.stencil_renderable(fb.stencil) && self.attachment_exists(fb.stencil) => sizes.push((w, h)),
                 _ => return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
             }
         }

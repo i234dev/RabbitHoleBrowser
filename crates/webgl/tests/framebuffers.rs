@@ -373,3 +373,21 @@ fn depth_component16_quantizes_before_depth_comparison() {
     c.draw_arrays(TRIANGLES, 0, 3).unwrap();
     assert_eq!(pixel(&c, 0, 0), [255, 0, 0, 255]);
 }
+
+#[test]
+fn depth_layers_must_exist_like_color_ones() {
+    let mut c = Context::new_webgl2(1, 1).unwrap();
+    let t = c.create_texture();
+    c.bind_texture(TEXTURE_2D_ARRAY, t).unwrap();
+    c.tex_storage(TEXTURE_2D_ARRAY, 1, DEPTH24_STENCIL8, 4, 4, 2).unwrap();
+    let f = c.create_framebuffer();
+    c.bind_framebuffer(FRAMEBUFFER, f).unwrap();
+    for point in [DEPTH_ATTACHMENT, DEPTH_STENCIL_ATTACHMENT] {
+        for (layer, there) in [(1, true), (2, false), (200, false)] {
+            c.framebuffer_texture_layer(FRAMEBUFFER, point, t, 0, layer).unwrap();
+            assert_eq!(c.check_framebuffer_status(FRAMEBUFFER).unwrap() == FRAMEBUFFER_COMPLETE, there, "{point:#x} {layer}");
+            assert_eq!(c.clear(DEPTH_BUFFER_BIT | STENCIL_BUFFER_BIT).is_ok(), there);
+        }
+        c.framebuffer_texture_layer(FRAMEBUFFER, point, 0, 0, 0).unwrap();
+    }
+}
