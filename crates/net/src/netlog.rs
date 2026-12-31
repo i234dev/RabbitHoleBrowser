@@ -27,6 +27,8 @@ pub struct NetLogEntry {
     pub dest: Destination,
     /// Made by page scripts (`fetch()` / `XMLHttpRequest`).
     pub api: bool,
+    /// Made by `navigator.sendBeacon()`: the page never learns of the answer.
+    pub beacon: bool,
     pub status: Option<u16>,
     pub content_type: String,
     /// Response body size in bytes (decoded), when known.
@@ -86,6 +88,7 @@ impl NetLog {
             url: req.url.without_fragment().to_string(),
             dest: req.dest,
             api: req.mode.is_some_and(|m| m != crate::RequestMode::Navigate),
+            beacon: req.beacon,
             status: None,
             content_type: String::new(),
             size: None,

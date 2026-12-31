@@ -10,12 +10,14 @@ use rabbithole_engine::css::{matches, Tokenizer};
 use rabbithole_engine::dom::{Document, NodeId};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::scripting::ScriptOutcome;
+use rabbithole_engine::style::Visibility;
 use rabbithole_engine::DialogPolicy;
 use serde_json::{json, Value};
 
-use crate::ax::{clip_text, esc, Kind};
+use crate::ax::{clip_text, esc, Kind, UNSEEN};
 use crate::browser::{fence, Agent, Out};
 use crate::refs::Ref;
+use crate::table::Slot;
 
 /// Default snapshot budget (tokens).
 pub const SNAPSHOT_TOKENS: usize = 2500;
@@ -196,10 +198,7 @@ enum WaitQuery {
 
 impl WaitQuery {
     fn css(selector: &str) -> Result<Self, String> {
-        let tokens = Tokenizer::tokenize(selector);
-        let list = SelectorParser::new(&tokens).parse_list().filter(|list| !list.is_empty())
-            .ok_or_else(|| format!("invalid selector: {selector}"))?;
-        Ok(Self::Css(list))
+        Ok(Self::Css(parse_selector(selector)?))
     }
 
     fn present(&self, agent: &mut Agent, ti: usize) -> bool {
@@ -209,7 +208,7 @@ impl WaitQuery {
                 doc.descendants(Document::ROOT).any(|node| doc.element(node).is_some() && list.iter().any(|selector| matches(selector, doc, node)))
             }),
             Self::Search { terms, role, name } => {
-                let (root, _, _) = agent.search_tree(ti);
+                let (root, _, _) = agent.search_tree(ti, false);
                 let mut elements: HashMap<(usize, NodeId), (String, Vec<String>)> = HashMap::new();
                 root.visit(&mut |x, _| {
                     if !matches!(x.kind, Kind::Control | Kind::Heading | Kind::Text | Kind::Image | Kind::Landmark | Kind::Dialog | Kind::Form | Kind::Frame) { return; }
@@ -508,10 +507,22 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     Ok(Out { text, png: results.pop().and_then(|(_, _, output)| output.png), failed: false })
 }
 
+/// Selector extensions of other automation tools, which are not CSS.
+const NOT_CSS: &[&str] = &[":has-text(", ":text(", ":text-is(", ":text-matches(", ":contains(", ":nth-match(", ":visible", ">>"];
+
+fn parse_selector(selector: &str) -> Result<Vec<rabbithole_engine::css::Selector>, String> {
+    // Before parsing: a list with one bad selector may still parse.
+    let quoted = selector.split(['"', '\'']).step_by(2).collect::<Vec<_>>().join("\"\"");
+    if let Some(what) = NOT_CSS.iter().find(|what| quoted.contains(**what)) {
+        return Err(format!("{}{} is not CSS. Search by words with find text=\"…\" (role=… or name=… narrow it), then use the ref it gives.", what.trim_end_matches('('), if what.ends_with('(') { "()" } else { "" }));
+    }
+    let tokens = Tokenizer::tokenize(selector);
+    SelectorParser::new(&tokens).parse_list().filter(|list| !list.is_empty()).ok_or_else(|| format!("invalid selector: {selector}"))
+}
+
 /// The same CSS grammar and frame traversal as find, without choosing a match.
 pub(crate) fn selector_nodes(agent: &Agent, ti: usize, selector: &str) -> Result<Vec<(usize, NodeId)>, String> {
-    let tokens = Tokenizer::tokenize(selector);
-    let list = SelectorParser::new(&tokens).parse_list().filter(|list| !list.is_empty()).ok_or_else(|| format!("invalid selector: {selector}"))?;
+    let list = parse_selector(selector)?;
     let mut nodes = Vec::new();
     for (frame, data) in agent.tabs[ti].frames.iter().enumerate() {
         let doc = &data.page.doc;
@@ -631,7 +642,7 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     }
     let full = b(a, "snapshot").or(b(a, "full")).unwrap_or(agent.cfg.full_snapshot_on_open) || n(a, "max_tokens").is_some();
     if let Some(terms) = terms {
-        let (root, _, overlays) = agent.search_tree(ti);
+        let (root, _, overlays) = agent.search_tree(ti, true);
         let results = find_elements(agent, ti, &root, Some(&terms), None, None, limit, window);
         text.push_str(&agent.search_results_text(ti, &root, &overlays, b(a, "summary").unwrap_or(false), &results));
     } else if full {
@@ -696,7 +707,7 @@ fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         None => crate::read::read_with_options(page, &mut tab.refs, frame, b(a, "links").unwrap_or(true), b(a, "cites").unwrap_or(false)),
     };
     let total = md.chars().count();
-    let body: String = md.chars().skip(offset).take(max_chars).collect();
+    let body = crate::read::part(&md, offset, max_chars);
     let end = offset.saturating_add(max_chars);
     let part = match (offset, end < total) {
         (0, _) => String::new(),
@@ -705,7 +716,7 @@ fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     };
     let articles = match crate::read::articles(page, root) { 0 | 1 => String::new(), n => format!(", {n} articles") };
     let mut text = format!("{}  ({part}{total} chars{articles})\n", page.url);
-    text.push_str(&fence(&body));
+    text.push_str(&crate::browser::fence_read(&body));
     if end < total {
         // The rest of the same text: the offset counts in the text these
         // arguments produce.
@@ -719,6 +730,13 @@ fn read(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         let budget = left.div_ceil(4);
         let whole = if budget > max_chars / 4 && budget <= READ_WHOLE_TOKENS { format!(" max_tokens={budget}") } else { String::new() };
         text.push_str(&format!("\n(continues: read {same}offset={end}{whole}; {left} chars left)"));
+    }
+    // What is in a cell says little without its row and the headings.
+    if let Some(node) = root.filter(|&n| !page.doc.is_element(n, "tr")) {
+        if let Some((row, table)) = Tables::default().place(page, node) {
+            let (row, table) = (tab.refs.assign(frame, row, "row", ""), tab.refs.assign(frame, table, "table", ""));
+            text.push_str(&format!("\n(in row @e{row} of table @e{table}: read either)"));
+        }
     }
     Ok(Out::text(text))
 }
@@ -888,16 +906,57 @@ fn search_order(tab: &crate::browser::Tab) -> HashMap<(usize, NodeId), usize> {
     order
 }
 
+/// Before a segment that is [`crate::ax::UNSEEN`].
+const UNSEEN_MARK: &str = "(not visible yet) ";
+
+/// The tables of data of a page met so far, with the columns of their rows.
+#[derive(Default)]
+struct Tables(HashMap<NodeId, Option<HashMap<NodeId, Vec<Slot>>>>);
+
+impl Tables {
+    /// The row a node is in, and its table, if that is a table of data.
+    fn place(&mut self, page: &rabbithole_engine::Page, n: NodeId) -> Option<(NodeId, NodeId)> {
+        let doc = &page.doc;
+        let row = doc.ancestor_or_self(n, |a| doc.is_element(a, "tr"))?;
+        let table = doc.ancestor_or_self(row, |a| doc.is_element(a, "table"))?;
+        self.rows(page, table).as_ref()?.contains_key(&row).then_some((row, table))
+    }
+
+    fn rows(&mut self, page: &rabbithole_engine::Page, table: NodeId) -> &Option<HashMap<NodeId, Vec<Slot>>> {
+        self.0.entry(table).or_insert_with(|| crate::table::of_data(page, table).map(|rows| rows.into_iter().collect()))
+    }
+
+    /// A row as one line, every column in its place.
+    fn row(&mut self, page: &rabbithole_engine::Page, n: NodeId) -> Option<String> {
+        if !page.doc.is_element(n, "tr") { return None; }
+        let (row, table) = self.place(page, n)?;
+        let slots = self.rows(page, table).as_ref()?.get(&row)?;
+        let mut cells: Vec<String> = slots.iter().filter_map(|slot| match *slot {
+            Slot::Cell(cell) if !crate::ax::displayed(page, cell) => None,
+            Slot::Cell(cell) => Some(crate::table::cell_text(page, cell)),
+            Slot::Above(cell) => Some(crate::table::cell_text(page, cell)).map(|t| if t.is_empty() { t } else { format!("{} {}", crate::table::ABOVE, clip_text(&t, 60)) }),
+            Slot::Left => Some(crate::table::LEFT.to_string()),
+            Slot::Empty => Some(String::new()),
+        }).collect();
+        while cells.last().is_some_and(|c| c.is_empty() || c == crate::table::LEFT) { cells.pop(); }
+        (cells.iter().filter(|c| !c.is_empty()).count() > 0).then(|| cells.join(" | "))
+    }
+}
+
 /// Visible text of an element as block-level segments: inline runs are
 /// joined, blocks, cells, links and image alternatives start a new
 /// segment. A segment repeated by another (a linked image's `alt` and the
 /// link's clipped `title…` text) is kept once, in its longest form.
-fn context_segments(page: &rabbithole_engine::Page, n: NodeId) -> Vec<String> {
-    fn walk(page: &rabbithole_engine::Page, n: NodeId, cur: &mut String, out: &mut Vec<String>, depth: usize) {
+///
+/// A row of a table is one segment, `a | b |  | d`, with its empty cells.
+fn context_segments(page: &rabbithole_engine::Page, n: NodeId, tables: &mut Tables) -> Vec<String> {
+    fn walk(page: &rabbithole_engine::Page, n: NodeId, cur: &mut String, out: &mut Vec<String>, rows: &mut HashSet<String>, tables: &mut Tables, depth: usize) {
         let doc = &page.doc;
         if depth > 40 { return; }
+        if let Some(row) = tables.row(page, n) { flush(cur, out); out.push(row.clone()); rows.insert(row); return; }
+        let painted = page.styles.get(n).is_none_or(|s| s.visibility == Visibility::Visible);
         for c in doc.flat_children(n) {
-            if let Some(t) = doc.text(c) { cur.push_str(t); continue; }
+            if let Some(t) = doc.text(c) { if painted { cur.push_str(t); } continue; }
             let Some(el) = doc.element(c) else { continue };
             if matches!(el.tag.as_str(), "script" | "style" | "template" | "noscript") { continue; }
             if !crate::ax::displayed(page, c) || el.attr("aria-hidden") == Some("true") { continue; }
@@ -908,9 +967,18 @@ fn context_segments(page: &rabbithole_engine::Page, n: NodeId) -> Vec<String> {
                 flush(cur, out);
                 continue;
             }
-            if !inline { flush(cur, out); }
-            walk(page, c, cur, out, depth + 1);
-            if !inline { flush(cur, out); }
+            let unseen = page.styles.get(c).is_some_and(|s| s.opacity < crate::ax::MIN_OPACITY);
+            let apart = !inline || unseen;
+            if apart { flush(cur, out); }
+            let from = out.len();
+            walk(page, c, cur, out, rows, tables, depth + 1);
+            if apart { flush(cur, out); }
+            // Not silently among what one sees.
+            if unseen {
+                for segment in &mut out[from..] {
+                    if !segment.starts_with(UNSEEN_MARK) { segment.insert_str(0, UNSEEN_MARK); }
+                }
+            }
         }
     }
     fn flush(cur: &mut String, out: &mut Vec<String>) {
@@ -920,11 +988,13 @@ fn context_segments(page: &rabbithole_engine::Page, n: NodeId) -> Vec<String> {
     }
     let mut out = Vec::new();
     let mut cur = String::new();
-    walk(page, n, &mut cur, &mut out, 0);
+    let mut rows = HashSet::new();
+    walk(page, n, &mut cur, &mut out, &mut rows, tables, 0);
     flush(&mut cur, &mut out);
     let stem = |s: &str| s.trim_end_matches(['…', '.']).trim_end().to_lowercase();
     let mut kept: Vec<String> = Vec::new();
     for seg in out {
+        if rows.contains(&seg) { kept.push(seg); continue; }
         let st = stem(&seg);
         if st.is_empty() { continue; }
         if let Some(i) = kept.iter().position(|k| { let ks = stem(k); ks.starts_with(&st) || st.starts_with(&ks) }) {
@@ -940,7 +1010,7 @@ fn context_segments(page: &rabbithole_engine::Page, n: NodeId) -> Vec<String> {
 /// `node` while their text fits `window` and they hold no other matching
 /// element (stopping at the card or row, not the list). Returns its joined
 /// text and the first link inside it, when it is larger than the match.
-fn match_container(page: &rabbithole_engine::Page, node: NodeId, own_len: usize, window: usize, matched: &HashSet<NodeId>) -> Option<(String, Option<NodeId>)> {
+fn match_container(page: &rabbithole_engine::Page, node: NodeId, own_len: usize, window: usize, matched: &HashSet<NodeId>, tables: &mut Tables) -> Option<(String, Option<NodeId>)> {
     let doc = &page.doc;
     let mut ancestors = Vec::new();
     let mut up = doc.parent(node);
@@ -951,7 +1021,7 @@ fn match_container(page: &rabbithole_engine::Page, node: NodeId, own_len: usize,
         if doc.element(parent).is_none() || doc.is_element(parent, "body") || doc.is_element(parent, "html") { break; }
         let others = doc.descendants(parent).any(|d| d != node && matched.contains(&d) && !ancestors.contains(&d));
         if others { break; }
-        let segments = context_segments(page, parent);
+        let segments = context_segments(page, parent, tables);
         let text = segments.join(" · ");
         let len = text.chars().count();
         if len > window { break; }
@@ -969,17 +1039,28 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
     let order = search_order(tab);
     let role = role.map(str::to_lowercase);
     let name = name.map(str::to_lowercase);
+    let mut tables: HashMap<usize, Tables> = HashMap::new();
+    let mut tables_named: HashSet<(usize, NodeId)> = HashSet::new();
+    let mut unseen: HashSet<(usize, NodeId)> = HashSet::new();
     let mut candidates: Vec<(usize, NodeId, String, Vec<String>, Option<u32>)> = Vec::new();
     let mut elements: HashMap<(usize, NodeId), usize> = HashMap::new();
     root.visit(&mut |x, _| {
-        if !matches!(x.kind, Kind::Control | Kind::Heading | Kind::Text | Kind::Image | Kind::Landmark | Kind::Dialog | Kind::Form | Kind::Frame) {
+        // Lists, tables and their parts only when they are what is looked for.
+        let asked = role.as_deref() == Some(x.role.as_str());
+        if !asked && !matches!(x.kind, Kind::Control | Kind::Heading | Kind::Text | Kind::Image | Kind::Landmark | Kind::Dialog | Kind::Form | Kind::Frame) {
             return;
         }
+        if x.hidden == Some(UNSEEN) { unseen.insert((x.frame, x.node)); }
         // AX labels are clipped for snapshots. Search full accessible names;
         // text runs already retain their complete, normalized content.
         let full_name = if x.kind == Kind::Text { x.name.clone() } else {
             let full = crate::ax::accessible_name(&tab.frames[x.frame], x.node, &x.role);
-            if full.is_empty() { x.name.clone() } else { full }
+            if !full.is_empty() { full } else if !x.name.is_empty() || !asked || !matches!(x.kind, Kind::List | Kind::Item | Kind::Group) { x.name.clone() } else {
+                // A table without a caption is told by its first row.
+                let page = &tab.frames[x.frame];
+                let first = page.doc.descendants(x.node).find_map(|n| tables.entry(x.frame).or_default().row(page, n)).unwrap_or_default();
+                if first.is_empty() { clip_text(&crate::ax::content_text(page, x.node), 100) } else { first }
+            }
         };
         if full_name.is_empty() { return; }
         if let Some(&i) = elements.get(&(x.frame, x.node)) {
@@ -997,7 +1078,7 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
     candidates.sort_by_key(|(f, nd, role, passages, _)| {
         let whole = terms.is_some_and(|terms| passages.iter().any(|p| has_whole_word_match(p, terms)));
         let actionable = terms.is_some() && matches!(role.as_str(), "button" | "link" | "clickable" | "checkbox" | "radio" | "combobox" | "textbox" | "searchbox");
-        (!whole, !actionable, order.get(&(*f, *nd)).copied().unwrap_or(usize::MAX))
+        (unseen.contains(&(*f, *nd)), !whole, !actionable, order.get(&(*f, *nd)).copied().unwrap_or(usize::MAX))
     });
     let mut seen = vec![false; terms.map_or(0, |terms| terms.len())];
     let mut prose = vec![false; seen.len()];
@@ -1064,6 +1145,12 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
         } else { &passage_hits };
         let (snippet, shown) = search_snippet(&passages, snippet_hits, context);
         let mut line = format!("@e{reference} {role_name} \"{}\"{position}", esc(&snippet));
+        if unseen.contains(&(frame, node)) { line.push_str(&format!(" ({UNSEEN})")); }
+        if role_name == "table" {
+            if let Some(rows) = tables.entry(frame).or_default().rows(page, node) {
+                line.push_str(&format!(" ({} rows, {} columns)", rows.len(), rows.values().map(Vec::len).max().unwrap_or(0)));
+            }
+        }
         // With one term, every result is a match of that term.
         if let Some(terms) = terms.filter(|terms| terms.len() > 1) {
             let labels: Vec<_> = terms.iter().zip(&counts).filter(|(_, count)| **count > 0).map(|(term, _)| format!("\"{}\"", esc(term))).collect();
@@ -1084,7 +1171,7 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
             }
             let section_len = section.chars().count();
             // Of a card, the whole card; not just the wrapper of a heading.
-            let container = match_container(page, node, own_len, context, others).filter(|(text, _)| text.chars().count() >= own_len + section_len);
+            let container = match_container(page, node, own_len, context, others, tables.entry(frame).or_default()).filter(|(text, _)| text.chars().count() >= own_len + section_len);
             if let Some((text, link)) = container {
                 line.push_str(&format!("  in: \"{}\"", esc(&text)));
                 if let Some(l) = link.filter(|&l| l != node) {
@@ -1095,6 +1182,13 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
             } else if !section.is_empty() {
                 section_room -= section_len;
                 line.push_str(&format!("  section: \"{}\"", esc(&section)));
+            }
+            // The whole table, once: its first row says what each column is.
+            if let Some((_, table)) = tables.entry(frame).or_default().place(page, node) {
+                if tables_named.insert((frame, table)) {
+                    let r = tab.refs.assign(frame, table, "table", "");
+                    line.push_str(&format!("  table @e{r}"));
+                }
             }
         }
         lines.push(line);
@@ -1148,21 +1242,21 @@ fn find_now(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     if let Some(sel) = s(a, "selector") {
         // Element text is clipped to 100 chars unless a window is asked for.
         let clip = if a.get("window").is_some() || a.get("context").is_some() { context.max(1) } else { 100 };
-        let toks = Tokenizer::tokenize(sel);
-        let list = SelectorParser::new(&toks).parse_list().ok_or_else(|| format!("invalid selector: {sel}"))?;
+        let list = parse_selector(sel)?;
         let tab = &mut agent.tabs[ti];
         let mut lines = Vec::new();
         let mut total = 0;
         for (fi, f) in tab.frames.iter().enumerate() {
             let doc = &f.page.doc;
+            let mut tables = Tables::default();
             for nd in doc.descendants(Document::ROOT) {
                 if doc.element(nd).is_none() || !list.iter().any(|s| matches(s, doc, nd)) { continue; }
                 total += 1;
                 if lines.len() >= limit { continue; }
                 let role = doc.tag(nd).unwrap_or("").to_string();
-                let text = context_segments(&f.page, nd).join(" · ");
+                let text = context_segments(&f.page, nd, &mut tables).join(" · ");
                 let r = tab.refs.assign(fi, nd, &role, &clip_text(&text, 60));
-                let vis = if !crate::ax::displayed(&f.page, nd) { " (hidden)" } else { "" };
+                let vis = if !crate::ax::displayed(&f.page, nd) { " (hidden)" } else if crate::ax::unseen(&f.page, nd) { " (not visible yet)" } else { "" };
                 lines.push(format!("@e{r} <{role}> \"{}\"{vis}", esc(&clip_text(&text, clip))));
             }
         }
@@ -1175,7 +1269,7 @@ fn find_now(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     if terms.is_none() && role.is_none() && name.is_none() {
         return Err("find needs text, role/name or selector".into());
     }
-    let (root, _, _) = agent.search_tree(ti);
+    let (root, _, _) = agent.search_tree(ti, true);
     // All search terms and page-derived snippets share one untrusted fence.
     Ok(Out::text(fence(&find_elements(agent, ti, &root, terms.as_deref(), role, name, limit, context))))
 }
