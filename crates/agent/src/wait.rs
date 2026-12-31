@@ -77,11 +77,12 @@ fn short_url(u: &str) -> String {
     }
 }
 
-/// Requests that block "settled" (not images/fonts, not long-lived).
+/// Requests that block "settled" (not images/fonts, not long-lived, not
+/// beacons, whose answer cannot change the page).
 fn blocking(log: &NetLog) -> Vec<(String, Duration)> {
     log.in_flight()
         .into_iter()
-        .filter(|e| !matches!(e.dest, Destination::Image | Destination::Font))
+        .filter(|e| !e.beacon && !matches!(e.dest, Destination::Image | Destination::Font))
         .map(|e| (format!("{} {}", e.method, short_url(&e.url)), e.started.elapsed()))
         .collect()
 }
