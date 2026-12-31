@@ -330,6 +330,8 @@ impl Engine {
             if to == end || ((to.0 - at.0).abs() <= 0.5 && (to.1 - at.1).abs() <= 0.5) {
                 continue;
             }
+            // (The glide has an end of its own.)
+            page.user_scrolls.replaced(s.node);
             self.animate_to_snap(page, s.node, at, to);
             taken = true;
         }
