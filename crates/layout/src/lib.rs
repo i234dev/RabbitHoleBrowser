@@ -73,7 +73,7 @@ pub use scrollbars::{classic_scrollbars, set_classic_scrollbars};
 pub use item_index::{IndexStats, ItemIndex};
 pub use display_list::{AnimatedRun, DisplayItem, DisplayList, Group3d, LayerKind, LayerPlan, ScrollerSpan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
 pub use tree::{
-    BoxKind, Flow, Formatting, Fragment, FragmentKind, InlineItem, LayoutBox, LayoutTree, LineBox, Marker, ScrollInfo,
+    BoxKind, Flow, Formatting, Fragment, FragmentKind, InlineItem, LayoutBox, LayoutTree, LineBox, Marker, Recolor, ScrollInfo,
 };
 
 use std::sync::Arc;

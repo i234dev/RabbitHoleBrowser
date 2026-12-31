@@ -8,6 +8,7 @@ use rabbithole_gfx::{Color, FontId, Image, Matrix, Rect};
 use rabbithole_style::{
     transform_matrix, ComputedStyle, Edges, PointerEvents, Position, Shadow,
 };
+use rabbithole_gfx::fxhash::FxHashMap;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2511,6 +2512,24 @@ impl LayoutTree {
         true
     }
 
+    /// Give what `node` and the elements below it draw another `color`, in place. False: something of it is
+    /// not simply drawn in the color of its element's style, and nothing was changed.
+    pub fn recolor(&mut self, doc: &rabbithole_dom::Document, node: NodeId, to: &Recolor) -> bool {
+        if !self.resolved_anchor_styles.is_empty() { return false; }
+        // (An inline element is drawn by the box around it.)
+        let mut top = Some(node);
+        let path = loop {
+            let Some(n) = top else { return false };
+            if let Some(path) = self.box_path(doc, n) { break path; }
+            top = doc.flat_parent(n);
+        };
+        let b = path.iter().fold(&mut self.root, |b, &i| &mut b.children[i]);
+        if !b.recolor(doc, to, None, true, false) { return false; }
+        self.scroll_backgrounds.take();
+        let b = path.iter().fold(&mut self.root, |b, &i| &mut b.children[i]);
+        b.recolor(doc, to, None, true, true)
+    }
+
     /// Mutable [`LayoutTree::box_of`].
     /// The child indices down to the box of an element or of one of its
     /// generated boxes.
@@ -2682,6 +2701,106 @@ impl LayoutTree {
         s.push_str(&format!("document {:.0}x{:.0}\n", self.width, self.height));
         self.root.dump_into(0, &mut s);
         s
+    }
+}
+
+/// Styles that change in `color` alone (see [`LayoutTree::recolor`]).
+pub struct Recolor {
+    /// The new style for each old one.
+    styles: FxHashMap<*const ComputedStyle, Rc<ComputedStyle>>,
+    /// The elements, with the style each had.
+    nodes: FxHashMap<NodeId, Rc<ComputedStyle>>,
+    /// The colors, before and after, of the `::marker`s that change (all elements have a style for it).
+    markers: FxHashMap<NodeId, (Color, Color)>,
+    /// The style anonymous boxes had and get in a box that had this one (kept: its address is the key).
+    anonymous: std::cell::RefCell<FxHashMap<(*const ComputedStyle, std::mem::Discriminant<rabbithole_style::Display>), [Rc<ComputedStyle>; 3]>>,
+}
+
+impl Recolor {
+    pub fn new(styles: FxHashMap<*const ComputedStyle, Rc<ComputedStyle>>, nodes: FxHashMap<NodeId, Rc<ComputedStyle>>, markers: FxHashMap<NodeId, (Color, Color)>) -> Self {
+        Self { styles, nodes, markers, anonymous: Default::default() }
+    }
+
+    /// The new style of an anonymous box in one that had `old` and gets `new`. None: it is not simply that of its parent.
+    fn anonymous(&self, style: &Rc<ComputedStyle>, old: &Rc<ComputedStyle>, new: &Rc<ComputedStyle>) -> Option<Rc<ComputedStyle>> {
+        let mut known = self.anonymous.borrow_mut();
+        let [_, had, get] = known.entry((Rc::as_ptr(old), std::mem::discriminant(&style.display))).or_insert_with(|| {
+            let inherited = |from: &ComputedStyle| { let mut s = ComputedStyle::inherit_from(from); s.display = style.display; Rc::new(s) };
+            [old.clone(), inherited(old), inherited(new)]
+        });
+        // (Boxes that share theirs are compared once.)
+        if !Rc::ptr_eq(had, style) {
+            if **had != **style { return None; }
+            *had = style.clone();
+        }
+        Some(get.clone())
+    }
+
+    fn new_style(&self, old: &Rc<ComputedStyle>) -> Option<&Rc<ComputedStyle>> {
+        self.styles.get(&Rc::as_ptr(old))
+    }
+
+    /// Replace `style`, of something that `node` draws. False: it is one made from the element's.
+    fn swap(&self, style: &mut Rc<ComputedStyle>, node: Option<NodeId>, write: bool) -> bool {
+        match self.new_style(style) {
+            Some(new) => { if write { *style = new.clone(); } true }
+            None => !node.is_some_and(|n| self.nodes.contains_key(&n)),
+        }
+    }
+}
+
+impl LayoutBox {
+    /// `around`: the old and new style of the box an anonymous one takes its style from, if they changed.
+    fn recolor(&mut self, doc: &rabbithole_dom::Document, to: &Recolor, around: Option<(&Rc<ComputedStyle>, &Rc<ComputedStyle>)>, top: bool, write: bool) -> bool {
+        let own = self.node.and_then(|n| to.nodes.get(&n));
+        // (What is in an element that keeps its color does too.)
+        if self.node.is_some() && own.is_none() && !top { return true; }
+        if own.is_some() && (self.gutter.is_some() || self.pseudo.is_some() || self.table_paint.is_some() || self.col_rules.is_some())
+            || self.wm_wrapper || self.wm_background.is_some() || self.inline_overflow.as_ref().is_some_and(|o| o.marker.is_some()) {
+            return false;
+        }
+        let was = self.style.clone();
+        if self.node.is_none() && !to.styles.contains_key(&Rc::as_ptr(&self.style)) {
+            // An anonymous box.
+            if let Some((old, new)) = around.filter(|(old, _)| old.color == self.style.color) {
+                let Some(made) = to.anonymous(&self.style, old, new) else { return false };
+                if write { self.style = made; }
+            }
+        } else if !to.swap(&mut self.style, self.node, write) {
+            return false;
+        }
+        if let Some(built) = &mut self.built_from {
+            if !to.swap(built, None, write) { return false; }
+        }
+        if let (Some(marker), Some((old, new))) = (&mut self.marker, self.node.and_then(|n| to.markers.get(&n))) {
+            // (That of a picture has the element's color, and shows none.)
+            if marker.color != *old && !marker.text.is_empty() { return false; }
+            if write { marker.color = *new; }
+        }
+        for item in &mut self.items {
+            let fine = match item {
+                InlineItem::Text { style, elem, .. } => to.swap(style, *elem, write),
+                InlineItem::Open { node, style } => to.swap(style, *node, write),
+                _ => true,
+            };
+            if !fine { return false; }
+        }
+        for f in self.lines.iter_mut().flat_map(|l| &mut l.fragments) {
+            match &mut f.kind {
+                FragmentKind::Text { src, color, decoration_info, stroke, emphasis, .. } => {
+                    // (Generated text says only which element it is in.)
+                    let text = text_src(*src);
+                    let owner = match text { Some(t) => doc.flat_parent(t), None => f.node };
+                    let Some(old) = owner.and_then(|n| to.nodes.get(&n)) else { continue };
+                    if text.is_none() || decoration_info.is_some() || stroke.is_some() || emphasis.is_some() || *color != old.text_fill_color.unwrap_or(old.color) { return false; }
+                    if write { if let Some(new) = to.new_style(old) { *color = new.text_fill_color.unwrap_or(new.color); } }
+                }
+                FragmentKind::InlineBox { style, .. } => if !to.swap(style, f.node, write) { return false; },
+                FragmentKind::Box(_) => {}
+            }
+        }
+        let below = if self.node.is_none() { around } else { to.new_style(&was).map(|new| (&was, new)) };
+        self.children.iter_mut().all(|c| c.recolor(doc, to, below, false, write))
     }
 }
 

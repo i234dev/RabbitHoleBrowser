@@ -2142,6 +2142,14 @@ const P_DISP: u8 = 4;
 /// Its custom properties: those that name one that changed are computed again.
 const P_VARS: u8 = 8;
 
+/// What [`StyleEngine::sample_properties`] asks of the walk.
+struct Sample<'a> {
+    node: NodeId,
+    values: Vec<rabbithole_css::Declaration>,
+    apart: Option<&'a dyn Fn(&ComputedStyle) -> bool>,
+    whole: bool,
+}
+
 impl StyleEngine {
     /// Custom function values can depend on measured query containers.
     pub fn has_size_query_functions(&self) -> bool {
@@ -3201,9 +3209,11 @@ impl StyleEngine {
     /// changes down its flat subtree. Use the ordinary custom property
     /// maps, so var(), pseudo-elements and script reads see the same value.
     /// An empty sample restores the underlying declarations after cancel.
+    /// `apart` (asked with the style an element has): elements below the target that do not follow it.
+    /// `whole`: look at every descendant, not only where the inherited values change.
     pub fn sample_properties(
         &mut self, doc: &Document, tree: &mut StyledTree, opts: &StyleOptions,
-        node: NodeId, values: Vec<rabbithole_css::Declaration>,
+        node: NodeId, values: Vec<rabbithole_css::Declaration>, apart: Option<&dyn Fn(&ComputedStyle) -> bool>, whole: bool,
     ) -> Vec<StyleChange> {
         if self.need.len() < doc.nodes.len() || tree.get(node).is_none() || doc.element(node).is_none() {
             return Vec::new();
@@ -3211,7 +3221,7 @@ impl StyleEngine {
         crate::props::text::set_feature_values(self.feature_values.clone());
         crate::color_profile::set_names(self.color_profiles.clone());
         let mut changes = Vec::new();
-        self.walk(doc, tree, opts, false, &mut changes, Some((node, values)));
+        self.walk(doc, tree, opts, false, &mut changes, Some(Sample { node, values, apart, whole }));
         changes
     }
 
@@ -3219,7 +3229,7 @@ impl StyleEngine {
     /// Returns how many elements were recomputed.
     fn walk(
         &mut self, doc: &Document, tree: &mut StyledTree, opts: &StyleOptions, all: bool, changes: &mut Vec<StyleChange>,
-        sample: Option<(NodeId, Vec<rabbithole_css::Declaration>)>,
+        sample: Option<Sample>,
     ) -> usize {
         let Some(html) = doc.html_element().or_else(|| doc.svg_root()) else { return 0 };
         enum Step {
@@ -3233,7 +3243,8 @@ impl StyleEngine {
         let mut matched: Vec<Matched> = Vec::new();
         let mut decls = std::mem::take(&mut self.decls);
         let sampling = sample.is_some();
-        let start = if let Some((node, values)) = sample {
+        let (apart, whole) = sample.as_ref().map_or((None, false), |s| (s.apart, s.whole));
+        let start = if let Some(Sample { node, values, .. }) = sample {
             // Sampled tokens are plain text: keep the attr() provenance of
             // the value they replace (url() must stay blocked).
             if let Some(old) = self.vars.get(node).and_then(Option::as_deref) {
@@ -3254,7 +3265,7 @@ impl StyleEngine {
         let pvars = parent.and_then(|p| self.vars.get(p)?.clone()).unwrap_or_else(Vars::empty);
         let root_fs = if start == html { 16.0 } else { tree.root_font_size };
         crate::values::set_root_style(tree.styles.get(html).cloned().flatten());
-        let mut stack = vec![Step::Enter { node: start, parent: root_parent, pvars, root_fs, force: all, pchange: 0, pvchange: None }];
+        let mut stack = vec![Step::Enter { node: start, parent: root_parent, pvars, root_fs, force: all || whole, pchange: 0, pvchange: None }];
         let mut recomputed = 0;
         while let Some(step) = stack.pop() {
             let (node, parent, pvars, root_fs, force, pchange, pvchange) = match step {
@@ -3270,6 +3281,9 @@ impl StyleEngine {
             let flags = if sampling && node == start { N_SELF } else { self.need[node] };
             let mut force = force || flags & N_SUBTREE != 0;
             let old = tree.styles[node].clone();
+            if sampling && node != start && apart.zip(old.as_deref()).is_some_and(|(apart, old)| apart(old)) {
+                continue;
+            }
             let old_hidden = old.as_ref().map(|s| s.display.is_none()).unwrap_or(true);
             let recompute = force
                 || flags & N_SELF != 0
