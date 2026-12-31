@@ -201,6 +201,10 @@ impl Engine {
         let Some(c) = page.frame_mut(frame) else { return ScrollStep::Free };
         let Some(child) = c.page.as_mut() else { return ScrollStep::Free };
         let mut step = self.scroll_step(child, at, by, input, goes_on, now);
+        // The embedder fires `scroll` in its own document only: the next tick of the frame does here.
+        if let (ScrollStep::Moved(Some(node)), true) = (step, self.scripting) {
+            child.script.queue_user_scroll(&child.doc, node);
+        }
         if step == ScrollStep::Free {
             let (locked_x, locked_y) = self.viewport_scroll_lock(child);
             let (from, end) = (child.page_scroll, child.viewport_scroll_end());
@@ -210,6 +214,7 @@ impl Engine {
             );
             if to != from {
                 self.user_scroll_page(child, to.0, to.1);
+                child.script.scroll_event_pending = true;
                 step = ScrollStep::Moved(None);
             } else if keeps(child.overscroll_of(child.doc.html_element()), by.0, by.1) {
                 step = ScrollStep::Kept;
