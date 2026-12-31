@@ -1267,6 +1267,34 @@ gl.pixelStorei(gl.UNPACK_ROW_LENGTH,1);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,2,1
 }
 
 #[test]
+fn webgl_vertex_arrays_of_the_extension_keep_pointers_and_elements() {
+    let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+      const gl = document.getElementById('a').getContext('webgl', {preserveDrawingBuffer:true}), ext = gl.getExtension('OES_vertex_array_object');
+      const p = gl.createProgram();
+      for (const [kind, src] of [[gl.VERTEX_SHADER, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}'], [gl.FRAGMENT_SHADER, 'precision mediump float;void main(){gl_FragColor=vec4(0.0,1.0,0.0,1.0);}']]) { const s = gl.createShader(kind); gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(p, s); }
+      gl.linkProgram(p); gl.useProgram(p);
+      const vao = ext.createVertexArrayOES(); console.log(vao !== null, ext.isVertexArrayOES(vao));
+      ext.bindVertexArrayOES(vao); console.log(gl.getError(), ext.isVertexArrayOES(vao), gl.getParameter(ext.VERTEX_ARRAY_BINDING_OES) === vao);
+      const elements = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elements); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0,1,2]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      ext.bindVertexArrayOES(null); console.log(gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING), gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_ENABLED), gl.getError());
+      ext.bindVertexArrayOES(vao); console.log(gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING) === elements);
+      gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
+      const px = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); console.log(Array.from(px).join(), gl.getError());
+      ext.deleteVertexArrayOES(vao); console.log(ext.isVertexArrayOES(vao), gl.getParameter(ext.VERTEX_ARRAY_BINDING_OES), gl.getError());
+    "#,
+    );
+    assert_eq!(out, ["true false", "0 true true", "null false 0", "true", "0,255,0,255 0", "false null 0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
 fn webgl_draw_buffers_extension_exposes_constants_parameters_and_multiple_render_targets() {
     let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas><canvas id=b width=2 height=2></canvas>");
     let out = run(

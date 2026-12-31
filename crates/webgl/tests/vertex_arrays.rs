@@ -187,3 +187,37 @@ fn primitive_restart_splits_point_and_line_draws() {
         assert_eq!(c.read_pixels(1, 2, 1, 1).unwrap(), [0, 0, 0, 0], "mode {mode:#x}");
     }
 }
+
+#[test]
+fn webgl1_has_vertex_arrays_with_the_extension() {
+    let mut c = Context::new(4, 4).unwrap();
+    assert_eq!(c.create_vertex_array(), Err(Error::InvalidOperation));
+    assert_eq!(c.bind_vertex_array(0), Err(Error::InvalidOperation));
+    c.enable_extension("OES_vertex_array_object");
+    let vao = c.create_vertex_array().unwrap();
+    assert!(!c.is_vertex_array(vao));
+    c.bind_vertex_array(vao).unwrap();
+    assert!(c.is_vertex_array(vao));
+    vertices(&mut c);
+    let e = elements(&mut c, &[0, 1, 2]);
+    c.bind_vertex_array(0).unwrap();
+    assert_eq!(c.draw_elements(TRIANGLES, 3, UNSIGNED_BYTE, 0), Err(Error::InvalidOperation));
+    let p = c.create_program();
+    for (kind, source) in [(VERTEX_SHADER, "attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}"), (FRAGMENT_SHADER, "precision mediump float;void main(){gl_FragColor=vec4(0.0,1.0,0.0,1.0);}")] {
+        let s = c.create_shader(kind).unwrap();
+        c.shader_source(s, source).unwrap();
+        c.compile_shader(s).unwrap();
+        c.attach_shader(p, s).unwrap();
+    }
+    c.link_program(p).unwrap();
+    c.use_program(p).unwrap();
+    c.bind_vertex_array(vao).unwrap();
+    // The array keeps its element buffer after the page deletes it.
+    c.bind_vertex_array(0).unwrap();
+    c.delete_buffer(e).unwrap();
+    c.bind_vertex_array(vao).unwrap();
+    c.draw_elements(TRIANGLES, 3, UNSIGNED_BYTE, 0).unwrap();
+    assert_eq!(pixel(&c), [0, 255, 0, 255]);
+    c.delete_vertex_array(vao).unwrap();
+    assert_eq!(c.vertex_array_binding(), 0);
+}

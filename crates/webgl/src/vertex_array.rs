@@ -1,4 +1,4 @@
-//! WebGL2 vertex array ownership. Generic attribute constants and ARRAY_BUFFER
+//! Vertex array ownership (WebGL 2, and WebGL 1 with OES_vertex_array_object). Generic attribute constants and ARRAY_BUFFER
 //! remain context-global; captured attribute pointers and the element buffer do not.
 use super::*;
 
@@ -26,8 +26,11 @@ impl Context {
     pub fn context_version(&self) -> u32 {
         self.context_version
     }
-    fn require_webgl2(&self) -> Result<()> {
-        if self.context_version == 2 {
+    fn has_vertex_arrays(&self) -> bool {
+        self.context_version == 2 || self.has_ext("OES_vertex_array_object")
+    }
+    fn require_vertex_arrays(&self) -> Result<()> {
+        if self.has_vertex_arrays() {
             Ok(())
         } else {
             Err(Error::InvalidOperation)
@@ -35,7 +38,7 @@ impl Context {
     }
     pub fn create_vertex_array(&mut self) -> Result<u32> {
         self.alive()?;
-        self.require_webgl2()?;
+        self.require_vertex_arrays()?;
         if self.vertex_arrays.len() >= 4097 {
             return Err(Error::OutOfMemory);
         }
@@ -48,7 +51,7 @@ impl Context {
     }
     pub fn bind_vertex_array(&mut self, id: u32) -> Result<()> {
         self.alive()?;
-        self.require_webgl2()?;
+        self.require_vertex_arrays()?;
         let mut next = *self.vertex_arrays.get(&id).ok_or(Error::InvalidOperation)?;
         self.vertex_arrays.insert(
             self.current_vertex_array,
@@ -72,11 +75,11 @@ impl Context {
         self.current_vertex_array
     }
     pub fn is_vertex_array(&self, id: u32) -> bool {
-        self.context_version == 2 && id != 0 && self.vertex_arrays.get(&id).is_some_and(|v| v.bound)
+        self.has_vertex_arrays() && id != 0 && self.vertex_arrays.get(&id).is_some_and(|v| v.bound)
     }
     pub fn delete_vertex_array(&mut self, id: u32) -> Result<()> {
         self.alive()?;
-        self.require_webgl2()?;
+        self.require_vertex_arrays()?;
         if id == 0 {
             return Ok(());
         }
