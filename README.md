@@ -159,7 +159,12 @@ overlays that cover a page and block its scrolling; payments and sign-ins are
 never removed. Lists with many videos play on Android, galleries made of web
 components are laid out right, and some pages that stayed blank show their
 content. The arrow keys move the caret in every editable text, and Back on
-Android closes a dialog of the page first. See the
+Android closes a dialog of the page first.
+On the official CSS tests the named assertions passing went from 97.78 % to
+97.79 % against 0.2.85 on the same machine (see the table below).
+Speedometer 3.1 against 0.2.85 is 0.1 % slower on macOS, 0.3 % slower on Linux
+and 0.6 % slower on Windows, and some of its workloads are slower.
+See the
 [release notes](CHANGELOG.md#0286) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
@@ -178,9 +183,9 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 
 | Measure | Result | Date and revision | Corpus and conditions |
 |---|---|---|---|
-| test262 | 99.99 % (46,405 / 46,410 run) | 2026-12-29, 0.2.85 candidate `378d5254` | Corpus `2e58f87`, profile ci, 8 workers, Rust 1.101.0, interpreter and forced JIT. [Record](docs/benchmarks/compatibility-2026-12-29-v0.2.85.md) |
-| WPT testharness | 95.9 % of subtests (2,081,488 / 2,170,171; 38,242 pages); 0.2.84 on the same machine: 2,081,390 / 2,170,171 | 2026-12-29, 0.2.85 candidate `49c70b2a`, fetch, service worker, xhr and beacon pages on `7540951a` | WPT `831baf28`, native manifest, wptserve-only variants excluded, one runner of 8 workers, Mac M3 Pro. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-29-v0.2.85.md) |
-| WPT CSS reftests | 91.8 % (18,058 / 19,662); 0.2.84 on the same laptop: 18,046 / 19,662 | 2026-12-29, 0.2.85 candidate `df26c10e` | WPT `831baf28`, 28 directories, 6 workers, 20 s timeout, automatic mouse actions, i7-12700H under WSL2. [Record](docs/benchmarks/wpt-2026-12-29-v0.2.85.md) |
+| test262 | 99.99 % (46,405 / 46,410 run) | 2026-12-31, 0.2.86 candidate `d2d2ae4b` | Corpus `2e58f87`, profile ci, 8 workers, Rust 1.101.0, interpreter and forced JIT. [Record](docs/benchmarks/compatibility-2026-12-31-v0.2.86.md) |
+| WPT testharness | 95.9 % of subtests (2,081,612 / 2,170,171; 38,242 pages); 0.2.85 on the same machine: 2,081,488 / 2,170,171 | 2026-12-31, 0.2.86 candidate `d2d2ae4b` | WPT `831baf28`, native manifest, wptserve-only variants excluded, one runner of 8 workers, Mac M3 Pro. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-31-v0.2.86.md) |
+| WPT CSS reftests | 91.8 % (18,053 / 19,662); 0.2.85 on the same laptop: 18,058 / 19,662 | 2026-12-31, 0.2.86 candidate `d2d2ae4b` | WPT `831baf28`, 28 directories, 6 workers, 20 s timeout, automatic mouse actions, i7-12700H under WSL2. [Record](docs/benchmarks/wpt-2026-12-31-v0.2.86.md) |
 | Official CSS testharness | 94.26 % of named assertions (184,563 / 195,795; 8,211 pages); 5,441 pages with every assertion passing. 0.2.77 on the same corpus: 89.59 % (175,384 / 195,757); 4,619 pages | 2026-12-20, 0.2.78, `eb845574` | WPT `831baf28`, Mac M3 Pro, JIT on. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
 | CSS visual reftests | 82.13 % (21,425 / 26,087); all visual reftests 23,006 / 29,390. 0.2.77: 77.72 % (20,275 / 26,087); 21,825 / 29,390 | 2026-12-20, 0.2.78, `eb845574` | Same corpus, machine and conditions as the row above; +1,254 passes, 73 losses. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
 | Official CSS testharness, 0.2.79 | 94.82 % of named assertions (185,664 / 195,795); 5,586 pages with every assertion passing. 0.2.78 code on the same laptop: 94.26 % (184,559); 5,440 pages | 2026-12-21, `d43b6c1b` vs `eb845574` | WPT `831baf28`, i7-12700H laptop under WSL2, JIT on. A different machine from the rows above. [Record](docs/benchmarks/wpt-css-2026-12-21-v0.2.79.md) |
@@ -197,11 +202,13 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | CSS visual reftests, 0.2.84 | 86.51 % (22,568 / 26,087); all visual reftests 24,193 / 29,390. Published 0.2.83 on the same machine: 85.61 % (22,333); 23,943 | 2026-12-28, 0.2.83 engine vs `c1e9cde1` | Same corpus, machine and conditions as the row above. A newer runner than in the 0.2.83 rows, for both versions; +262 passes, twelve losses. [Record](docs/benchmarks/wpt-css-2026-12-28-v0.2.84.md) |
 | Official CSS testharness, 0.2.85 | 97.78 % of named assertions (191,652 / 195,997; 8,211 pages); 6,754 pages with every assertion passing. 0.2.84 on the same machine: 97.76 % (191,605 / 195,997); 6,741 pages | 2026-12-29, `c1e9cde1` vs 0.2.85 candidate `49c70b2a` | WPT `831baf28`, Mac M3 Pro, JIT on, runner's own server. +47 assertions, no losses. [Record](docs/benchmarks/wpt-css-2026-12-29-v0.2.85.md) |
 | CSS visual reftests, 0.2.85 | 86.56 % (22,581 / 26,087); all visual reftests 24,206 / 29,390. 0.2.84 on the same machine: 86.51 % (22,568); 24,193 | 2026-12-29, `c1e9cde1` vs `49c70b2a` | Same corpus, machine and conditions as the row above; +13 passes, no losses. [Record](docs/benchmarks/wpt-css-2026-12-29-v0.2.85.md) |
-| WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-12-29, `378d5254` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-12-29-v0.2.85.md) |
+| Official CSS testharness, 0.2.86 | 97.79 % of named assertions (191,664 / 195,997; 8,211 pages); 6,760 pages with every assertion passing. 0.2.85 on the same machine: 97.78 % (191,652 / 195,997); 6,754 pages | 2026-12-31, `49c70b2a` vs 0.2.86 candidate `d2d2ae4b` | WPT `831baf28`, Mac M3 Pro, JIT on, runner's own server. Gains 12 assertions, loses 0. [Record](docs/benchmarks/wpt-css-2026-12-31-v0.2.86.md) |
+| CSS visual reftests, 0.2.86 | 86.55 % (22,577 / 26,087); all visual reftests 24,204 / 29,390. 0.2.85 on the same machine: 86.56 % (22,581 / 26,087); 24,206 / 29,390 | 2026-12-31, `49c70b2a` vs `d2d2ae4b` | Same corpus, machine and conditions as the row above; gains 2, loses 6. [Record](docs/benchmarks/wpt-css-2026-12-31-v0.2.86.md) |
+| WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-12-31, `d2d2ae4b` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-12-31-v0.2.86.md) |
 | WebGL Khronos conformance | `conformance` 83,033 / 83,208 subtests; `conformance2` 267,575 / 267,666; 1,795 of 1,891 pages without failures, 9 not finishing in 30 s, with videos allowed to start. With the rule that a video needs a press, as users have it: 81,299 / 81,465; 251,601 / 251,757; 1,641 and 165 pages | 2026-12-28/29, 0.2.84 code `7783a0eb` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/benchmarks/compatibility-2026-12-28-v0.2.84.md#webgl-khronos-conformance-suite) |
-| Speedometer 3.1 | 0.2.85 against 0.2.84, the release before it, median paired score ratio: macOS 1.03213 (3.2 % faster), Linux 1.00920 (0.9 % faster), Windows 0.99324 (0.7 % slower) | 2026-12-30, release build of `1b915736` vs the 0.2.84 release | Corpus `1386415be8fe`, `ui-bench` 1280 × 900, 3 iterations, 20 alternating pairs per platform; MacBook Air M5, i7-12700H under WSL2 and Windows 11. Ratios are not comparable between platforms. [Record](docs/benchmarks/speedometer-2026-12-30-v0.2.85.md) |
-| Acid2 and Acid3 | Acid2: 2 / 2 checks; Acid3: 100 / 100 | 2026-12-29, 0.2.85 candidate `378d5254` | Both JIT modes. [Record](docs/benchmarks/compatibility-2026-12-29-v0.2.85.md) |
-| html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-12-29, `378d5254` | WPT `831baf28`, profile ci. [Record](docs/benchmarks/compatibility-2026-12-29-v0.2.85.md) |
+| Speedometer 3.1 | 0.2.86 against 0.2.85, the release before it, median paired score ratio: macOS 0.99851 (0.1 % slower), Linux 0.99749 (0.3 % slower), Windows 0.99410 (0.6 % slower) | 2026-12-31, release build of `548d16ea` vs the 0.2.85 release | Corpus `1386415be8fe`, `ui-bench` 1280 × 900, 3 iterations, 20 alternating pairs per platform; MacBook Air M5, i7-12700H under WSL2 and Windows 11. Ratios are not comparable between platforms. [Record](docs/benchmarks/speedometer-2026-12-31-v0.2.86.md) |
+| Acid2 and Acid3 | Acid2: 2 / 2 checks; Acid3: 100 / 100 | 2026-12-31, 0.2.86 candidate `d2d2ae4b` | Both JIT modes. [Record](docs/benchmarks/compatibility-2026-12-31-v0.2.86.md) |
+| html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-12-31, `d2d2ae4b` | WPT `831baf28`, profile ci. [Record](docs/benchmarks/compatibility-2026-12-31-v0.2.86.md) |
 
 [Desktop checks for 0.2.69](docs/benchmarks/desktop-checks-2026-12-14.md) compare Linux CSS pixel tests,
 test262, interpreter and JIT outcomes, and selected WPT pages with 0.2.68.

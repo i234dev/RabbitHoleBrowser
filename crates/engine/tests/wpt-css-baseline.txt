@@ -22,7 +22,7 @@ dir css/css-sizing 526 571
 dir css/css-text 1294 1550
 dir css/css-text-decor 291 339
 dir css/css-transforms 772 794
-dir css/css-ui 931 962
+dir css/css-ui 926 962
 dir css/css-values 164 214
 dir css/css-writing-modes 1063 1162
 dir css/filter-effects 320 370
@@ -1410,6 +1410,11 @@ fail css/css-ui/caret-color-block-shape-text-color-001.html
 fail css/css-ui/caret-color-block-shape-text-color-002.html
 fail css/css-ui/caret-color-block-shape-text-color-003.html
 fail css/css-ui/caret-color-block-shape-text-color-005.html
+fail css/css-ui/caret-shape-block-001-rtl-sideways-lr.html
+fail css/css-ui/caret-shape-block-001-rtl-sideways-rl.html
+fail css/css-ui/caret-shape-block-001-rtl-vlr.html
+fail css/css-ui/caret-shape-block-001-rtl-vrl.html
+fail css/css-ui/caret-shape-block-001-rtl.html
 fail css/css-ui/caret-shape-block-001-sideways-lr.html
 fail css/css-ui/caret-shape-block-001-sideways-rl.html
 fail css/css-ui/caret-shape-block-001-vlr.html

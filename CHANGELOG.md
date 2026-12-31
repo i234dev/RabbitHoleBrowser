@@ -100,6 +100,8 @@ This version also includes security repairs.
 - Escape and Back can close a dialog that a page tries to keep open.
 - Adding many children to an element while a script holds its `childNodes` list
   costs about 17 % more in a loop made to measure it.
+- Speedometer 3.1 is 0.6 % slower than 0.2.85 on Windows and 0.3 % slower on
+  Linux. On macOS the difference is within the noise.
 - Some heavy pages can still stop answering for several seconds on phones like the
   Galaxy S8 and A50.
 - Elements that a page removes from its document can stay in memory for as long as
