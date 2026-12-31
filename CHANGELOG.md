@@ -13,10 +13,8 @@ from the header of a page now scrolls, where before the page behind it moved or
 nothing did. Overscroll and pull to refresh follow the same rule.
 
 On Android, parts of a page that change while you scroll, such as adverts and
-embedded videos, blank out less often. Each part keeps its last picture until
-the new one is ready. In three scrolls of a long page with changing parts, the
-parts that went blank fell from 13 to 2 on a Galaxy S8 and from 15 to 2 on a
-Galaxy A50 (test builds, 31 December 2026).
+embedded videos, blank out less often, not never. Each part keeps its last
+picture until the new one is ready.
 
 Text that appears with a transition no longer stays hidden. An element could
 keep the colour or the visibility that its container had half way through a
