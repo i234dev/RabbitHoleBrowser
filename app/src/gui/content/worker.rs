@@ -3583,12 +3583,16 @@ impl Worker {
         if fast_now { self.paint_stats.fast_scale_paints += 1; }
         if self.fast_images_active && !fast_now {
             self.paint_stats.scale_cache_drops += 1;
-            self.cache = None;
             self.layer_cache.clear();
             self.backdrop_cache.clear();
             // Tiles drawn with the quicker scaling (pool or tab thread: the set goes with the raster jobs)
-            // must not outlive it either: they are rastered exact again.
-            self.tiles.reset();
+            // must not outlive it either: they are rastered exact again. Those a window shows stay until then.
+            if self.cache.as_ref().is_some_and(|c| c.canvas.tiled_size().is_some()) {
+                self.tiles.mark_stale();
+            } else {
+                self.cache = None;
+                self.tiles.reset();
+            }
             self.layer_tiles.reset();
         }
         self.fast_images_active = fast_now;

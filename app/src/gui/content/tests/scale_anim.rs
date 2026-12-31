@@ -17,7 +17,7 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-fn picture() -> String {
+pub(super) fn picture() -> String {
     let (w, h) = (200u32, 200u32);
     let mut s = 0x2468_ace1u32;
     let mut rgba = Vec::new();

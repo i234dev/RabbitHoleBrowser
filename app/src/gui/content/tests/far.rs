@@ -483,3 +483,25 @@ fn the_page_keeps_what_was_painted_ahead_until_it_has_its_own() {
         assert!(last.tile(*k).unwrap().gen > ahead.tile(*k).unwrap().gen, "{k:?} is still the helper's");
     }
 }
+
+/// A picture changes its size and is drawn exactly again once that has settled: no tile of the window is
+/// missing meanwhile, and in the end all are new.
+#[test]
+fn a_settled_picture_size_leaves_no_gap_beside_the_viewport() {
+    let mut t = Tab::open(&page("", &format!("<div style='height:200px;overflow:hidden'><img id=i style='width:100px;height:100px' src='{}'></div>", super::scale_anim::picture())));
+    t.h.send(ToContent::Eval("i.style.width = '120px'".into()));
+    let gaps = |f: &Frame| -> usize {
+        let tiles = f.tiles.as_ref().unwrap();
+        let (c0, c1, r0, r1) = tiles.tree.layers[0].grid();
+        (r0..=r1).flat_map(|row| (c0..=c1).map(move |col| TileKey { layer: 0, col, row })).filter(|k| tiles.tile(*k).is_none()).count()
+    };
+    let (_, first) = t.frame(Duration::from_secs(5), |_| true).expect("the new size");
+    assert_eq!(gaps(&first), 0);
+    let before = first.tiles.as_ref().unwrap().updates.iter().filter(|u| u.key.layer == 0).map(|u| u.gen).max().unwrap();
+    let mut last = first;
+    while let Some((_, f)) = t.frame(Duration::from_millis(900), |_| true) {
+        assert_eq!(gaps(&f), 0);
+        last = f;
+    }
+    assert!(last.tiles.unwrap().updates.iter().filter(|u| u.key.layer == 0).all(|u| u.gen > before), "a tile of the quicker scaling is left");
+}

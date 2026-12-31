@@ -424,6 +424,12 @@ impl TiledBase {
         }
     }
 
+    /// The page is the same but its tiles are to be rastered again: they are kept until then.
+    pub fn mark_stale(&mut self) {
+        self.all_stale();
+        self.drop_batches();
+    }
+
     /// Every tile is stale.
     fn all_stale(&mut self) {
         self.tiles.retain(|_, t| !matches!(t.content, Content::Dropped));
