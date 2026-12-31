@@ -21,14 +21,15 @@ return, from `crates/script/src/js/webgl.js:257`:
 - both versions: `WEBGL_debug_renderer_info`, `EXT_texture_filter_anisotropic`
   (the parameter is stored; sampling is not anisotropic),
   `OES_texture_float_linear`;
-- WebGL2 also `EXT_color_buffer_float`;
+- WebGL2 also `EXT_color_buffer_float` and `EXT_float_blend`;
 - WebGL1 also `OES_standard_derivatives`, `EXT_shader_texture_lod`,
   `EXT_frag_depth`, `WEBGL_draw_buffers`, `OES_element_index_uint`, `OES_vertex_array_object`,
   `ANGLE_instanced_arrays`, `EXT_blend_minmax`, `WEBGL_depth_texture`,
-  `WEBGL_color_buffer_float`, `OES_texture_float`, `OES_texture_half_float` and `OES_texture_half_float_linear`.
+  `WEBGL_color_buffer_float`, `EXT_color_buffer_half_float`, `EXT_float_blend`,
+  `OES_texture_float`, `OES_texture_half_float` and `OES_texture_half_float_linear`.
 
 Compressed-texture and `WEBGL_lose_context` extensions are not exposed. The test
-`webgl_clear_context_lock_and_aliases` checks that a WebGL1 context lists 16
+`webgl_clear_context_lock_and_aliases` checks that a WebGL1 context lists 18
 extensions, that an unknown name returns null and that
 `WEBGL_debug_renderer_info` is case-insensitive.
 
@@ -44,12 +45,16 @@ attachment i and `gl_FragColor` goes to every selected buffer. Tests:
 `UNSIGNED_SHORT` or `UNSIGNED_INT` (held as 16 and 24 bits) and `DEPTH_STENCIL`
 ones of type `UNSIGNED_INT_24_8_WEBGL`: 2D, level 0, filled by rendering alone.
 Shaders read the depth in the red channel. `WEBGL_color_buffer_float` makes
-`RGBA`/`FLOAT` textures and `RGBA32F` renderbuffers color-renderable;
-`OES_texture_float` brings the same for textures, as in other browsers. `RGB`
-and half-float images are not renderable in WebGL1. Tests:
+`RGBA`/`FLOAT` textures and `RGBA32F` renderbuffers color-renderable, and
+`EXT_color_buffer_half_float` the same with `HALF_FLOAT_OES` and `RGBA16F`.
+`OES_texture_float` and `OES_texture_half_float` enable them for the page, as
+their specifications say. `RGB` float images are not renderable. Blending into a
+32-bit float target needs `EXT_float_blend`, which float textures also enable; on
+a GPU that cannot do it the extension is not offered and such a draw is an
+`INVALID_OPERATION`. Tests:
 `webgl_depth_textures_and_float_targets_come_with_their_extensions` (script) and
-`crates/webgl/tests/depth_textures.rs` (backend). The other extensions have no
-test of their own.
+`tests/depth_textures.rs` (backend). `every_webgl_extension_offered_works` uses
+each extension of a WebGL1 context at least once.
 
 ## Evidence convention
 
@@ -317,6 +322,18 @@ finish in 0.2.61, WebGL 2 framebuffer queries) and
 [0.2.64](benchmarks/compatibility-2026-12-06-v0.2.64.md) (instance limit). Features
 documented above that landed after 0.2.61 are not covered by the 0.2.61
 figures.
+
+The `conformance` pages of these records run in a WebGL 2 context, where the
+extensions of WebGL 1 are not offered and their pages pass without testing them.
+The 52 pages of `conformance/extensions` were therefore run in WebGL 1 contexts
+too (`webglVersion=1`, version 1.0.4 of the list, the same revision, M3 Pro, one
+page at a time, 31 December 2026), before the version that follows 0.2.87:
+
+| | 0.2.86 | with depth textures, float targets and working vertex arrays |
+| --- | ---: | ---: |
+| Subtests passing | 2,466 / 3,477 | 4,048 / 4,062 |
+| Pages without failures | 36 | 46 |
+| Pages not finishing in 30 s | 2 | 2 |
 
 ## Validation and local demo
 
