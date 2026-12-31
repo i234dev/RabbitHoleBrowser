@@ -85,6 +85,8 @@ pub(super) fn shown_bytes(width: u32, height: u32) -> usize {
 /// Side of a tile, device px.
 pub(super) const TILE: u32 = TILE_SIZE;
 const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE * 4) as usize;
+/// All of a tile, in its own pixels.
+const WHOLE: (i32, i32, i32, i32) = (0, 0, TILE_SIZE as i32, TILE_SIZE as i32);
 
 /// What a tile shows.
 #[derive(Clone)]
@@ -104,7 +106,9 @@ pub(super) struct Tile {
     pub gen: u64,
     pub content: Content,
     /// Part of the tile (tile pixels: x0, y0, x1, y1) that damage made stale
-    /// and that is rastered again at the next paint.
+    /// and that is rastered again: at the next paint where the page is shown,
+    /// in the background elsewhere. Until then the tile keeps what it showed:
+    /// the UI may have scrolled to it already.
     pub dirty: Option<(i32, i32, i32, i32)>,
     /// The patches in place that led to `gen` (empty after a full raster):
     /// what a receiver that holds an earlier generation has to redraw.
@@ -396,6 +400,12 @@ impl TiledBase {
         self.tiles.values().filter(|t| matches!(t.content, Content::Pixels(_))).count() * TILE_BYTES
     }
 
+    /// Every tile is stale.
+    fn all_stale(&mut self) {
+        self.tiles.retain(|_, t| !matches!(t.content, Content::Dropped));
+        self.tiles.values_mut().for_each(|t| t.dirty = Some(WHOLE));
+    }
+
     /// Bring the tiles under the canvas up to date and the canvas with them.
     /// `canvas` holds the pixels of the previous paint already moved to the
     /// new origin (`reuse`: the rows it moved by), or is any canvas of the
@@ -425,7 +435,8 @@ impl TiledBase {
         // Damage: the tiles it touches are stale.
         let changed = match &input.damage {
             None => {
-                self.tiles.clear();
+                // (Without a canvas to go on from the tiles may be of another page.)
+                if reuse.is_some() { self.all_stale() } else { self.tiles.clear() }
                 true
             }
             Some(d) => {
@@ -433,7 +444,7 @@ impl TiledBase {
                 for r in d {
                     any = true;
                     if !(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()) {
-                        self.tiles.clear();
+                        self.all_stale();
                         break;
                     }
                     let s = input.scale as f64;
@@ -456,11 +467,11 @@ impl TiledBase {
                             };
                             let area = (merged.2 - merged.0) as i64 * (merged.3 - merged.1) as i64;
                             // Little of the tile, with its pixels at hand: raster only that.
-                            // Else (or with no pixels to patch): the whole tile again.
-                            if matches!(t.content, Content::Dropped) || area * 2 > ts as i64 * ts as i64 {
+                            // Else the whole tile again.
+                            if matches!(t.content, Content::Dropped) {
                                 self.tiles.remove(&key);
                             } else {
-                                t.dirty = Some(merged);
+                                t.dirty = Some(if area * 2 > ts as i64 * ts as i64 { WHOLE } else { merged });
                             }
                         }
                     }
@@ -697,10 +708,7 @@ impl TiledBase {
                 }
                 if !self.tiles.contains_key(&key) {
                     let data = full.remove(&key).expect("rastered");
-                    let content = match data.first() {
-                        Some(&p) if data.iter().all(|&q| q == p) => Content::Solid(p),
-                        _ => Content::Pixels(data),
-                    };
+                    let content = content_of(data);
                     let gen = self.next_gen();
                     self.tiles.insert(key, Tile { gen, content, dirty: None, patches: Vec::new() });
                     work.rastered += 1;
@@ -714,19 +722,24 @@ impl TiledBase {
                         let part = patch.remove(&key).expect("patched");
                         let gen = self.next_gen();
                         let tile = self.tiles.get_mut(&key).expect("tile");
-                        let mut pixels = match std::mem::replace(&mut tile.content, Content::Dropped) {
-                            Content::Pixels(a) => Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()),
-                            Content::Solid(p) => vec![p; (TILE_SIZE * TILE_SIZE) as usize],
-                            Content::Dropped => unreachable!("dropped tiles are removed by damage"),
-                        };
-                        let pw = (px1 - px0) as usize;
-                        for r in 0..(py1 - py0) as usize {
-                            let dst = (py0 as usize + r) * TILE_SIZE as usize + px0 as usize;
-                            pixels[dst..dst + pw].copy_from_slice(&part[r * pw..(r + 1) * pw]);
+                        if (px0, py0, px1, py1) == WHOLE {
+                            tile.content = content_of(part);
+                            tile.patches.clear();
+                        } else {
+                            let mut pixels = match std::mem::replace(&mut tile.content, Content::Dropped) {
+                                Content::Pixels(a) => Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()),
+                                Content::Solid(p) => vec![p; (TILE_SIZE * TILE_SIZE) as usize],
+                                Content::Dropped => unreachable!("dropped tiles are removed by damage"),
+                            };
+                            let pw = (px1 - px0) as usize;
+                            for r in 0..(py1 - py0) as usize {
+                                let dst = (py0 as usize + r) * TILE_SIZE as usize + px0 as usize;
+                                pixels[dst..dst + pw].copy_from_slice(&part[r * pw..(r + 1) * pw]);
+                            }
+                            tile.content = Content::Pixels(Arc::new(pixels));
+                            let (base, old) = (tile.gen, std::mem::take(&mut tile.patches));
+                            tile.patches = patch_chain_join(&old, base, &[PatchStep { base, gen, rect: (px0 as u16, py0 as u16, px1 as u16, py1 as u16) }]);
                         }
-                        tile.content = Content::Pixels(Arc::new(pixels));
-                        let (base, old) = (tile.gen, std::mem::take(&mut tile.patches));
-                        tile.patches = patch_chain_join(&old, base, &[PatchStep { base, gen, rect: (px0 as u16, py0 as u16, px1 as u16, py1 as u16) }]);
                         tile.gen = gen;
                         let (bx0, bx1) = ((tx + px0 - x0).max(0), (tx + px1 - x0).min(w as i32));
                         let (by0, by1) = ((ty + py0 - y0).max(0), (ty + py1 - y0).min(h as i32));
@@ -774,10 +787,7 @@ impl TiledBase {
                     } else if matches!(tile.content, Content::Dropped) {
                         self.tiles.remove(&key);
                         let data = full.remove(&key).expect("rastered");
-                        let content = match data.first() {
-                            Some(&p) if data.iter().all(|&q| q == p) => Content::Solid(p),
-                            _ => Content::Pixels(data),
-                        };
+                        let content = content_of(data);
                         let gen = self.next_gen();
                         self.tiles.insert(key, Tile { gen, content, dirty: None, patches: Vec::new() });
                         work.rastered += 1;
@@ -887,6 +897,14 @@ impl TiledBase {
             }
             over = over.saturating_sub(TILE_BYTES);
         }
+    }
+}
+
+/// The pixels of a whole tile.
+fn content_of(data: Arc<Vec<u32>>) -> Content {
+    match data.first() {
+        Some(&p) if data.iter().all(|&q| q == p) => Content::Solid(p),
+        _ => Content::Pixels(data),
     }
 }
 
@@ -1180,6 +1198,65 @@ mod tests {
         let out = store.update(out.canvas, Some(0), &mk(list1, Some(vec![everything])));
         let (canvas, _) = settle_margin(&mut store, out.canvas, &|| mk(list1, Some(Vec::new())));
         assert_eq!(canvas.data, window(&whole1, (0, 0), size), "pixels of the old list are on the canvas");
+    }
+
+    /// The UI may have scrolled further than the page knows, to tiles the page rasters in the background:
+    /// one that changed is shown as it was until its new pixels are there, however much of it changed.
+    #[test]
+    fn a_changed_tile_beside_the_viewport_is_shown_as_it_was_until_it_is_ready() {
+        if RasterPool::global().threads() == 0 {
+            return;
+        }
+        let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
+        let size = (300u32, 1500u32);
+        let list0: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
+        let list1: &'static [DisplayItem] = Box::leak(items(20).into_boxed_slice());
+        let (old, new) = (raster_whole(list0, 300, 2100, &TileView::new(1.0), fonts), raster_whole(list1, 300, 2100, &TileView::new(1.0), fonts));
+        let shown = |store: &TiledBase| -> Vec<u32> {
+            let mut c = Canvas::new(size.0, size.1);
+            c.data.fill(0x00ff_00ff);
+            for u in store.export((0, 0), size) {
+                let content = match &u.data {
+                    TileData::Solid(p) => Content::Solid(*p),
+                    TileData::Pixels(b) => Content::Pixels(Arc::new(b.as_slice().to_vec())),
+                    TileData::Unchanged => continue,
+                };
+                let at = (u.key.col * 256, u.key.row * 256);
+                let tile = Tile { gen: u.gen, content, dirty: None, patches: Vec::new() };
+                blit(&mut c, &tile, at, (0, 0), (at.0, (at.0 + 256).min(300)), (at.1, (at.1 + 256).min(1500)));
+            }
+            c.data
+        };
+        for damage in [Some(vec![Rect::new(0.0, 0.0, 300.0, 2100.0)]), Some(vec![Rect::new(f32::NAN, 0.0, 1.0, 1.0)]), None] {
+            let mut store = TiledBase::new();
+            store.set_prepaint(true);
+            store.use_pool = true;
+            store.ahead = true;
+            store.set_compose(false);
+            let mk = |list: &'static [DisplayItem], view: (i32, i32), damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage, focus_row: 750, view_rows: view, scroll_dir: 1, list_changed: true };
+            // Everything painted once; then the page changes while it shows only its middle.
+            store.update(Canvas::new(1, 1), None, &mk(list0, (0, 1500), None));
+            assert_eq!(shown(&store), window(&old, (0, 0), size));
+            let held = store.len();
+            store.update(Canvas::new(1, 1), Some(0), &mk(list1, (600, 700), damage.clone()));
+            assert_eq!(store.len(), held, "no tile more, none less");
+            let now = shown(&store);
+            let row = |c: &[u32], y: usize| c[y * 300..(y + 1) * 300].to_vec();
+            assert_eq!(row(&now, 650), row(&new.data, 650), "what the page shows is new");
+            assert_eq!(row(&now, 20), row(&old.data, 20), "above: as it was");
+            assert_eq!(row(&now, 1420), row(&old.data, 1420), "below: as it was");
+            pass_quiet(&mut store);
+            let until = Instant::now() + std::time::Duration::from_secs(20);
+            while shown(&store) != window(&new, (0, 0), size) {
+                assert!(Instant::now() < until, "never ready");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                pass_quiet(&mut store);
+                store.update(Canvas::new(1, 1), Some(0), &mk(list1, (600, 700), Some(Vec::new())));
+            }
+            // Another page, another scale: nothing of before.
+            store.update(Canvas::new(1, 1), None, &mk(list0, (600, 700), None));
+            assert_ne!(row(&shown(&store), 20), row(&new.data, 20));
+        }
     }
 
     #[test]
