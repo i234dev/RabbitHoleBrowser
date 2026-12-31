@@ -277,6 +277,54 @@ fn captions_sit_outside_the_table_box() {
 }
 
 #[test]
+fn a_collapsed_table_with_a_caption_applies_its_margins_once() {
+    // A thumbnail of an encyclopedia: the figure is the table, and its
+    // picture makes an anonymous cell.
+    for side in ["top", "bottom"] {
+        for float in ["none", "right"] {
+            let fx = Fx::new(
+                "<div id=box><figure id=f><b id=picture></b><figcaption id=c>Cap</figcaption></figure></div>",
+                &format!(
+                    "{RESET} #box {{ width: 600px }} b {{ display: block; width: 200px; height: 50px }}
+                     figure {{ display: table; border-collapse: collapse; margin: 8px 0 20px 22px; float: {float} }}
+                     figcaption {{ display: table-caption; caption-side: {side}; height: 20px }}"
+                ),
+            );
+            let t = fx.layout();
+            let (picture, caption) = (fx.rect(&t, "picture"), fx.rect(&t, "c"));
+            let left = if float == "right" { 400.0 } else { 22.0 };
+            assert_px!(picture.x, left, t);
+            assert_px!(caption.x, left, t);
+            let (first, second, height) = if side == "top" { (caption, picture, 20.0) } else { (picture, caption, 50.0) };
+            assert_px!(second.y - first.y, height, t);
+        }
+    }
+}
+
+#[test]
+fn a_collapsed_table_with_a_caption_leaves_its_effects_to_the_wrapper() {
+    for rows in ["<tr><td>x</td></tr>", ""] {
+        let fx = Fx::new(
+            &format!("<table id=t><caption>Cap</caption>{rows}</table>"),
+            &format!("{RESET} table {{ border-collapse: collapse; opacity: .5; position: relative; left: 10px; transform: translate(5px); z-index: 2 }}"),
+        );
+        let t = fx.layout();
+        fn walk<'t>(b: &'t LayoutBox, node: Option<usize>, out: &mut Vec<&'t LayoutBox>) {
+            if b.node == node {
+                out.push(b);
+            }
+            b.children.iter().for_each(|c| walk(c, node, out));
+        }
+        let mut boxes = Vec::new();
+        walk(&t.root, fx.doc.element_by_id("t"), &mut boxes);
+        assert_eq!(boxes.len(), 2, "the wrapper and the table\n{}", t.dump());
+        assert_eq!(boxes.iter().filter(|b| b.style.opacity != 1.0).count(), 1, "{}", t.dump());
+        assert_eq!(boxes.iter().filter(|b| !b.style.transform.is_empty()).count(), 1, "{}", t.dump());
+        assert_eq!(boxes.iter().filter(|b| b.style.z_index.is_some()).count(), 1, "{}", t.dump());
+    }
+}
+
+#[test]
 fn caption_min_content_sets_the_table_width_floor() {
     let fx = Fx::new(
         r#"<table>

@@ -1585,6 +1585,7 @@ pub(crate) fn resolve_collapsed_borders(ctx: &crate::LayoutContext, table: &mut 
             s.border_width = Edges::all(0.0);
             s.border_style = Edges::all(BorderStyle::None);
         }
+        copy_wrapper_properties(&table.style, &mut s);
         table.style = Rc::new(s);
         return;
     }
@@ -1632,7 +1633,24 @@ pub(crate) fn resolve_collapsed_borders(ctx: &crate::LayoutContext, table: &mut 
     let style_of = |side: usize| if segmented[side] { BorderStyle::None } else { tb[side].1 };
     ts.border_style = Edges { top: style_of(0), right: style_of(1), bottom: style_of(2), left: style_of(3) };
     ts.border_color = Edges { top: tb[0].2, right: tb[1].2, bottom: tb[2].2, left: tb[3].2 };
+    copy_wrapper_properties(&table.style, &mut ts);
     table.style = Rc::new(ts);
+}
+
+/// Copy the properties that a table hands to its wrapper box when it has
+/// captions (`wrap_table` resets them on the table). The collapsed borders
+/// start again from the cascaded style, where they still have their values:
+/// applied there too, a margin or an opacity would count twice.
+fn copy_wrapper_properties(from: &ComputedStyle, to: &mut ComputedStyle) {
+    to.margin = from.margin.clone();
+    to.position = from.position;
+    to.inset = from.inset.clone();
+    to.float = from.float;
+    to.clear = from.clear;
+    to.z_index = from.z_index;
+    to.transform = from.transform.clone();
+    to.opacity = from.opacity;
+    to.filters = from.filters.clone();
 }
 
 // Collapsed border candidate: width, style, color, and origin rank.
