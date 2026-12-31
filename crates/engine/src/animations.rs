@@ -4358,6 +4358,13 @@ impl Engine {
                 self.cancel_effects(page, node, true);
             }
         }
+        // What is inside an element that got `display: none` has no style any more, and is not among the changes.
+        let hidden: Vec<NodeId> = page.anim.animations.iter().map(|a| a.node).chain(page.anim.transitions.iter().map(|t| t.node))
+            .filter(|&n| !is_pseudo(n) && page.styles.get(n).is_none())
+            .collect();
+        for node in hidden {
+            self.cancel_effects(page, node, true);
+        }
         // A `::backdrop` whose element left the top layer is gone: showing
         // the element again starts its animations anew.
         let closed: Vec<NodeId> = page.anim.animations.iter().map(|a| a.node)

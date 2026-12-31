@@ -134,7 +134,7 @@ fn no_other_inherited_value_of_the_moment_stays() {
 
 #[test]
 fn a_cancelled_transition_leaves_nothing_behind() {
-    for (cancel, back) in [("a.style.display = 'none'", "a.style.display = ''"), ("a.style.transition = 'none'", ""), ("a.style.transitionProperty = 'opacity'", ""), ("a.getAnimations().forEach(x => x.cancel())", "")] {
+    for (cancel, back) in [("a.style.display = 'none'", "a.style.display = ''"), ("a.style.transition = 'none'", ""), ("a.style.transitionProperty = 'opacity'", ""), ("d.style.display = 'none'", "d.style.display = ''"), ("a.getAnimations().forEach(x => x.cancel())", "")] {
         for touch in ["", "s.style.outline = '0 solid red'; c('s');"] {
             let mut t = T::new(NEST);
             t.js("c('s'); d.className = ''; 0");
@@ -190,6 +190,22 @@ fn generated_content_follows() {
     t.wait(1000);
     assert_eq!(t.js(before), "true");
     t.done("a");
+}
+
+/// An element whose ancestor is hidden is not rendered: its transition is over, its animation starts anew.
+#[test]
+fn what_runs_inside_a_hidden_element_ends() {
+    let mut t = T::new("<style>@keyframes k { from { color: rgb(255, 0, 0) } to { color: rgb(100, 0, 100) } }</style><div id=d class=red><a id=a class=p>x</a></div><div id=f><a id=g style='animation: k 10s linear'>y</a></div>
+        <script>const ended = []; for (const n of ['transitioncancel', 'animationcancel', 'animationstart']) document.addEventListener(n, e => ended.push(e.target.id + ' ' + n), true)</script>");
+    t.js("c('a'); d.className = ''; 0");
+    t.wait(250);
+    t.js("ended.length = 0; d.style.display = f.style.display = 'none'; c('a'); 0");
+    t.wait(30);
+    assert_eq!(t.js("ended.sort().join() + document.getAnimations().length"), "a transitioncancel,a transitioncancel,g animationcancel0");
+    t.js("ended.length = 0; d.style.display = f.style.display = ''; 0");
+    t.wait(30);
+    t.done("a");
+    assert_eq!(t.js("ended.join() + (document.getAnimations()[0].currentTime < 200)"), "g animationstarttrue");
 }
 
 /// A keyframe that says `inherit`, or in units of the root or a container, follows them though the element's own style stays.
