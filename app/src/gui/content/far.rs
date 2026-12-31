@@ -219,13 +219,15 @@ fn without_detail(mut frame: Frame) -> Frame {
 impl Far {
     /// The page's thread starts to change its tiles: nothing is sent from here
     /// until [`Far::end_paint`]. Lets go of the last frame's pixels (a tile nobody
-    /// else holds is patched in place). Were frames sent from here since the last paint?
-    pub fn begin_paint(&self) -> bool {
+    /// else holds is patched in place). Were frames sent from here since the last paint? Then the base's
+    /// tiles the browser got with them and that the page's thread has not (`held`) are returned: the page may
+    /// have changed since the list they were rastered from.
+    pub fn begin_paint(&self, held: impl Fn(TileKey) -> bool) -> Option<Vec<TileUpdate>> {
         let mut st = lock(&self.state);
         st.painting = true;
         st.stamp += 1;
-        st.current = None;
-        st.sent
+        let last = st.current.take();
+        st.sent.then(|| last.and_then(|c| c.frame.tiles).map_or(Vec::new(), |t| t.updates.iter().filter(|u| u.key.layer == 0 && !held(u.key)).cloned().collect()))
     }
 
     /// The page's thread moves the animated layers of frame `seq`: a frame sent from here later has

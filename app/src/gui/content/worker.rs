@@ -3577,12 +3577,16 @@ impl Worker {
         if fast_now { self.paint_stats.fast_scale_paints += 1; }
         if self.fast_images_active && !fast_now {
             self.paint_stats.scale_cache_drops += 1;
-            self.cache = None;
             self.layer_cache.clear();
             self.backdrop_cache.clear();
             // Tiles drawn with the quicker scaling (pool or tab thread: the set goes with the raster jobs)
-            // must not outlive it either: they are rastered exact again.
-            self.tiles.reset();
+            // must not outlive it either: they are rastered exact again. Those a window shows stay until then.
+            if self.cache.as_ref().is_some_and(|c| c.canvas.tiled_size().is_some()) {
+                self.tiles.mark_stale();
+            } else {
+                self.cache = None;
+                self.tiles.reset();
+            }
             self.layer_tiles.reset();
         }
         self.fast_images_active = fast_now;
@@ -3840,9 +3844,11 @@ impl Worker {
         // With fixed/sticky items only reuse pixels for an unmoved viewport.
         // `partial`: the cached pixels brought up to date; `spare`: a
         // canvas of the right size to repaint fully.
-        if let Some(far) = &self.far {
+        let mut from_far = Vec::new();
+        if let Some(tiles) = self.far.as_ref().and_then(|far| far.begin_paint(|k| self.tiles.holds((k.col, k.row)))) {
             // Frames of its own have gone out: the last one sent from here is not what is shown.
-            if far.begin_paint() { self.last_sent = None; }
+            self.last_sent = None;
+            from_far = tiles;
         }
         let base_t = scrollstats::start();
         let pp_base_t = Instant::now();
@@ -3978,6 +3984,7 @@ impl Worker {
             let mut reuse = None;
             let mut damage = None;
             let mut list_changed = true;
+            let mut same_grid = false;
             if let Some(c) = self.cache.take() {
                 old_origin = Some(c.origin);
                 // Tiles that travel as tiles keep their pixels when the window changes its height (the
@@ -3987,6 +3994,7 @@ impl Worker {
                 let same = (kinds || (transport && !no_split_reuse())) && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
                     && same_size && c.origin.0 == origin.0
                     && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
+                same_grid = same && transport;
                 if same {
                     let dy = (dev_origin.1 - (c.origin.1 * s).round() as i32) as i64;
                     // Another plan: what was in the base may be in a layer now and the other way round (a header
@@ -4044,6 +4052,7 @@ impl Worker {
             }
             let canvas = if transport { Canvas::new(1, 1) } else { canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)) };
             let list_changed_now = input.damage.is_none() || (input.list_changed && input.damage.as_ref().is_some_and(|d| !d.is_empty()));
+            if same_grid { self.tiles.adopt(from_far); }
             let out = self.tiles.update(canvas, reuse, &input);
             if transport {
                 exported = Some((self.tiles.export(dev_origin, (w, h)), dev_origin));

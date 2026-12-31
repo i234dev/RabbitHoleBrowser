@@ -432,7 +432,7 @@ fn a_scroll_told_while_the_helper_is_stopped_is_not_forgotten() {
     let tab = unique_tab();
     let helper = far::start(tab, 1, Arc::default(), Arc::new(|_, _, _| {}), Arc::default()).expect("the helper");
     let end_paint = || {
-        helper.begin_paint();
+        helper.begin_paint(|_| false);
         helper.end_paint(&frame, false, 600, (0.0, f32::MAX), Vec::new(), None);
         // (Until it has rested for a while: a slow machine takes long over its looks.)
         let end = Instant::now() + Duration::from_secs(20);
@@ -455,4 +455,53 @@ fn a_scroll_told_while_the_helper_is_stopped_is_not_forgotten() {
     assert!(looked > 0, "the scroll was forgotten");
     helper.moved(frame.scroll);
     assert_eq!(end_paint(), looked, "the page is where the UI has it");
+}
+
+/// The page's next frame has every tile the helper showed around the viewport, as it was where it has not been
+/// rastered again: the UI may be there already. In the end all of them are the page's.
+#[test]
+fn the_page_keeps_what_was_painted_ahead_until_it_has_its_own() {
+    let mut t = Tab::open(&page("", "<style id=s></style>"));
+    t.h.send(ToContent::Eval("{ const t0 = Date.now(); while (Date.now() - t0 < 2500); s.textContent = '.r { color: #fff }' }".into()));
+    std::thread::sleep(Duration::from_millis(200));
+    t.h.send(ToContent::Scroll { x: 0.0, y: 5000.0 });
+    let mut ahead = None;
+    let (_, own) = t.frame(Duration::from_secs(10), |f| {
+        if f.scroll.1 != 5000.0 { ahead = Some(f.clone()); }
+        f.scroll.1 == 5000.0
+    }).expect("the page's own frame");
+    let ahead = ahead.expect("painted during the script");
+    assert_eq!(ahead.missing_px(600.0, 5000.0, 1.0), 0.0);
+    let (ahead, now) = (ahead.tiles.unwrap(), own.tiles.as_ref().unwrap());
+    let (_, _, r0, r1) = now.tree.layers[0].grid();
+    let shown: Vec<TileKey> = ahead.updates.iter().map(|u| u.key).filter(|k| k.layer == 0 && (r0..=r1).contains(&k.row)).collect();
+    assert!(shown.iter().any(|k| k.row * 256 >= 5600), "nothing beside the viewport: {shown:?}");
+    let lost: Vec<&TileKey> = shown.iter().filter(|k| now.tile(**k).is_none()).collect();
+    assert!(lost.is_empty(), "lost: {lost:?}");
+    let last = t.drain(Duration::from_millis(800)).unwrap_or(own).tiles.unwrap();
+    for k in shown.iter().filter(|k| last.tile(**k).is_some()) {
+        assert!(last.tile(*k).unwrap().gen > ahead.tile(*k).unwrap().gen, "{k:?} is still the helper's");
+    }
+}
+
+/// A picture changes its size and is drawn exactly again once that has settled: no tile of the window is
+/// missing meanwhile, and in the end all are new.
+#[test]
+fn a_settled_picture_size_leaves_no_gap_beside_the_viewport() {
+    let mut t = Tab::open(&page("", &format!("<div style='height:200px;overflow:hidden'><img id=i style='width:100px;height:100px' src='{}'></div>", super::scale_anim::picture())));
+    t.h.send(ToContent::Eval("i.style.width = '120px'".into()));
+    let gaps = |f: &Frame| -> usize {
+        let tiles = f.tiles.as_ref().unwrap();
+        let (c0, c1, r0, r1) = tiles.tree.layers[0].grid();
+        (r0..=r1).flat_map(|row| (c0..=c1).map(move |col| TileKey { layer: 0, col, row })).filter(|k| tiles.tile(*k).is_none()).count()
+    };
+    let (_, first) = t.frame(Duration::from_secs(5), |_| true).expect("the new size");
+    assert_eq!(gaps(&first), 0);
+    let before = first.tiles.as_ref().unwrap().updates.iter().filter(|u| u.key.layer == 0).map(|u| u.gen).max().unwrap();
+    let mut last = first;
+    while let Some((_, f)) = t.frame(Duration::from_millis(900), |_| true) {
+        assert_eq!(gaps(&f), 0);
+        last = f;
+    }
+    assert!(last.tiles.unwrap().updates.iter().filter(|u| u.key.layer == 0).all(|u| u.gen > before), "a tile of the quicker scaling is left");
 }
