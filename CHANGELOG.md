@@ -13,8 +13,8 @@ from the header of a page now scrolls, where before the page behind it moved or
 nothing did. Overscroll and pull to refresh follow the same rule.
 
 On Android, parts of a page that change while you scroll, such as adverts and
-embedded videos, blank out less often, not never. Each part keeps its last
-picture until the new one is ready.
+embedded videos, blank out less often when you drag the page. In a strong flick
+they still can. Each part keeps its last picture until the new one is ready.
 
 Text that appears with a transition no longer stays hidden. An element could
 keep the colour or the visibility that its container had half way through a
@@ -40,7 +40,7 @@ beacon.
 
 ### Changes to be aware of
 
-- Parts of a page can still blank out for a moment in a fast scroll on Android.
+- Parts of a page can still blank out for a moment in a strong flick on Android.
 - A page that runs a colour transition over thousands of elements needs more work
   for each frame: with 5,000, 8.9 ms instead of 7.6 in a page made to measure it.
 - An agent that reads a page can now receive text at `opacity: 0`, which a person

@@ -156,10 +156,11 @@ process failure affects the tabs it hosts. The start-up log and
 
 This release scrolls the menu or list that is on top under your finger or the
 wheel, and on Android the parts of a page that change while you scroll blank out
-less often. Text that appears with a transition no longer stays hidden, and
-thumbnails with a caption stay inside their frame. Agents that use the MCP server
-get table rows whole and can read text that a page has not revealed yet. See the
-[release notes](CHANGELOG.md#0287) for the full list and known limits.
+less often when you drag the page. In a strong flick they still can. Text that
+appears with a transition no longer stays hidden, and thumbnails with a caption
+stay inside their frame. Agents that use the MCP server get table rows whole and
+can read text that a page has not revealed yet. See the [release
+notes](CHANGELOG.md#0287) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
