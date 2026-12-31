@@ -169,6 +169,8 @@ struct ElementScrolls {
     document: rabbithole_dom::DocumentWeak,
     targets: Vec<NodeId>,
     seen: std::collections::HashSet<NodeId>,
+    /// Targets the user is scrolling: their `scrollend` comes when that ends.
+    going_on: Vec<NodeId>,
 }
 
 impl ElementScrolls {
@@ -185,7 +187,21 @@ impl ElementScrolls {
 }
 
 impl ScriptState {
+    /// A scroll of `node` that starts and ends here: `scroll` and `scrollend` are due.
     pub(crate) fn queue_element_scroll(&mut self, doc: &Document, node: NodeId) {
+        self.element_scrolls_of(doc, node).going_on.retain(|&n| n != node);
+    }
+
+    /// A step of a scroll of `node` by the user: only `scroll` is due.
+    pub(crate) fn queue_user_scroll(&mut self, doc: &Document, node: NodeId) {
+        let known = self.element_scrolls.as_ref().is_some_and(|s| s.document.is_for(doc) && s.contains(node));
+        let pending = self.element_scrolls_of(doc, node);
+        if !known {
+            pending.going_on.push(node);
+        }
+    }
+
+    fn element_scrolls_of(&mut self, doc: &Document, node: NodeId) -> &mut ElementScrolls {
         if self.element_scrolls.as_ref().is_some_and(|s| !s.document.is_for(doc)) {
             self.element_scrolls = None;
         }
@@ -193,11 +209,13 @@ impl ScriptState {
             document: doc.weak_identity(),
             targets: Vec::new(),
             seen: Default::default(),
+            going_on: Vec::new(),
         }));
         if self.scroll_event_pending {
             pending.push(Document::ROOT);
         }
         pending.push(node);
+        pending
     }
 
     /// Input can deliver a scroll immediately before the scheduled
@@ -207,6 +225,7 @@ impl ScriptState {
             if pending.contains(node) {
                 pending.targets.retain(|&n| n != node);
                 pending.seen.remove(&node);
+                pending.going_on.retain(|&n| n != node);
                 if pending.targets.is_empty() {
                     self.element_scrolls = None;
                 }
@@ -4106,6 +4125,8 @@ impl Engine {
                     } else if event == "scrollend" && viewport_end {
                         out.merge(self.dispatch_dom_event(page, target, event, plain_init(false)));
                     }
+                } else if event == "scrollend" && elements.as_ref().is_some_and(|s| s.going_on.contains(&target)) {
+                    // (Fired when the user's scroll settles.)
                 } else if target < page.doc.node_count() && page.doc.element(target).is_some() {
                     // A detached element can still have event listeners.
                     out.merge(self.dispatch_dom_event(page, target, event, EventInit::simple(false, false)));

@@ -231,3 +231,51 @@ fn the_browser_is_told_where_scrollers_can_be() {
         (0., 300., 100., 400.), // All the way it can stick.
     ]);
 }
+
+/// What a scroll by the user fires in the document of a frame, on its scrollers and on its viewport:
+/// `scroll` at the next tick, once for all the steps before it, and `scrollend` once when it is over.
+#[test]
+fn a_scroll_inside_a_frame_fires_its_events_there() {
+    let log = "<script>const log = [];
+        for (const t of ['scroll', 'scrollend']) document.addEventListener(t, e => log.push((e.target.id || 'doc') + ' ' + t + ' ' + (e.target.id ? e.target.scrollTop : scrollY)), true);</script>";
+    let inner = format!("<!doctype html><body style='margin:0'><div id=a style='width:200px;height:100px;overflow:auto'><div style='height:1000px'></div></div><div style='height:2000px'></div>{log}");
+    let (e, mut page) = load("<iframe id=f style='width:300px;height:300px;border:0;display:block'></iframe>");
+    let wait = |page: &mut Page, ms: u64| {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            e.tick(page);
+            e.update_rendering(page);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    for (nested, (x, y)) in [(false, (0., 0.)), (true, (0., 50.))] {
+        let html = if nested { format!("<!doctype html><body style='margin:0'><div style='height:50px'></div><iframe style='width:300px;height:250px;border:0;display:block' srcdoc=\"{}\"></iframe>", inner.replace('"', "&quot;")) } else { inner.clone() };
+        let doc = if nested { "f.contentDocument.querySelector('iframe').contentWindow" } else { "f.contentWindow" };
+        eval(&e, &mut page, &format!("f.srcdoc = {html:?}; 0"));
+        let ready = format!("{{ let w; try {{ w = {doc} }} catch (e) {{}} String(!!(w && w.eval && w.eval('typeof log') === 'object')) }}");
+        for _ in 0..200 {
+            if eval(&e, &mut page, &ready) == "true" { break; }
+            wait(&mut page, 10);
+        }
+        wait(&mut page, 50);
+        let read = format!("{doc}.eval('log.splice(0).join()')");
+        eval(&e, &mut page, &read);
+        for (at, name) in [((50. + x, 50. + y), "a"), ((50. + x, 150. + y), "doc")] {
+            e.hold_user_scroll(&mut page, true);
+            assert_eq!(e.user_scroll_step(&mut page, at, 0., 30., Touch), Moved(None), "{name}");
+            assert_eq!(e.user_scroll_step(&mut page, at, 0., 30., Touch), Moved(None), "{name}");
+            wait(&mut page, 30);
+            assert_eq!(eval(&e, &mut page, &read), format!("{name} scroll 60"), "nested: {nested}");
+            assert_eq!(e.user_scroll_step(&mut page, at, 0., 30., Touch), Moved(None), "{name}");
+            wait(&mut page, 30);
+            assert_eq!(eval(&e, &mut page, &read), format!("{name} scroll 90"), "nested: {nested}");
+            e.hold_user_scroll(&mut page, false);
+            wait(&mut page, 400);
+            assert_eq!(eval(&e, &mut page, &read), format!("{name} scrollend 90"), "nested: {nested}");
+            // A scroll by script starts and ends at once.
+            eval(&e, &mut page, &format!("{doc}.eval(\"{}.scrollTop = 0\"); 0", if name == "a" { "a" } else { "document.documentElement" }));
+            wait(&mut page, 30);
+            assert_eq!(eval(&e, &mut page, &read), format!("{name} scroll 0,{name} scrollend 0"), "nested: {nested}");
+        }
+    }
+}
