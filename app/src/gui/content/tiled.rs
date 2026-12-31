@@ -237,6 +237,8 @@ pub(super) struct TiledBase {
     quiet_at: Option<Instant>,
     /// Margin tiles are missing and no batch was started yet (the list changed lately).
     deferred: bool,
+    /// For the next update (see [`TiledBase::adopt`]).
+    adopted: Vec<TileUpdate>,
     /// Where the page changed lately (device rectangles cut to the window, and when): margin tiles
     /// in them wait until they have been quiet, the others do not.
     hot: Vec<((i64, i64, i64, i64), Instant)>,
@@ -266,7 +268,7 @@ pub(super) struct TiledBase {
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, list_paints_it: false, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), quiet_at: None, deferred: false, hot: Vec::new(), woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: Arc::new(AtomicU64::new(0)), totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, list_paints_it: false, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), quiet_at: None, deferred: false, adopted: Vec::new(), hot: Vec::new(), woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: Arc::new(AtomicU64::new(0)), totals: TileTotals::default() }
     }
 
     /// Ask `wake` to be called (from a pool thread) when a background batch is done.
@@ -312,6 +314,7 @@ impl TiledBase {
     /// what damage can tell).
     pub fn reset(&mut self) {
         self.tiles.clear();
+        self.adopted.clear();
         self.canvas_origin = None;
         self.index = None;
         self.snapshot = None;
@@ -400,6 +403,27 @@ impl TiledBase {
         self.tiles.values().filter(|t| matches!(t.content, Content::Pixels(_))).count() * TILE_BYTES
     }
 
+    pub fn holds(&self, key: (i32, i32)) -> bool {
+        self.tiles.contains_key(&key)
+    }
+
+    /// Tiles the window shows already, rastered elsewhere from the page as it was: the next update keeps
+    /// the ones it lacks until they are rastered here.
+    pub fn adopt(&mut self, tiles: Vec<TileUpdate>) {
+        self.adopted = tiles;
+    }
+
+    fn take_adopted(&mut self) {
+        for u in std::mem::take(&mut self.adopted) {
+            let content = match u.data {
+                TileData::Solid(p) => Content::Solid(p),
+                TileData::Pixels(TileBuf::Owned(a)) => Content::Pixels(a),
+                _ => continue,
+            };
+            self.tiles.entry((u.key.col, u.key.row)).or_insert(Tile { gen: u.gen, content, dirty: Some(WHOLE), patches: Vec::new() });
+        }
+    }
+
     /// Every tile is stale.
     fn all_stale(&mut self) {
         self.tiles.retain(|_, t| !matches!(t.content, Content::Dropped));
@@ -431,7 +455,9 @@ impl TiledBase {
         let col1 = (x0 + w as i32 - 1).div_euclid(ts);
         let row0 = y0.div_euclid(ts);
         let row1 = (y0 + h as i32 - 1).div_euclid(ts);
-        self.tiles.retain(|&(c, r), _| c >= col0 && c <= col1 && r >= row0 && r <= row1);
+        let within = |c: i32, r: i32| c >= col0 && c <= col1 && r >= row0 && r <= row1;
+        self.tiles.retain(|&(c, r), _| within(c, r));
+        self.adopted.retain(|u| within(u.key.col, u.key.row));
         // Damage: the tiles it touches are stale.
         let changed = match &input.damage {
             None => {
@@ -530,6 +556,7 @@ impl TiledBase {
                 }
             }
         }
+        self.take_adopted();
         // Rows of the canvas without pixels yet.
         let exposed: Vec<(u32, u32)> = match reuse {
             None => vec![(0, h)],
@@ -568,7 +595,7 @@ impl TiledBase {
                 let usable = match self.tiles.get(&key) {
                     None => !is_patch,
                     Some(t) if is_patch => t.dirty == Some((d.rect.x - tx, d.rect.y - ty, d.rect.x - tx + d.rect.w as i32, d.rect.y - ty + d.rect.h as i32)),
-                    Some(t) => matches!(t.content, Content::Dropped),
+                    Some(t) => matches!(t.content, Content::Dropped) || t.dirty == Some(WHOLE),
                 };
                 if !usable {
                     continue;
@@ -585,7 +612,8 @@ impl TiledBase {
                 if p.left > 0 || p.batch.pending() > 0 {
                     work.progressive += 1;
                 }
-                if is_patch { patch.insert(key, px); } else { full.insert(key, px); }
+                // (A tile asked for whole and adopted since is stale as a whole.)
+                if is_patch || self.tiles.get(&key).is_some_and(|t| t.dirty.is_some()) { patch.insert(key, px); } else { full.insert(key, px); }
             }
             if p.left > 0 {
                 self.batches.push(p);
@@ -624,7 +652,7 @@ impl TiledBase {
                     if visible || !background_ok {
                         jobs.push(TileJob { rect, priority: Priority::Visible });
                         tags.push((key, is_patch));
-                    } else if !self.in_flight.contains(&(key, is_patch)) {
+                    } else if !self.in_flight.contains(&(key, is_patch)) && !(rect.w == TILE_SIZE && rect.h == TILE_SIZE && self.in_flight.contains(&(key, false))) {
                         let ahead = input.scroll_dir == 0 || (input.scroll_dir > 0) == (ry0 >= input.view_rows.1);
                         let dist = if ry0 >= input.view_rows.1 { ry0 - input.view_rows.1 } else { input.view_rows.0 - ry1 };
                         later_all.push((ahead as u8 ^ 1, dist.max(0), TileJob { rect, priority: if ahead { Priority::Ahead } else { Priority::Behind } }, (key, is_patch)));
