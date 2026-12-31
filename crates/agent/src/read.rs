@@ -8,7 +8,7 @@ use rabbithole_engine::dom::{Document, NodeId};
 use rabbithole_engine::style::{Display, Length, Visibility};
 use rabbithole_engine::Page;
 
-use crate::ax::{clip_text, GeoMap};
+use crate::ax::{clip_text, GeoMap, MIN_OPACITY};
 use crate::refs::RefMap;
 use crate::table::{self, Slot};
 
@@ -42,16 +42,46 @@ fn is_junk(doc: &Document, n: NodeId) -> bool {
     !s.trim().is_empty() && NEGATIVE.iter().any(|k| s.contains(k)) && !POSITIVE.iter().any(|k| s.contains(k))
 }
 
+/// Around text that is [`crate::ax::UNSEEN`]. Noncharacters, dropped from
+/// page text, so no page can close the mark; `fence` turns them into words.
+pub const UNSEEN_FROM: char = '\u{FDD1}';
+pub const UNSEEN_TO: char = '\u{FDD2}';
+
+fn unseen(page: &Page, n: NodeId) -> bool {
+    page.styles.get(n).is_some_and(|s| s.opacity < MIN_OPACITY)
+}
+
+/// Is an ancestor at `opacity:0`? The element itself does not count.
+fn within_unseen(page: &Page, n: NodeId) -> bool {
+    page.doc.parent(n).is_some_and(|p| crate::ax::unseen(page, p))
+}
+
+/// Characters `offset..offset + max` of what `read` gives. A part that begins
+/// or ends inside unseen text has the mark on both sides too.
+pub fn part(md: &str, offset: usize, max: usize) -> String {
+    let inside = md.chars().take(offset).filter(|c| matches!(*c, UNSEEN_FROM | UNSEEN_TO)).last() == Some(UNSEEN_FROM);
+    let body: String = inside.then_some(UNSEEN_FROM).into_iter().chain(md.chars().skip(offset).take(max)).collect();
+    closed(body)
+}
+
+/// Close the mark if a cut left it open.
+fn closed(mut text: String) -> String {
+    if text.chars().rfind(|c| matches!(*c, UNSEEN_FROM | UNSEEN_TO)) == Some(UNSEEN_FROM) { text.push(UNSEEN_TO); }
+    text
+}
+
 fn subtree_visible(page: &Page, n: NodeId) -> bool {
+    present(page, n) && !unseen(page, n)
+}
+
+/// Displayed, seen or not.
+fn present(page: &Page, n: NodeId) -> bool {
     let doc = &page.doc;
     if doc.attr(n, "aria-hidden") == Some("true") {
         return false;
     }
     let Some(st) = page.styles.get(n) else { return false };
     if st.display == Display::None {
-        return false;
-    }
-    if st.opacity < 0.05 {
         return false;
     }
     true
@@ -62,7 +92,14 @@ fn style_visible(page: &Page, n: NodeId) -> bool {
 }
 
 fn visible(page: &Page, geo: &GeoMap, n: NodeId) -> bool {
-    if !style_visible(page, n) { return false; }
+    given(page, geo, n) && !unseen(page, n)
+}
+
+/// Is an element part of what `read` gives, either seen or, with a mark, only
+/// at `opacity:0`? Then it has to take up room.
+fn given(page: &Page, geo: &GeoMap, n: NodeId) -> bool {
+    if !present(page, n) || page.styles.get(n).is_none_or(|s| s.visibility == Visibility::Hidden) { return false; }
+    if unseen(page, n) && !geo.get(n).is_some_and(|g| g.rect.w >= 1.5 && g.rect.h >= 1.5) { return false; }
     match geo.get(n) {
         Some(g) => !((g.raw.w < 1.5 && g.raw.h < 1.5) || g.rect.right() <= 0.0 || g.rect.bottom() <= 0.0),
         None => true,
@@ -72,7 +109,7 @@ fn visible(page: &Page, geo: &GeoMap, n: NodeId) -> bool {
 fn body_visible(page: &Page) -> bool {
     let mut current = page.doc.body();
     while let Some(n) = current {
-        if page.doc.element(n).is_some() && !subtree_visible(page, n) { return false; }
+        if page.doc.element(n).is_some() && !present(page, n) { return false; }
         current = page.doc.parent(n);
     }
     // visibility:hidden is overridable on descendants. Nor does a body with
@@ -110,15 +147,27 @@ struct Content {
     root: NodeId,
     order: Vec<NodeId>,
     stats: HashMap<NodeId, TextStats>,
+    /// Something was left out for being at `opacity:0`.
+    unseen: bool,
 }
 
 impl Content {
+    /// What can be seen decides which part is the main one, unless most of
+    /// the text is not visible yet.
     fn of(page: &Page) -> Self {
-        let doc = &page.doc;
         let geo = GeoMap::build(page);
+        let seen = Self::counting(page, &geo, false);
+        if !seen.unseen { return seen; }
+        let all = Self::counting(page, &geo, true);
+        if all.get(all.root).chars > seen.get(seen.root).chars.saturating_mul(2) { all } else { seen }
+    }
+
+    fn counting(page: &Page, geo: &GeoMap, with_unseen: bool) -> Self {
+        let doc = &page.doc;
         let root = doc.body().unwrap_or(Document::ROOT);
-        let mut content = Self { root, order: Vec::new(), stats: HashMap::new() };
+        let mut content = Self { root, order: Vec::new(), stats: HashMap::new(), unseen: false };
         if !body_visible(page) { return content; }
+        if !with_unseen && crate::ax::unseen(page, root) { content.unseen = true; return content; }
         let mut stack = vec![(root, false)];
         while let Some((n, visited)) = stack.pop() {
             if let Some(text) = doc.text(n) {
@@ -134,7 +183,8 @@ impl Content {
                 content.stats.insert(n, stats);
                 continue;
             }
-            if n != root && (omitted_block(doc, n) || !visible(page, &geo, n)) { continue; }
+            if n != root && (omitted_block(doc, n) || !given(page, geo, n)) { continue; }
+            if n != root && !with_unseen && unseen(page, n) { content.unseen = true; continue; }
             if !visited {
                 if doc.element(n).is_some() { content.order.push(n); }
                 stack.push((n, true));
@@ -261,6 +311,9 @@ fn select_main(page: &Page, content: &Content) -> Option<NodeId> {
     Some(n)
 }
 
+/// Elements that are part of a line.
+const INLINE: &[&str] = &["a", "strong", "b", "em", "i", "code", "span", "small", "time", "abbr", "mark", "label", "cite", "q", "sup", "sub", "br"];
+
 struct Md<'a> {
     page: &'a Page,
     geo: &'a GeoMap,
@@ -269,6 +322,8 @@ struct Md<'a> {
     links: bool,
     cites: bool,
     omit_root_text: Option<NodeId>,
+    /// Inside text already marked as unseen.
+    unseen: bool,
     out: String,
 }
 
@@ -279,7 +334,7 @@ const SOFT: char = '\u{FDD0}';
 const SOFT_STR: &str = "\u{FDD0}";
 
 fn esc_md(s: &str) -> String {
-    s.replace(['⟦', '⟧'], "|").replace(SOFT, "")
+    s.replace(['⟦', '⟧'], "|").replace([SOFT, UNSEEN_FROM, UNSEEN_TO], "")
 }
 
 /// One text node of prose: each run of whitespace is one space, and the edges
@@ -403,10 +458,56 @@ fn clean_blocks(input: &str) -> String {
             lines.push(format!("{}{}", &line[..indent], clean_inline(&line[indent..])));
         }
     }
-    lines.join("\n").trim().to_string()
+    let mut text = lines.join("\n").trim().to_string();
+    // One mark around neighbours.
+    let mut from = 0;
+    while let Some(at) = text[from..].find(UNSEEN_TO).map(|at| from + at) {
+        let rest = &text[at + UNSEEN_TO.len_utf8()..];
+        let gap = rest.len() - rest.trim_start().len();
+        if rest[gap..].starts_with(UNSEEN_FROM) {
+            let next = at + UNSEEN_TO.len_utf8() + gap;
+            text.replace_range(next..next + UNSEEN_FROM.len_utf8(), "");
+            text.replace_range(at..at + UNSEEN_TO.len_utf8(), "");
+            from = at;
+        } else { from = at + UNSEEN_TO.len_utf8(); }
+    }
+    text
+}
+
+/// Is there more than marks and spaces?
+fn some_text(s: &str) -> bool {
+    s.chars().any(|c| !c.is_whitespace() && !matches!(c, SOFT | UNSEEN_FROM | UNSEEN_TO))
 }
 
 impl Md<'_> {
+    /// Is a child given and, if so, does its mark begin here?
+    fn child(&self, n: NodeId) -> Option<bool> {
+        given(self.page, self.geo, n).then(|| !self.unseen && unseen(self.page, n))
+    }
+
+    /// Add to a line, with the mark if it begins here.
+    fn marked(&mut self, mark: bool, s: &mut String, add: impl FnOnce(&mut Self, &mut String)) {
+        if !mark { return add(self, s); }
+        let mut inner = String::new();
+        self.unseen = true;
+        add(self, &mut inner);
+        self.unseen = false;
+        if some_text(&inner) { s.extend([SOFT, UNSEEN_FROM, ' ']); s.push_str(&inner); s.extend([' ', UNSEEN_TO, SOFT]); }
+    }
+
+    /// Add blocks, with the mark on lines of its own if it begins here.
+    fn marked_blocks(&mut self, mark: bool, add: impl FnOnce(&mut Self)) {
+        if !mark { return add(self); }
+        let before = std::mem::take(&mut self.out);
+        self.unseen = true;
+        add(self);
+        self.unseen = false;
+        let inner = std::mem::replace(&mut self.out, before);
+        if !some_text(&inner) { return; }
+        if !self.out.is_empty() && !self.out.ends_with('\n') { self.block_sep(); }
+        self.out.push_str(&format!("{UNSEEN_FROM}\n{}\n{UNSEEN_TO}\n", inner.trim_matches('\n').trim_end()));
+    }
+
     fn block_sep(&mut self) {
         let t = self.out.trim_end_matches([' ', SOFT]);
         let len = t.len();
@@ -436,10 +537,9 @@ impl Md<'_> {
             }
             let Some(el) = doc.element(c) else { continue };
             if let Some(state) = self.toggle(c) { s.push(SOFT); s.push_str(&state); s.push(SOFT); continue; }
-            if !visible(self.page, self.geo, c) || matches!(el.tag.as_str(), "script" | "style" | "noscript" | "template" | "button" | "svg") {
-                continue;
-            }
-            self.inline_one(c, s);
+            if matches!(el.tag.as_str(), "script" | "style" | "noscript" | "template" | "button" | "svg") { continue; }
+            let Some(mark) = self.child(c) else { continue };
+            self.marked(mark, s, |md, s| md.inline_one(c, s));
         }
     }
 
@@ -537,7 +637,10 @@ impl Md<'_> {
             let Some(el) = doc.element(c) else { continue };
             let tag = el.tag.clone();
             if let Some(state) = self.toggle(c) { self.out.push(SOFT); self.out.push_str(&state); self.out.push(SOFT); continue; }
-            if omitted_block(doc, c) || !visible(self.page, self.geo, c) {
+            if omitted_block(doc, c) { continue; }
+            let Some(mark) = self.child(c) else { continue };
+            if mark && !INLINE.contains(&tag.as_str()) {
+                self.marked_blocks(true, |md| md.blocks(n, vec![c], list_depth));
                 continue;
             }
             match tag.as_str() {
@@ -592,25 +695,7 @@ impl Md<'_> {
                         let t = self.inline(caption);
                         if !t.is_empty() { self.out.push_str(&t); self.block_sep(); }
                     }
-                    for (i, (_, slots)) in table::rows(doc, c).into_iter().enumerate() {
-                        let cells: Vec<String> = slots.into_iter().map(|slot| match slot {
-                            Slot::Cell(x) => clip_text(&self.inline(x).replace('|', "/"), 240),
-                            // Its text only: a second ref would be a second link.
-                            Slot::Above(x) => {
-                                let text = crate::ax::content_text(self.page, x);
-                                if text.is_empty() { text } else { format!("{} {}", table::ABOVE, esc_md(&clip_text(&text, 60).replace('|', "/"))) }
-                            }
-                            Slot::Left => table::LEFT.to_string(),
-                            Slot::Empty => String::new(),
-                        }).collect();
-                        if cells.is_empty() {
-                            continue;
-                        }
-                        self.out.push_str(&format!("| {} |\n", cells.join(" | ")));
-                        if i == 0 {
-                            self.out.push_str(&format!("|{}\n", " --- |".repeat(cells.len())));
-                        }
-                    }
+                    self.rows(c, table::rows(doc, c));
                     self.block_sep();
                 }
                 "hr" => {
@@ -633,13 +718,13 @@ impl Md<'_> {
                         self.block_sep();
                     }
                 }
-                "a" | "strong" | "b" | "em" | "i" | "code" | "span" | "small" | "time" | "abbr" | "mark" | "label" | "cite" | "q" | "sup" | "sub" | "br" => {
+                inline if INLINE.contains(&inline) => {
                     // Into the text already there: whether a boundary is
                     // needed can depend on it.
                     let mut line = std::mem::take(&mut self.out);
                     let line_start = line.is_empty() || line.ends_with('\n');
                     let from = line.len();
-                    self.inline_one(c, &mut line);
+                    self.marked(mark, &mut line, |md, line| md.inline_one(c, line));
                     if self.links && line_start && line[from..].starts_with(' ') { line.remove(from); }
                     self.out = line;
                 }
@@ -658,6 +743,41 @@ impl Md<'_> {
         }
     }
 
+    /// Rows of a table, the first as its heading.
+    fn rows(&mut self, table: NodeId, rows: Vec<(NodeId, Vec<Slot>)>) {
+        let page = self.page;
+        let doc = &page.doc;
+        let mut first = true;
+        for (row, slots) in rows {
+            if !crate::ax::displayed(page, row) { continue; }
+            // A row or a cell nobody sees was given like any other.
+            let dim = std::iter::successors(Some(row), |&n| doc.parent(n)).take_while(|&n| n != table).any(|n| unseen(page, n));
+            let mut cells: Vec<String> = Vec::new();
+            for slot in slots {
+                cells.push(match slot {
+                    Slot::Cell(x) if !crate::ax::displayed(page, x) => continue,
+                    Slot::Cell(x) if page.styles.get(x).is_some_and(|s| s.visibility != Visibility::Visible) => String::new(),
+                    Slot::Cell(x) => {
+                        let mark = !self.unseen && (dim || unseen(page, x));
+                        let mut text = String::new();
+                        self.marked(mark, &mut text, |md, text| md.inline_into(x, text));
+                        closed(clip_text(&clean_inline(&text).replace('|', "/"), 240))
+                    }
+                    // Its text only: a second ref would be a second link.
+                    Slot::Above(x) => {
+                        let text = table::cell_text(page, x);
+                        if text.is_empty() { text } else { format!("{} {}", table::ABOVE, esc_md(&clip_text(&text, 60).replace('|', "/"))) }
+                    }
+                    Slot::Left => table::LEFT.to_string(),
+                    Slot::Empty => String::new(),
+                });
+            }
+            if cells.is_empty() { continue; }
+            self.out.push_str(&format!("| {} |\n", cells.join(" | ")));
+            if std::mem::take(&mut first) { self.out.push_str(&format!("|{}\n", " --- |".repeat(cells.len()))); }
+        }
+    }
+
     /// A list and the lists in its items, at any depth.
     fn block_list(&mut self, list: NodeId, depth: usize) {
         let doc = &self.page.doc;
@@ -666,36 +786,42 @@ impl Md<'_> {
         let mut i = number(list, "start").filter(|_| ordered).unwrap_or(1).saturating_sub(1);
         let nested = |n: NodeId| matches!(doc.tag(n), Some("ul" | "ol"));
         for li in doc.child_elements(list).collect::<Vec<_>>() {
-            if !visible(self.page, self.geo, li) {
-                continue;
-            }
+            let Some(mark) = self.child(li) else { continue };
             // Old markup puts the inner list between the items.
-            if nested(li) { self.block_list(li, depth + 1); continue; }
+            if nested(li) { self.marked_blocks(mark, |md| md.block_list(li, depth + 1)); continue; }
             i = number(li, "value").filter(|_| ordered).unwrap_or(i.saturating_add(1));
             let marker = if ordered { format!("{i}.") } else { "-".to_string() };
-            let indent = "  ".repeat(depth);
-            if !self.has_block_child(li) {
-                let t = self.inline(li);
-                if !t.is_empty() {
-                    self.out.push_str(&format!("{indent}{marker} {t}\n"));
-                }
-                continue;
+            self.marked_blocks(mark, |md| md.list_item(li, &marker, depth));
+        }
+    }
+
+    fn list_item(&mut self, li: NodeId, marker: &str, depth: usize) {
+        let doc = &self.page.doc;
+        let nested = |n: NodeId| matches!(doc.tag(n), Some("ul" | "ol"));
+        let indent = "  ".repeat(depth);
+        if !self.has_block_child(li) {
+            let t = self.inline(li);
+            if !t.is_empty() {
+                self.out.push_str(&format!("{indent}{marker} {t}\n"));
             }
-            // Inline part first, nested lists after.
-            let mut head = String::new();
-            for c in doc.flat_children(li) {
-                if nested(c) { continue; }
-                if let Some(t) = doc.text(c) {
-                    head.push_str(&esc_md(t));
-                } else if doc.element(c).is_some() && visible(self.page, self.geo, c) {
-                    self.inline_one(c, &mut head);
-                }
+            return;
+        }
+        // Inline part first, nested lists after.
+        let mut head = String::new();
+        for c in doc.flat_children(li) {
+            if nested(c) { continue; }
+            if let Some(t) = doc.text(c) {
+                head.push_str(&esc_md(t));
+            } else if doc.element(c).is_some() {
+                let Some(mark) = self.child(c) else { continue };
+                self.marked(mark, &mut head, |md, head| md.inline_one(c, head));
             }
-            let head = clean_inline(&head);
-            self.out.push_str(&format!("{indent}{marker} {head}\n"));
-            for c in doc.child_elements(li).filter(|&c| nested(c)).collect::<Vec<_>>() {
-                if visible(self.page, self.geo, c) { self.block_list(c, depth + 1); }
-            }
+        }
+        let head = clean_inline(&head);
+        self.out.push_str(&format!("{indent}{marker} {head}\n"));
+        for c in doc.child_elements(li).filter(|&c| nested(c)).collect::<Vec<_>>() {
+            let Some(mark) = self.child(c) else { continue };
+            self.marked_blocks(mark, |md| md.block_list(c, depth + 1));
         }
     }
 
@@ -778,18 +904,39 @@ pub fn read_subtree(page: &Page, refs: &mut RefMap, frame: usize, root: NodeId) 
 
 pub fn read_subtree_with_options(page: &Page, refs: &mut RefMap, frame: usize, root: NodeId, links: bool, cites: bool) -> String {
     let geo = GeoMap::build(page);
-    let mut md = Md { page, geo: &geo, refs, frame, links, cites, omit_root_text: None, out: String::new() };
+    let above = within_unseen(page, root);
+    let mut md = Md { page, geo: &geo, refs, frame, links, cites, omit_root_text: None, unseen: above, out: String::new() };
     if page.doc.is_element(root, "a") && md.omit_citation(root) { return String::new(); }
+    md.subtree(root);
+    let text = clean_blocks(&md.out);
+    if above && some_text(&text) { format!("{UNSEEN_FROM}\n{text}\n{UNSEEN_TO}") } else { text }
+}
+
+impl Md<'_> {
+fn subtree(&mut self, root: NodeId) {
+    let md = self;
+    let page = md.page;
+    let mark = !md.unseen && unseen(page, root);
+    // A table of data, or some of its rows with the row of headings.
+    if let Some(table) = page.doc.ancestor_or_self(root, |n| page.doc.is_element(n, "table")).filter(|_| matches!(page.doc.tag(root), Some("table" | "thead" | "tbody" | "tfoot" | "tr"))) {
+        if let Some(mut rows) = table::of_data(page, table) {
+            let mut first = true;
+            rows.retain(|(row, _)| std::mem::take(&mut first) || *row == root || page.doc.is_ancestor(root, *row));
+            return md.marked_blocks(mark, |md| md.rows(table, rows));
+        }
+    }
     if let Some(level) = heading_level(&page.doc, root) {
         // A heading stands for its section: alone it says nothing its ref did
         // not say already.
-        let title = md.inline(root);
-        md.out.push_str(&format!("{} {title}\n\n", "#".repeat(level.into())));
+        md.marked_blocks(mark, |md| {
+            let title = md.inline(root);
+            md.out.push_str(&format!("{} {title}\n\n", "#".repeat(level.into())));
+        });
         md.blocks(root, section(&page.doc, root, level), 0);
-        return clean_blocks(&md.out);
+        return;
     }
-    md.block(root, 0);
-    clean_blocks(&md.out)
+    md.marked_blocks(mark, |md| md.block(root, 0));
+}
 }
 
 fn heading_level(doc: &Document, n: NodeId) -> Option<u8> {
@@ -893,9 +1040,9 @@ pub fn read_with_options(page: &Page, refs: &mut RefMap, frame: usize, links: bo
     let geo = GeoMap::build(page);
     let doc = &page.doc;
     let root = main_content(page).or_else(|| doc.body()).unwrap_or(Document::ROOT);
-    let omit_root_text = if doc.element(root).is_some() && !style_visible(page, root) { Some(root) } else { None };
-    let mut md = Md { page, geo: &geo, refs, frame, links, cites, omit_root_text, out: String::new() };
-    md.block(root, 0);
+    let omit_root_text = if doc.element(root).is_some() && page.styles.get(root).is_none_or(|s| s.visibility == Visibility::Hidden) { Some(root) } else { None };
+    let mut md = Md { page, geo: &geo, refs, frame, links, cites, omit_root_text, unseen: false, out: String::new() };
+    md.marked_blocks(crate::ax::unseen(page, root), |md| md.block(root, 0));
     let body = clean_blocks(&md.out);
     let mut out = String::new();
     let title = page.title.trim();

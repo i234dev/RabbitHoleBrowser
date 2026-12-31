@@ -143,6 +143,19 @@ pub enum Kind {
     Break,
 }
 
+/// Why something is not shown when only `opacity:0` hides it and it takes up
+/// room: a page that reveals its parts while one scrolls, or a slide that is
+/// not the current one. It is given, always with this mark: text nobody sees
+/// is also a way to give an agent orders.
+pub const UNSEEN: &str = "not visible yet";
+/// Below it an element is not seen.
+pub const MIN_OPACITY: f32 = 0.05;
+
+/// Is the element, or one it is in, at `opacity:0`?
+pub fn unseen(page: &Page, n: NodeId) -> bool {
+    std::iter::successors(Some(n), |&n| page.doc.parent(n)).any(|n| page.styles.get(n).is_some_and(|s| s.opacity < MIN_OPACITY))
+}
+
 /// One column of a table row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cell {
@@ -249,6 +262,8 @@ pub struct FrameView<'a> {
 pub struct BuildOptions {
     /// Keep hidden content (marked) instead of dropping it.
     pub include_hidden: bool,
+    /// Keep what is [`UNSEEN`] (marked).
+    pub unseen: bool,
     /// Nodes known to be invalid (failed constraint validation).
     pub invalid: Vec<(usize, NodeId)>,
     /// Overlays of frame 0 (shown as dialogs).
@@ -262,6 +277,8 @@ pub struct BuildOptions {
 pub struct BuildStats {
     pub hidden_text_chars: usize,
     pub hidden_items: usize,
+    /// Texts, controls and headings that are [`UNSEEN`], kept or not.
+    pub unseen: usize,
 }
 
 struct Builder<'a> {
@@ -498,41 +515,52 @@ fn content_text_into(page: &Page, n: NodeId, out: &mut String, depth: usize) {
         if !crate::ax::displayed(page, c) || el.attr("aria-hidden") == Some("true") {
             continue;
         }
-        if let Some(l) = el.attr("aria-label").filter(|l| !l.trim().is_empty()) {
-            out.push(' ');
-            out.push_str(l);
-            out.push(' ');
-            continue;
+        let seen = page.styles.get(c).is_none_or(|s| s.opacity >= MIN_OPACITY);
+        let mut inner = String::new();
+        content_text_child(page, c, if seen { &mut *out } else { &mut inner }, depth);
+        // Part of the name, but not silently.
+        let inner = collapse_ws(&inner);
+        if !inner.is_empty() { out.push_str(&format!(" ({UNSEEN}: {inner}) ")); }
+    }
+}
+
+fn content_text_child(page: &Page, c: NodeId, out: &mut String, depth: usize) {
+    let doc = &page.doc;
+    let Some(el) = doc.element(c) else { return };
+    if let Some(l) = el.attr("aria-label").filter(|l| !l.trim().is_empty()) {
+        out.push(' ');
+        out.push_str(l);
+        out.push(' ');
+        return;
+    }
+    match el.tag.as_str() {
+        "img" | "area" => {
+            if let Some(a) = el.attr("alt").or_else(|| el.attr("title")) {
+                out.push(' ');
+                out.push_str(a);
+                out.push(' ');
+            }
         }
-        match el.tag.as_str() {
-            "img" | "area" => {
-                if let Some(a) = el.attr("alt").or_else(|| el.attr("title")) {
-                    out.push(' ');
-                    out.push_str(a);
-                    out.push(' ');
-                }
+        "input" => {
+            // Embedded controls contribute their value only when it is
+            // what the user sees (text fields, buttons).
+            let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+            if !matches!(ty.as_str(), "checkbox" | "radio" | "hidden" | "file" | "image" | "password") {
+                let v = doc.control_value(c).unwrap_or("");
+                out.push(' ');
+                out.push_str(v);
+                out.push(' ');
             }
-            "input" => {
-                // Embedded controls contribute their value only when it is
-                // what the user sees (text fields, buttons).
-                let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
-                if !matches!(ty.as_str(), "checkbox" | "radio" | "hidden" | "file" | "image" | "password") {
-                    let v = doc.control_value(c).unwrap_or("");
-                    out.push(' ');
-                    out.push_str(v);
-                    out.push(' ');
-                }
+        }
+        "br" => out.push(' '),
+        _ => {
+            let block = page.styles.get(c).map(|s| is_block(s.display)).unwrap_or(false);
+            if block {
+                out.push(' ');
             }
-            "br" => out.push(' '),
-            _ => {
-                let block = page.styles.get(c).map(|s| is_block(s.display)).unwrap_or(false);
-                if block {
-                    out.push(' ');
-                }
-                content_text_into(page, c, out, depth + 1);
-                if block {
-                    out.push(' ');
-                }
+            content_text_into(page, c, out, depth + 1);
+            if block {
+                out.push(' ');
             }
         }
     }
@@ -903,11 +931,21 @@ impl<'a> Builder<'a> {
 
     /// Why an element's own painting is invisible, if it is.
     fn hidden_reason(&self, frame: usize, n: NodeId, style: &ComputedStyle, ctx: &Ctx, text: bool) -> Option<&'static str> {
+        let why = self.unpainted_reason(frame, n, style, ctx, text);
+        if ctx.opacity * style.opacity >= MIN_OPACITY || why == Some("visibility:hidden") { return why; }
+        let room = why.is_none() && self.geo(frame, n).is_some_and(|g| g.rect.w >= 1.5 && g.rect.h >= 1.5);
+        Some(if room { UNSEEN } else { "opacity:0" })
+    }
+
+    /// Count something hidden: is it left out?
+    fn left_out(&mut self, hidden: Option<&'static str>) -> bool {
+        self.stats.unseen += usize::from(hidden == Some(UNSEEN));
+        hidden.is_some() && !self.opts.include_hidden && !(self.opts.unseen && hidden == Some(UNSEEN))
+    }
+
+    fn unpainted_reason(&self, frame: usize, n: NodeId, style: &ComputedStyle, ctx: &Ctx, text: bool) -> Option<&'static str> {
         if style.visibility == Visibility::Hidden {
             return Some("visibility:hidden");
-        }
-        if ctx.opacity * style.opacity < 0.05 {
-            return Some("opacity:0");
         }
         let page = self.frames[frame].page;
         match self.geo(frame, n) {
@@ -976,12 +1014,11 @@ impl<'a> Builder<'a> {
         let page = self.frames[frame].page;
         let Some(style) = page.styles.get(parent) else { return };
         let hidden = self.hidden_reason(frame, parent, style, &ctx, true);
-        if hidden.is_some() {
+        let out_of_it = self.left_out(hidden);
+        if out_of_it || hidden.is_some() && self.opts.include_hidden {
             self.stats.hidden_text_chars += text.len();
-            if !self.opts.include_hidden {
-                return;
-            }
         }
+        if out_of_it { return; }
         // Join with the previous text item when nothing separates them.
         if let Some(last) = out.last_mut() {
             if last.kind == Kind::Text && last.hidden == hidden {
@@ -1105,12 +1142,11 @@ impl<'a> Builder<'a> {
             Kind::Control => {
                 let hidden = self.hidden_reason(frame, n, &style, &ctx, false)
                     .filter(|why| *why != "clipped" || !scrolls_to(page, n));
-                if hidden.is_some() {
+                let out_of_it = self.left_out(hidden);
+                if out_of_it || hidden.is_some() && self.opts.include_hidden {
                     self.stats.hidden_items += 1;
-                    if !self.opts.include_hidden {
-                        return;
-                    }
                 }
+                if out_of_it { return; }
                 a.hidden = hidden;
                 let name = accessible_name(page, n, &role);
                 a.name = if self.search { name } else { clip_text(&name, 100) };
@@ -1182,10 +1218,12 @@ impl<'a> Builder<'a> {
                     .or_else(|| tag.strip_prefix('h').and_then(|l| l.parse().ok()))
                     .unwrap_or(2u8);
                 a.level = level;
-                if self.hidden_reason(frame, n, &style, &ctx, true).is_some() && !self.opts.include_hidden {
+                let hidden = self.hidden_reason(frame, n, &style, &ctx, true);
+                if self.left_out(hidden) {
                     self.stats.hidden_items += 1;
                     return;
                 }
+                a.hidden = hidden.filter(|&why| why == UNSEEN);
                 a.name = clip_text(&accessible_name(page, n, "heading"), 160);
                 // Controls inside the heading (a title link) are kept.
                 let mut inner = Vec::new();
@@ -1208,9 +1246,7 @@ impl<'a> Builder<'a> {
                 }
                 if !name.is_empty() && (tag == "img" || tag == "svg") {
                     let hidden = self.hidden_reason(frame, n, &style, &ctx, false);
-                    if hidden.is_some() && !self.opts.include_hidden {
-                        return;
-                    }
+                    if self.left_out(hidden) { return; }
                     a.hidden = hidden;
                     a.name = clip_text(&name, 100);
                     out.push(a);

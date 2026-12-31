@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::Rect;
 
-use crate::ax::{clip_text, esc, Ax, Cell, Kind};
+use crate::ax::{clip_text, esc, Ax, Cell, Kind, UNSEEN};
 use crate::refs::RefMap;
 
 /// Rough token estimate (characters / 4).
@@ -130,7 +130,7 @@ pub fn leaf_text(a: &Ax, text_max: usize, urls: bool) -> String {
         }
     }
     if let Some(h) = a.hidden {
-        s.push_str(&format!(" (hidden: {h})"));
+        s.push_str(&if h == UNSEEN { format!(" ({UNSEEN})") } else { format!(" (hidden: {h})") });
     }
     s
 }

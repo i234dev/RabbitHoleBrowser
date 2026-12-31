@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use rabbithole_engine::dom::{Document, NodeId};
+use rabbithole_engine::style::Visibility;
+use rabbithole_engine::Page;
 
 /// Columns of one row looked at: attributes can ask for any number.
 const MAX_COLUMNS: usize = 200;
@@ -63,4 +65,27 @@ pub fn rows(doc: &Document, root: NodeId) -> Vec<(NodeId, Vec<Slot>)> {
         out.push((row, slots));
     }
     out
+}
+
+/// Characters of a cell up to which a table can be one of data.
+pub const CELL_CHARS: usize = 240;
+
+/// The rows of a table that holds data. One that lays the page out (another
+/// table inside, one column, long texts in its cells) is `None`.
+pub fn of_data(page: &Page, table: NodeId) -> Option<Vec<(NodeId, Vec<Slot>)>> {
+    let doc = &page.doc;
+    if matches!(doc.attr(table, "role"), Some("presentation" | "none")) || doc.descendants(table).skip(1).any(|n| doc.is_element(n, "table")) { return None; }
+    let rows = rows(doc, table);
+    let wide = rows.iter().filter(|(_, slots)| slots.len() > 1).count();
+    let long = |slot: &Slot| matches!(*slot, Slot::Cell(cell) if doc.text_content(cell).split_whitespace().map(|w| w.chars().count() + 1).sum::<usize>() > CELL_CHARS + 1);
+    (wide > 1 && !rows.iter().flat_map(|(_, slots)| slots).any(long)).then_some(rows)
+}
+
+/// The text of a cell, with the mark of what nobody sees.
+pub fn cell_text(page: &Page, cell: NodeId) -> String {
+    if page.styles.get(cell).is_none_or(|s| s.visibility != Visibility::Visible) { return String::new(); }
+    let text = crate::ax::content_text(page, cell);
+    let unseen = std::iter::successors(Some(cell), |&n| page.doc.parent(n)).take_while(|&n| !page.doc.is_element(n, "table"))
+        .any(|n| page.styles.get(n).is_some_and(|s| s.opacity < crate::ax::MIN_OPACITY));
+    if unseen && !text.is_empty() { format!("({}) {text}", crate::ax::UNSEEN) } else { text }
 }

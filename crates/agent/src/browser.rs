@@ -244,12 +244,25 @@ fn requester(page: &Page) -> Url {
 
 /// Fence marking page-derived content (prompt-injection safety).
 pub fn fence(body: &str) -> String {
+    fenced(body, false)
+}
+
+/// The same, with the marks `read` puts around text that is not visible yet.
+/// Only there: page text of the other tools could hold their characters.
+pub(crate) fn fence_read(body: &str) -> String {
+    fenced(body, true)
+}
+
+fn fenced(body: &str, marks: bool) -> String {
     let mut buf = [0u8; 4];
     if rabbithole_engine::scripting::fill_random(&mut buf).is_err() {
         return "Page content withheld because secure randomness is unavailable.".into();
     }
     let nonce: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-    let clean = body.replace(['⟦', '⟧'], "|");
+    let mut clean = body.replace(['⟦', '⟧'], "|");
+    for (mark, slash) in [(crate::read::UNSEEN_FROM, ""), (crate::read::UNSEEN_TO, "/")] {
+        if clean.contains(mark) { clean = clean.replace(mark, &if marks { format!("⟦{slash}{}⟧", ax::UNSEEN) } else { String::new() }); }
+    }
     format!("⟦page {nonce}⟧\n{clean}\n⟦/page {nonce}⟧")
 }
 
@@ -706,14 +719,20 @@ impl Agent {
 
     /// Build the semantic tree of a tab.
     pub fn tree(&mut self, ti: usize, include_hidden: bool) -> (Ax, BuildStats, Vec<Overlay>) {
-        self.tree_mode(ti, include_hidden, false)
+        self.tree_mode(ti, include_hidden, false, false)
     }
 
-    pub(crate) fn search_tree(&mut self, ti: usize) -> (Ax, BuildStats, Vec<Overlay>) {
-        self.tree_mode(ti, false, true)
+    /// With what is [`ax::UNSEEN`], marked. Replies to actions do without
+    /// it: they tell what a person would see change.
+    pub(crate) fn whole_tree(&mut self, ti: usize, include_hidden: bool) -> (Ax, BuildStats, Vec<Overlay>) {
+        self.tree_mode(ti, include_hidden, true, false)
     }
 
-    fn tree_mode(&mut self, ti: usize, include_hidden: bool, search: bool) -> (Ax, BuildStats, Vec<Overlay>) {
+    pub(crate) fn search_tree(&mut self, ti: usize, unseen: bool) -> (Ax, BuildStats, Vec<Overlay>) {
+        self.tree_mode(ti, false, unseen, true)
+    }
+
+    fn tree_mode(&mut self, ti: usize, include_hidden: bool, unseen: bool, search: bool) -> (Ax, BuildStats, Vec<Overlay>) {
         self.load_frames(ti);
         let tab = &mut self.tabs[ti];
         let page = &tab.frames[0];
@@ -724,7 +743,7 @@ impl Agent {
         } else {
             crate::read::main_content(page).filter(|&m| Some(m) != page.doc.body())
         };
-        let opts = BuildOptions { include_hidden, invalid: tab.invalid.clone(), overlays: overlays.iter().map(|o| o.node).collect(), main };
+        let opts = BuildOptions { include_hidden, unseen, invalid: tab.invalid.clone(), overlays: overlays.iter().map(|o| o.node).collect(), main };
         let views = Self::frame_views(&tab.frames);
         let (root, stats) = if search { ax::build_for_search(&views, &mut tab.refs, &opts) } else { ax::build(&views, &mut tab.refs, &opts) };
         (root, stats, overlays)
@@ -779,7 +798,7 @@ impl Agent {
 
     /// Render a snapshot of the active tab.
     pub fn snapshot_text(&mut self, ti: usize, max_tokens: usize, focus: Option<&str>, include_hidden: bool, urls: bool) -> Result<String, String> {
-        let (root, stats, overlays) = self.tree(ti, include_hidden);
+        let (root, stats, overlays) = self.whole_tree(ti, include_hidden);
         let page = &self.tabs[ti].frames[0];
         let viewport = rabbithole_engine::gfx::Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
         let notes: HashMap<NodeId, String> = overlays.iter().map(|o| (o.node, o.note())).collect();
@@ -846,8 +865,10 @@ impl Agent {
     /// The short page summary (default output of `open` and of actions
     /// that navigate): landmarks, heading outline, forms, overlays, counts.
     pub fn summary_text(&mut self, ti: usize) -> Result<String, String> {
-        let (root, _, overlays) = self.tree(ti, false);
-        Ok(self.page_overview_text(ti, &root, &overlays, true, None))
+        let (root, stats, overlays) = self.tree(ti, false);
+        let mut text = self.page_overview_text(ti, &root, &overlays, true, None);
+        if stats.unseen > 0 { text.push_str(&format!("\n{} items are not visible yet (opacity:0): read, find and snapshot give them, marked.", stats.unseen)); }
+        Ok(text)
     }
 
     /// Search during navigation keeps the page header and covering-layer
