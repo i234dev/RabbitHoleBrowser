@@ -878,6 +878,7 @@ impl ScriptHost {
             service_worker: service_context,
             live_freed: Default::default(),
             doc_parsers: HashMap::default(),
+            head_writes_before: None,
             throw_on_dynamic_markup: 0,
             own_roots: Vec::new(),
         }));

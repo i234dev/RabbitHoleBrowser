@@ -565,6 +565,9 @@ pub struct HostState {
     /// Script-created parsers (`document.open()`) of this realm's
     /// documents, until they finish.
     pub doc_parsers: HashMap<u32, Rc<RefCell<crate::docparser::ActiveParser>>>,
+    /// Where in the `<body>` the writes of scripts in the `<head>` go, once
+    /// there was one: before this child, or at the end.
+    pub head_writes_before: Option<Option<NodeId>>,
     /// The "throw-on-dynamic-markup-insertion counter" (raised while the
     /// parser runs custom element constructors).
     pub throw_on_dynamic_markup: u32,

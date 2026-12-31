@@ -402,6 +402,13 @@ impl Parser {
         self.merge_following_text = on;
     }
 
+    /// The same input, written by a script in the `<head>`: content that is
+    /// not for a head closes it and goes into `body`, before its child
+    /// `before` (None: at the end).
+    pub fn set_written_head(&mut self, body: NodeId, before: Option<NodeId>) {
+        self.tb.head_leads_to = Some((body, before));
+    }
+
     /// Stop parsing (`document.open` / abort): the parser is finished
     /// without running the end steps.
     pub fn abort(&mut self) {
@@ -608,6 +615,10 @@ struct TreeBuilder {
     /// Streaming: the live node the fragment's root children go into (the
     /// stack's root is a scratch `html` element).
     stream_container: Option<NodeId>,
+    /// The container is the document's `<head>`, still open: the first
+    /// content that is not for a head goes on into this `<body>`, before the
+    /// given child of it.
+    head_leads_to: Option<(NodeId, Option<NodeId>)>,
 }
 
 impl TreeBuilder {
@@ -649,6 +660,7 @@ impl TreeBuilder {
             template_merge_floor: 0,
             live_root: false,
             stream_container: None,
+            head_leads_to: None,
         }
     }
 
@@ -836,6 +848,10 @@ impl TreeBuilder {
         for node in [&mut self.head, &mut self.form, &mut self.context, &mut self.root_before, &mut self.stream_container].into_iter().flatten() {
             update(node);
         }
+        if let Some((body, before)) = &mut self.head_leads_to {
+            update(body);
+            if let Some(node) = before { update(node); }
+        }
         self.dsd_contents = std::mem::take(&mut self.dsd_contents).into_iter().map(|(mut template, mut root)| {
             update(&mut template);
             update(&mut root);
@@ -850,6 +866,7 @@ impl TreeBuilder {
             Afe::Marker => None,
         }));
         nodes.extend([self.head, self.form, self.context, self.root_before, self.stream_container].into_iter().flatten());
+        nodes.extend(self.head_leads_to.into_iter().flat_map(|(body, before)| [Some(body), before]).flatten());
         nodes.extend(self.dsd_contents.iter().flat_map(|(&template, &root)| [template, root]));
         nodes.sort_unstable();
         nodes.dedup();
@@ -1653,8 +1670,35 @@ impl TreeBuilder {
         self.mode = Mode::InBody;
     }
 
+    /// The "in head" rules for a token at the top of a written head. False if
+    /// the token is ignored there.
+    fn leave_written_head(&mut self, tok: &Tok) -> bool {
+        match tok {
+            Tok::Chars(s) if is_ws_str(s) => return true,
+            Tok::Comment(_) | Tok::Doctype(_) | Tok::Eof => return true,
+            Tok::Start(t) if matches!(t.name.as_str(), "html" | "base" | "basefont" | "bgsound" | "link" | "meta" | "title" | "noframes" | "style" | "script" | "template")
+                || t.name == "noscript" && self.scripting => return true,
+            Tok::Start(t) if matches!(t.name.as_str(), "head" | "frameset") => return false,
+            Tok::End(n) if !matches!(n.as_str(), "body" | "html" | "br") => return false,
+            _ => {}
+        }
+        let Some((body, before)) = self.head_leads_to.take() else { return true };
+        // The page's own <body> tag comes later in the input, and only adds
+        // the attributes that this one does not have.
+        if let Tok::Start(t) = tok {
+            if t.name == "body" {
+                for (k, v) in &t.attrs { self.doc.set_attr(body, k, Some(v)); }
+            }
+        }
+        (self.context, self.stream_container, self.root_before) = (Some(body), Some(body), before);
+        true
+    }
+
     /// Tree construction dispatcher: foreign content or the current mode.
     fn dispatch(&mut self, tok: Tok) {
+        if self.head_leads_to.is_some() && self.open.len() == 1 && self.mode == Mode::InBody && !self.leave_written_head(&tok) {
+            return;
+        }
         let Some(acn) = self.adjusted_current() else {
             return self.process(self.mode, tok);
         };

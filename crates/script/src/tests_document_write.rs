@@ -282,3 +282,45 @@ fn fragment_stream_keeps_script_policy_and_order_when_scripts_write() {
     assert_eq!(run(&mut env,&mut host,"console.log(streamRuns)"),["1"]);
     assert!(env.errors().is_empty(),"{:?}",env.errors());
 }
+
+/// The page's own content is parsed already when a script in its head writes.
+fn head_page(scripts:&str,js:&[&str])->crate::tests::MockEnv {
+    let (mut env,mut host)=setup(&format!("<head><title>t</title>{scripts}</head><body class=own data-own=1><p id=own>own</p></body>"));
+    for (i,js) in js.iter().enumerate() {
+        host.set_current_script(env.doc.element_by_id(&format!("s{i}")));
+        run(&mut env,&mut host,js);
+        host.set_current_script(None);
+    }
+    assert!(env.errors().is_empty(),"{:?}",env.errors());
+    env
+}
+
+#[test]
+fn body_content_written_in_the_head_goes_to_the_start_of_the_body() {
+    let env=head_page("<script id=s0></script>",&["document.write('<style id=css></style> <div id=one>1</div><style id=late></style>');document.write('<b id=two>2</b>')"]);
+    assert_ids(&env.doc,env.doc.head().unwrap(),&["s0","css"]);
+    assert_ids(&env.doc,env.doc.body().unwrap(),&["one","late","two","own"]);
+}
+
+#[test]
+fn a_whole_document_written_in_the_head_becomes_the_page() {
+    let env=head_page("<script id=s0></script>",&["document.open('text/html','replace');document.write('<!doctype html><html><head><meta id=m></head><body class=ad data-ad=1><div id=one>1</div></body></html>');document.close()"]);
+    assert_ids(&env.doc,env.doc.head().unwrap(),&["s0","m"]);
+    let body=env.doc.body().unwrap();
+    assert_ids(&env.doc,body,&["one","own"]);
+    assert_eq!((env.doc.attr(body,"class"),env.doc.attr(body,"data-ad"),env.doc.attr(body,"data-own")),(Some("ad"),Some("1"),Some("1")));
+}
+
+#[test]
+fn writes_of_several_head_scripts_keep_their_order_in_the_body() {
+    let env=head_page("<script id=s0></script><script id=s1></script>",&["document.write('<i id=a>a</i>text')","document.write('<i id=b>b</i>')"]);
+    assert_ids(&env.doc,env.doc.body().unwrap(),&["a","b","own"]);
+    assert_eq!(env.doc.text_content(env.doc.body().unwrap()),"atextbown");
+}
+
+#[test]
+fn head_content_written_in_the_head_stays_there() {
+    let env=head_page("<script id=s0></script><link id=l>",&["document.write('<meta id=m><!--c--></p></head><title id=t2>x</title>')"]);
+    assert_ids(&env.doc,env.doc.head().unwrap(),&["s0","m","t2","l"]);
+    assert_ids(&env.doc,env.doc.body().unwrap(),&["own"]);
+}

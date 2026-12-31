@@ -201,10 +201,24 @@ fn open_snapshot() {
         Some((place.0, place.1, e.tag.clone(), e.ns.clone(), form))
     });
     let Some((parent, before, tag, ns, form)) = context else { return };
+    // What scripts in the <head> write for the body goes before the content
+    // the page has there, in the order of the scripts.
+    let in_head = with_doc(0, |doc| doc.head() == Some(parent)).then(|| {
+        let known = state().borrow().head_writes_before;
+        with_doc(0, |doc| {
+            let body = doc.body().filter(|&body| doc.is_element(body, "body"))?;
+            let before = known.filter(|at| at.is_none_or(|n| doc.parent(n) == Some(body))).unwrap_or_else(|| doc.first_child(body));
+            Some((body, before))
+        })
+    }).flatten();
     let allow_dsd = with_doc(0, |doc| doc.allow_declarative_shadow_roots);
     let mut parser = Parser::new_fragment(parent, &tag, ns, parent, before, form, true, allow_dsd);
     parser.set_pause_on_scripts(true);
     parser.set_merge_following_text(true);
+    if let Some((body, before)) = in_head {
+        state().borrow_mut().head_writes_before = Some(before);
+        parser.set_written_head(body, before);
+    }
     parser.set_insertion_point_at_end();
     // The engine's outer script is already executing. A written external
     // blocking script must wait until that script and its checkpoint end.
