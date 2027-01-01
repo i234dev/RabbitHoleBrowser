@@ -13,9 +13,15 @@ fn main() {
         // must wait until the browser actually calls a windowing function
         // (OpenGL too: the GPU presenter links it through WGL).
         println!("cargo:rustc-link-lib=delayimp");
-        for dll in ["user32", "gdi32", "opengl32", "shell32", "ole32", "oleaut32", "uxtheme", "imm32", "dwmapi"] {
+        // ADVAPI32 (through a forwarded export) and NCRYPT (when it starts)
+        // load further libraries: they wait for the rule `main` sets first.
+        for dll in ["user32", "gdi32", "opengl32", "shell32", "ole32", "oleaut32", "uxtheme", "imm32", "dwmapi", "advapi32", "ncrypt"] {
             println!("cargo:rustc-link-arg-bin=rabbithole=/DELAYLOAD:{dll}.dll");
         }
+        // The image's own imports come from the system directory only
+        // (LOAD_LIBRARY_SEARCH_SYSTEM32). `main` sets the same rule for the
+        // libraries that load later.
+        println!("cargo:rustc-link-arg-bin=rabbithole=/DEPENDENTLOADFLAG:0x800");
         let res = res.canonicalize().expect("assets/icon/rabbithole.res is missing");
         println!("cargo:rustc-link-arg-bin=rabbithole={}", res.display());
     }

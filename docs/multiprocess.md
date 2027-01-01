@@ -1060,6 +1060,13 @@ executable images from remote locations or with a low mandatory integrity
 label. It prefers System32 when resolving DLL names. The browser and child
 both query the enforced policies. Audit flags alone fail these checks.
 
+Every role of the Windows program, the browser process included, loads
+libraries named without a path from the system directory only: the linker
+records the rule for the image's imports and `main` sets it for the rest
+before anything else. Imports that load further libraries while the program
+starts (ADVAPI32, NCRYPT) are delayed until after that. The browser starts `explorer` and `rundll32` by their
+full path and reads the registered https handler through the registry API.
+
 The process starts detached from the console. MSVC delays loading the GUI
 libraries until the browser uses them. The renderer environment includes
 `LOCALAPPDATA` for AppContainer initialization, `SystemRoot`, the pipe handle

@@ -14,7 +14,8 @@ pub(super) fn preference(_window: Option<winit::raw_window_handle::RawWindowHand
     #[cfg(target_os = "macos")]
     return DisplayApiPreference::Cgl;
     #[cfg(windows)]
-    return DisplayApiPreference::WglThenEgl(_window);
+    // No EGL: Windows has none of its own, and only its libraries are loaded.
+    return DisplayApiPreference::Wgl(_window);
     #[cfg(not(any(target_os = "macos", windows)))]
     return DisplayApiPreference::Egl;
 }

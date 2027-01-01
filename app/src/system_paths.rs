@@ -1,6 +1,6 @@
-//! Where the browser finds the programs of the operating system. On Windows
-//! they come from the system's own directories, whatever the folder of the
-//! executable, the current directory or `PATH` hold.
+//! Where the browser finds the libraries and programs of the operating
+//! system. On Windows both come from the system's own directories, whatever
+//! the folder of the executable, the current directory or `PATH` hold.
 
 #[cfg(windows)]
 pub use windows::*;
@@ -18,7 +18,20 @@ mod windows {
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
 
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
+
+    /// Load libraries named without a path from the system directory only.
+    /// Called first in `main`: the delay-loaded GUI libraries, the ones the
+    /// windowing code asks for by name and what those load in turn follow it.
+    /// The image's own imports have the same rule from the linker (`build.rs`).
+    pub fn load_libraries_from_the_system_only() -> io::Result<()> {
+        // SAFETY: changes only the default search flags of this process.
+        if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     fn directory(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
         let mut path = vec![0u16; 32768];
@@ -43,6 +56,26 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::Path;
+        use windows_sys::Win32::Foundation::HMODULE;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, LoadLibraryW, SetDllDirectoryW};
+
+        const CHILD: &str = "RH_TEST_LIBRARY_DIRECTORY";
+
+        fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+            s.as_ref().encode_wide().chain(Some(0)).collect()
+        }
+
+        fn load(name: &str) -> HMODULE {
+            // SAFETY: a terminated name; the modules stay loaded.
+            unsafe { LoadLibraryW(wide(name).as_ptr()) }
+        }
+
+        fn below_the_system(path: &Path) -> bool {
+            let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+            lower(path).starts_with(&format!("{}\\", lower(&directory(GetSystemDirectoryW).unwrap())))
+        }
 
         #[test]
         fn programs_have_full_paths_in_the_windows_directory() {
@@ -50,6 +83,40 @@ mod windows {
                 assert!(path.is_absolute() && path.is_file(), "{path:?}");
                 assert!(path.starts_with(directory(GetSystemWindowsDirectoryW).unwrap()), "{path:?}");
             }
+        }
+
+        /// The rule holds for the whole process, so a copy of this test
+        /// program applies it: a directory added to the search serves a
+        /// library before the rule and not after it.
+        #[test]
+        fn libraries_named_without_a_path_come_from_the_system_directory() {
+            if let Some(extra) = std::env::var_os(CHILD) {
+                // SAFETY: a terminated path, before any other thread loads libraries.
+                assert_ne!(unsafe { SetDllDirectoryW(wide(extra).as_ptr()) }, 0);
+                assert!(!load("rh-library-one.dll").is_null(), "{}", io::Error::last_os_error());
+                load_libraries_from_the_system_only().unwrap();
+                assert!(load("rh-library-two.dll").is_null());
+                let module = load("version.dll");
+                assert!(!module.is_null(), "{}", io::Error::last_os_error());
+                let mut path = vec![0u16; 32768];
+                // SAFETY: a loaded module and a writable buffer of the stated length.
+                let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+                let path = PathBuf::from(OsString::from_wide(&path[..len]));
+                assert!(below_the_system(&path), "{path:?}");
+                println!("library rule checked");
+                return;
+            }
+            let dir = std::env::temp_dir().join(format!("rh-libraries-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["rh-library-one.dll", "rh-library-two.dll"] {
+                std::fs::copy(system_program("version.dll").unwrap(), dir.join(name)).unwrap();
+            }
+            let name = format!("{}::libraries_named_without_a_path_come_from_the_system_directory", module_path!().split_once("::").unwrap().1);
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"]).env(CHILD, &dir).output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("library rule checked"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
         }
     }
 }

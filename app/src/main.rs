@@ -93,6 +93,12 @@ config directory under `rabbithole/` (override with RABBITHOLE_PROFILE).
 static ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
 
 fn main() -> ExitCode {
+    // First: every role of this program loads libraries after this.
+    #[cfg(windows)]
+    if let Err(e) = system_paths::load_libraries_from_the_system_only() {
+        eprintln!("rabbithole: cannot restrict the library search to the system directory: {e}");
+        return ExitCode::FAILURE;
+    }
     if let Some(mb) = std::env::var("RH_ALLOC_TRAP_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         rabbithole_js::alloc::trap_large_allocations(mb << 20);
     }
