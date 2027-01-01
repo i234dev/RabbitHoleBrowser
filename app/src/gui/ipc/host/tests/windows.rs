@@ -92,6 +92,9 @@ fn cfg_with_jar() -> (ContentConfig, Arc<Mutex<CookieJar>>) {
 /// channel is for the test to drive.
 fn rig(keys: &[&str], restrict: bool, cfg: &ContentConfig) -> (Arc<Process>, Arc<Channel>) {
     let (browser_end, renderer_end) = Channel::pair().unwrap();
+    // No process: nobody watches it, and it has no exit status.
+    let (monitor, _) = channel();
+    let (_, status) = channel();
     let channel = Arc::new(browser_end);
     let (out, out_rx) = channel_of();
     assert!(keys.len() <= 1, "test renderers follow the single site rule");
@@ -102,8 +105,8 @@ fn rig(keys: &[&str], restrict: bool, cfg: &ContentConfig) -> (Arc<Process>, Arc
         channel: channel.clone(),
         cookie_lease: CookieLease::new(cfg.loader.fetcher.cookies.as_ref(), &out),
         out,
-        monitor: channel().0,
-        status: Mutex::new(channel().1),
+        monitor,
+        status: Mutex::new(status),
         shutting_down: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         tabs: Mutex::new(HashMap::new()),
