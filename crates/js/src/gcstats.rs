@@ -12,6 +12,8 @@ pub struct GcStats {
     pub pauses_us: Vec<u32>,
     /// Completed collection cycles.
     pub cycles: u32,
+    /// Roots that the native stack added, in all cycles.
+    pub stack_roots: usize,
     /// Microseconds spent in each phase: roots, mark, weak, sweep.
     pub phase_us: [u64; 4],
     /// Collector work done in idle time (between tasks; not counted as
@@ -49,8 +51,12 @@ pub(crate) fn record_phase(phase: usize, d: std::time::Duration) {
     let _ = STATS.try_with(|s| s.borrow_mut().phase_us[phase] += d.as_micros() as u64);
 }
 
-pub(crate) fn record_cycle() {
-    let _ = STATS.try_with(|s| s.borrow_mut().cycles += 1);
+pub(crate) fn record_cycle(stack_roots: usize) {
+    let _ = STATS.try_with(|s| {
+        let mut s = s.borrow_mut();
+        s.cycles += 1;
+        s.stack_roots += stack_roots;
+    });
 }
 
 /// A copy of this thread's statistics.
@@ -91,8 +97,9 @@ impl GcStats {
         let hist: Vec<String> = buckets.iter().zip(counts.iter()).filter(|(_, c)| **c > 0).map(|((_, n), c)| format!("{n}:{c}")).collect();
         let ms = |us: u64| us as f64 / 1000.0;
         format!(
-            "[gc-stats] cycles={} pauses={} total={:.1}ms max={:.2}ms p95={:.2}ms p50={:.2}ms idle={}/{:.1}ms all={:.1}ms phases(roots/mark/weak/sweep)={:.1}/{:.1}/{:.1}/{:.1}ms hist[{}]",
+            "[gc-stats] cycles={} stack_roots={} pauses={} total={:.1}ms max={:.2}ms p95={:.2}ms p50={:.2}ms idle={}/{:.1}ms all={:.1}ms phases(roots/mark/weak/sweep)={:.1}/{:.1}/{:.1}/{:.1}ms hist[{}]",
             self.cycles,
+            self.stack_roots,
             self.pauses_us.len(),
             ms(self.total_us()),
             ms(self.max_us() as u64),

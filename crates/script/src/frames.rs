@@ -59,7 +59,7 @@ impl SharedProxyDocumentObserver {
         let Some(agent) = self.agent.upgrade().map(crate::agent::Agent) else { return };
         let agent_ptr = agent.realm_ptr();
         let realm = agent.realm_mut();
-        if realm.heap.try_get(self.token).is_none() {
+        if realm.heap.try_get_cached(self.token).is_none() {
             return;
         }
         let Some(token) = realm.host_data::<FrameProxyDocumentToken>(self.token) else { return };

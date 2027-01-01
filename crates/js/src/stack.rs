@@ -14,6 +14,8 @@ use std::cell::Cell;
 rabbithole_tls::thread_local! {
     /// Lowest stack address JS may use on this thread (0 = not computed).
     static LIMIT: Cell<usize> = const { Cell::new(0) };
+    /// Highest address of this thread's stack (0 = not computed, 1 = unknown).
+    static TOP: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Approximate current stack pointer.
@@ -124,6 +126,27 @@ pub fn limit() -> usize {
             v
         }
     })
+}
+
+/// The end of this thread's stack (its highest address), if the platform can
+/// tell. Everything between the stack pointer and it can be read.
+pub(crate) fn top() -> Option<usize> {
+    TOP.with(|t| {
+        if t.get() == 0 {
+            let sp = current_sp();
+            t.set(match thread_stack_bounds() {
+                Some((low, high)) if sp > low && sp <= high => high & !7,
+                _ => 1,
+            });
+        }
+        Some(t.get()).filter(|&t| t != 1)
+    })
+}
+
+/// Tests: act as on a platform that does not tell the bounds (`false`: no more).
+#[cfg(test)]
+pub(crate) fn hide_bounds(hide: bool) {
+    TOP.with(|t| t.set(hide as usize));
 }
 
 /// Is the native stack nearly exhausted?

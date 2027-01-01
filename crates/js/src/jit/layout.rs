@@ -380,7 +380,7 @@ mod tests {
             assert_ne!(word(&realm, l.sid, 4), 0);
             let _ = realm.eval("0", "entry.js");
             realm.gc();
-            assert!(realm.heap.try_get(id).is_none(), "still alive: {src}");
+            assert!(realm.heap.try_get_cached(id).is_none(), "still alive: {src}");
             let tag = word(&realm, l.scope_tag, if l.tag_niche { 8 } else { 1 });
             let scope = tag == l.scope_tag_value;
             let array = if l.tag_niche { tag >> 63 == 0 } else { tag == l.array_tag_value as u64 };
@@ -423,7 +423,7 @@ mod tests {
             seen.push(before);
             let _ = realm.eval("0", "entry.js");
             realm.gc();
-            assert!(realm.heap.try_get(id).is_none(), "still alive: {src}");
+            assert!(realm.heap.try_get_cached(id).is_none(), "still alive: {src}");
             assert_eq!(tag(&realm), c.ordinary_tag, "{src}");
         }
         for tag in [c.fn_tag_value, c.native_tag, t.ta_tag, t.ab_tag, l.scope_tag_value] {

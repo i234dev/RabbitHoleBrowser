@@ -1,0 +1,236 @@
+//! What native code holds in locals, saved registers and short lists stays alive while script runs:
+//! a cycle that starts with something running takes its roots from the native stack as well, one
+//! that starts with nothing running does not.
+
+use crate::heap::GcPhase;
+use crate::realm::{Realm, GC_STRESS_FULL, GC_STRESS_INCREMENTAL};
+use crate::value::{ObjectId, PropertyKey, Value};
+use std::hint::black_box;
+
+const JUNK: &str = "function junk() { var j = []; for (var q = 0; q < 200; q++) j.push({ q: q, a: [q] }); return j.length; }";
+
+fn realm(stress: u8, scan: bool, jit: Option<u32>) -> Realm {
+    let mut realm = Realm::new();
+    realm.gcx.stress = stress;
+    realm.gcx.scan = scan;
+    #[cfg(feature = "gc-detector")]
+    if !scan {
+        // (What is lost here is lost on purpose: not for the reports of the test mode.)
+        realm.heap.set_quarantine(None);
+    }
+    #[cfg(feature = "jit")]
+    match jit {
+        Some(t) => realm.set_jit(true, t),
+        None => realm.set_jit(false, 0),
+    }
+    #[cfg(not(feature = "jit"))]
+    let _ = jit;
+    realm.eval(JUNK, "native_roots.js").unwrap();
+    realm
+}
+
+fn make(realm: &mut Realm, n: u32) -> ObjectId {
+    realm.eval(&format!("({{ n: {n}, w: ['w' + {n}] }})"), "native_roots.js").unwrap().as_object().unwrap()
+}
+
+/// `id` is still the object `make` made with `n`.
+fn is(realm: &Realm, id: ObjectId, n: u32) -> bool {
+    realm.heap.try_get_cached(id).and_then(|o| o.props.get(&PropertyKey::str("n"))).is_some_and(|p| p.value.as_number() == Some(n as f64))
+}
+
+/// Script that collects, called from some frames further down.
+#[inline(never)]
+fn collect_below(realm: &mut Realm, depth: usize) -> usize {
+    let pad = black_box([depth; 24]);
+    if depth > 0 {
+        return collect_below(realm, depth - 1) + black_box(pad[depth % 24]) - depth;
+    }
+    let cycles = realm.heap.gc_cycles;
+    for _ in 0..4 {
+        realm.eval("junk()", "native_roots.js").unwrap();
+    }
+    assert!(!realm.gcx.scan || crate::conservative::stack_top().is_none() || realm.heap.gc_cycles > cycles, "nothing was collected");
+    0
+}
+
+/// One way to hold objects over a collection; says whether all of them are still there.
+type Holder = fn(&mut Realm) -> bool;
+
+/// Write over what calls that ended left on the stack.
+#[inline(never)]
+fn wipe() {
+    black_box(&mut [0u64; 2048]);
+}
+
+#[inline(never)]
+fn an_id(realm: &mut Realm) -> bool {
+    let id = make(realm, 7);
+    wipe();
+    collect_below(realm, 12);
+    is(realm, id, 7)
+}
+
+#[inline(never)]
+fn a_value(realm: &mut Realm) -> bool {
+    let v = Value::Object(make(realm, 8));
+    wipe();
+    collect_below(realm, 12);
+    is(realm, v.as_object().unwrap(), 8)
+}
+
+#[inline(never)]
+fn an_option(realm: &mut Realm) -> bool {
+    let id = black_box(Some(make(realm, 9)));
+    wipe();
+    collect_below(realm, 12);
+    id.is_some_and(|id| is(realm, id, 9))
+}
+
+#[inline(never)]
+fn a_struct(realm: &mut Realm) -> bool {
+    struct Held {
+        flag: u8,
+        first: ObjectId,
+        name: Option<&'static str>,
+        second: Value,
+    }
+    let held = black_box(Held { flag: 1, first: make(realm, 10), name: Some("x"), second: Value::Object(make(realm, 11)) });
+    wipe();
+    collect_below(realm, 12);
+    held.flag == 1 && held.name.is_some() && is(realm, held.first, 10) && is(realm, held.second.as_object().unwrap(), 11)
+}
+
+/// More than the registers there are: some are in registers, some on the stack.
+#[inline(never)]
+fn many(realm: &mut Realm) -> bool {
+    let (a, b, c, d) = (make(realm, 20), make(realm, 21), make(realm, 22), make(realm, 23));
+    let (e, f, g, h) = (make(realm, 24), make(realm, 25), make(realm, 26), make(realm, 27));
+    let (i, j, k, l) = (make(realm, 28), make(realm, 29), make(realm, 30), make(realm, 31));
+    wipe();
+    collect_below(realm, 0);
+    is(realm, a, 20) && is(realm, b, 21) && is(realm, c, 22) && is(realm, d, 23) && is(realm, e, 24) && is(realm, f, 25)
+        && is(realm, g, 26) && is(realm, h, 27) && is(realm, i, 28) && is(realm, j, 29) && is(realm, k, 30) && is(realm, l, 31)
+}
+
+/// In a loop, as the body of an iteration over things the host has.
+#[inline(never)]
+fn in_a_loop(realm: &mut Realm) -> bool {
+    let mut last = make(realm, 40);
+    for n in 41..46 {
+        collect_below(realm, 3);
+        if !is(realm, last, n - 1) {
+            return false;
+        }
+        last = make(realm, n);
+    }
+    is(realm, last, 45)
+}
+
+const HOLDERS: [(&str, Holder); 6] = [("id", an_id), ("value", a_value), ("option", an_option), ("struct", a_struct), ("many", many), ("loop", in_a_loop)];
+
+fn all_kept(stress: u8, jit: Option<u32>) -> Vec<String> {
+    let mut lost = Vec::new();
+    for (name, hold) in HOLDERS {
+        let mut r = realm(stress, true, jit);
+        if !hold(&mut r) {
+            lost.push(format!("{name}: stress {stress}, compiler {jit:?}"));
+        }
+    }
+    lost
+}
+
+#[test]
+fn values_in_locals_of_native_code_stay_alive() {
+    let mut lost = Vec::new();
+    for stress in [GC_STRESS_FULL, GC_STRESS_INCREMENTAL] {
+        for jit in [None, Some(0), Some(3)] {
+            if jit.is_none() || cfg!(feature = "jit") {
+                lost.extend(all_kept(stress, jit));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
+/// The tests above hold nothing that is a root for another reason.
+#[test]
+fn without_the_stack_the_same_values_are_not_roots() {
+    for (name, hold) in HOLDERS {
+        assert!(!hold(&mut realm(GC_STRESS_FULL, false, None)), "{name} is kept by something else");
+    }
+}
+
+#[test]
+fn a_thread_reads_its_own_stack() {
+    let threads: Vec<_> = (0..3).map(|_| std::thread::Builder::new().stack_size(4 << 20).spawn(|| all_kept(GC_STRESS_FULL, None)).unwrap()).collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap(), Vec::<String>::new());
+    }
+}
+
+/// Two realms nested on one thread: the values held for the outer one stay.
+#[test]
+fn a_realm_running_inside_another_reads_the_same_stack() {
+    let mut outer = realm(GC_STRESS_FULL, true, None);
+    let id = make(&mut outer, 50);
+    let mut inner = realm(GC_STRESS_FULL, true, None);
+    assert!(an_id(&mut inner) && an_id(&mut outer));
+    assert!(is(&outer, id, 50));
+}
+
+#[test]
+fn with_nothing_running_the_roots_are_exact() {
+    let mut r = realm(0, true, None);
+    let id = make(&mut r, 60);
+    r.gc();
+    assert_eq!(r.gcx.stack_roots, 0);
+    assert!(!r.heap.in_use(id), "a local of the host kept it");
+    // While script runs they are more.
+    r.gcx.stress = GC_STRESS_FULL;
+    for _ in 0..8 {
+        r.eval("junk()", "native_roots.js").unwrap();
+    }
+    assert!(r.gcx.stack_roots > 0);
+}
+
+struct Hidden;
+impl Hidden {
+    fn new() -> Hidden {
+        crate::stack::hide_bounds(true);
+        Hidden
+    }
+}
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        crate::stack::hide_bounds(false);
+    }
+}
+
+#[test]
+fn where_the_stack_is_unknown_a_cycle_waits_until_nothing_runs() {
+    let _hidden = Hidden::new();
+    for stress in [GC_STRESS_FULL, GC_STRESS_INCREMENTAL] {
+        let mut r = realm(stress, true, None);
+        let cycles = r.heap.gc_cycles;
+        assert!(an_id(&mut r) && many(&mut r));
+        assert!(r.heap.gc_cycles == cycles && r.heap.phase() == GcPhase::Idle);
+        let live = r.heap.live_objects();
+        r.gc();
+        assert!(r.heap.gc_cycles > cycles && r.heap.live_objects() < live);
+    }
+}
+
+/// ... and a script that allocates without end is stopped, with the memory back afterwards.
+#[test]
+fn where_the_stack_is_unknown_endless_allocation_is_stopped() {
+    let _hidden = Hidden::new();
+    let mut r = realm(0, true, None);
+    r.gcx.blocked_bytes = 64 << 20;
+    let e = r.eval("for (;;) ({ a: [1] })", "native_roots.js").expect_err("it ends");
+    assert!(r.error_to_string(&e).contains("Out of memory"));
+    r.terminating = false;
+    let live = r.heap.live_objects();
+    assert!(r.gc_idle(std::time::Instant::now() + std::time::Duration::from_secs(60)) || r.heap.live_objects() < live / 10);
+    assert!(r.heap.live_objects() < live / 10);
+    assert_eq!(r.eval("junk()", "native_roots.js").unwrap().as_number(), Some(200.0));
+}

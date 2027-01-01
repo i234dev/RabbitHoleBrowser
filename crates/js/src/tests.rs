@@ -2299,7 +2299,7 @@ fn write_barrier_keeps_reference_moved_to_scanned_object() {
     // And goes with the next one when unreachable.
     heap.start_cycle(&[a]);
     heap.finish_cycle();
-    assert!(heap.try_get(fresh).is_none());
+    assert!(heap.try_get_cached(fresh).is_none());
 }
 
 /// Lone surrogates have a lossless source representation: a real

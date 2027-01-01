@@ -13,6 +13,12 @@ authors.workspace = true
 jit = ["dep:rabbithole-jit"]
 # TC39 Stage 3: check object extensibility when installing private elements.
 experimental-private-extensibility = []
+# Tests: the collector can hold back the numbers of freed objects and report references to them
+# and leave the native stack out (RH_GC_QUARANTINE, RH_GC_REPORT, RH_GC_SCAN, see docs/diagnostics.md). Not in a build that is distributed.
+gc-detector = []
+# Tests: the unit tests run on the engine's allocator, as programs do. (Without its own tests,
+# which need it to themselves: `cargo test --features test-alloc --lib _gc native_roots`.)
+test-alloc = []
 # Diagnostic: sample live allocations by call site (RH_ALLOC_SAMPLE=<bytes>, dump with debug memory).
 alloc-sample = []
 

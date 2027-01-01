@@ -293,6 +293,15 @@ pub(crate) struct GcPacing {
     pub slice: std::time::Duration,
     /// `RH_GC_STRESS` mode (0, [`GC_STRESS_FULL`], [`GC_STRESS_INCREMENTAL`]).
     pub stress: u8,
+    /// The native stack adds to the roots of a cycle that starts while
+    /// something runs; `RH_GC_SCAN=0` leaves it out in
+    /// builds with the feature `gc-detector` (tests).
+    pub scan: bool,
+    /// Where the stack cannot be read: what a script may allocate while a cycle
+    /// waits for it to end.
+    pub blocked_bytes: isize,
+    /// Roots the stack added to the last cycle.
+    pub stack_roots: usize,
     /// How many objects may be allocated between cycles, in percent of the
     /// objects the last cycle left alive (at least 50 000), `RH_GC_GROWTH`.
     pub growth: usize,
@@ -328,6 +337,12 @@ impl GcPacing {
             },
             growth: var("RH_GC_GROWTH").and_then(|v| v.parse().ok()).filter(|&g| g > 0).unwrap_or(GC_GROWTH),
             stress_n: 0,
+            #[cfg(feature = "gc-detector")]
+            scan: var("RH_GC_SCAN").is_none_or(|v| v != "0"),
+            #[cfg(not(feature = "gc-detector"))]
+            scan: true,
+            blocked_bytes: 512 << 20,
+            stack_roots: 0,
             cycle_start: std::time::Instant::now(),
             busy_work: std::time::Duration::ZERO,
             last_done: std::time::Instant::now(),
@@ -451,6 +466,9 @@ pub struct Realm {
     /// Receivers, arguments and [`Realm::native_root`] slots of the
     /// `gc_safe` natives running.
     pub native_roots: Vec<Value>,
+    /// Realms that native code comes back to, by number (see
+    /// [`Realm::leave_for_now`]).
+    pub(crate) left_realms: Vec<u16>,
     /// Cached closure shapes (see `make_closure`).
     /// Prototype epoch at which `Array.prototype` and `Object.prototype`
     /// were last seen without indexed properties (0: not known).
@@ -581,6 +599,8 @@ pub struct Realm {
     /// The native function object currently executing (for captures).
     pub current_callee: Option<ObjectId>,
     /// Arrays currently being joined (cycle guard for `Array.prototype.join`).
+    /// No roots: `join` and `toLocaleString` must not become `gc_safe` (see
+    /// [`NativeFunction::gc_safe`]) before these are.
     pub join_stack: Vec<ObjectId>,
     /// ECMAScript module records and the host module hooks.
     pub modules: crate::modules::ModuleRegistry,
@@ -1010,6 +1030,8 @@ impl Realm {
         crate::alloc::enable_for_this_thread();
         crate::panics::install_hook();
         let mut heap = Heap::new();
+        #[cfg(feature = "gc-detector")]
+        heap.set_quarantine(crate::heap::Quarantine::from_setting(std::env::var("RH_GC_QUARANTINE").ok().as_deref()));
         let (intrinsics, global) = Self::bootstrap_intrinsics(&mut heap, 0);
         let mut symbols = Vec::new();
         for (name, _) in WELL_KNOWN_SYMBOLS.iter() {
@@ -1033,6 +1055,7 @@ impl Realm {
             native_depth: 0,
             gc_block: 0,
             native_roots: Vec::new(),
+            left_realms: Vec::new(),
             array_protos_index_free: 0,
             array_iteration: Default::default(),
             parked_box: None,
@@ -1701,6 +1724,48 @@ impl Realm {
         roots
     }
 
+    /// The roots of a cycle that starts now.
+    fn cycle_roots(&mut self) -> Vec<ObjectId> {
+        #[cfg(feature = "gc-detector")]
+        if self.heap.has_quarantine() {
+            self.heap.note_script(self.build_stack_string("", ""));
+        }
+        let mut roots = self.gc_roots();
+        self.gcx.stack_roots = 0;
+        if self.gcx.scan && self.something_runs() {
+            if let Some(top) = crate::conservative::stack_top() {
+                self.gcx.stack_roots = crate::conservative::stack_roots(&self.heap, top, &mut roots);
+            }
+        }
+        roots
+    }
+
+    /// A script or a native is running: native code may hold values.
+    fn something_runs(&self) -> bool {
+        !self.frames.is_empty() || self.native_depth > 0
+    }
+
+    /// Whether a cycle can start here. Where the stack cannot be read none starts
+    /// while something runs: it waits until nothing does, and a script that goes on
+    /// allocating meets the limits of [`Realm::check_watchdog`].
+    fn cycle_can_start(&self) -> bool {
+        !self.gcx.scan || !self.something_runs() || crate::conservative::stack_top().is_some()
+    }
+
+    /// A cycle waits for the running script to end ([`Realm::cycle_can_start`]),
+    /// and the script allocated too much meanwhile.
+    #[cold]
+    fn allocated_while_blocked(&self) -> bool {
+        let slots = (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
+        !self.cycle_can_start() && crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + slots > self.gcx.blocked_bytes
+    }
+
+    /// The heap is over its limits.
+    #[inline]
+    pub(crate) fn heap_is_full(&self) -> bool {
+        self.heap.live_count > self.heap_limit || (self.gc_requested && self.allocated_while_blocked())
+    }
+
     /// Collect, then shrink the object table (memory trim).
     pub fn gc_and_shrink(&mut self) -> usize {
         self.gc_headroom = 0;
@@ -1751,6 +1816,10 @@ impl Realm {
     /// Run a full garbage collection now (finishing an incremental cycle
     /// in progress first); returns the objects freed.
     pub fn gc(&mut self) -> usize {
+        if !self.cycle_can_start() {
+            self.gc_requested = true;
+            return 0;
+        }
         let t0 = std::time::Instant::now();
         self.note_gc_start();
         self.heap.finish_cycle();
@@ -1758,8 +1827,8 @@ impl Realm {
         // Nothing is allocated while this cycle runs.
         self.gcx.cycle_alloc = self.heap.allocated_total;
         self.reap_realms();
-        let roots = self.gc_roots();
-        self.prepare_weak_realms();
+        let mut roots = self.cycle_roots();
+        self.prepare_weak_realms(&mut roots);
         if crate::gcstats::enabled() {
             crate::gcstats::record_phase(0, t0.elapsed());
         }
@@ -1878,18 +1947,19 @@ impl Realm {
             ));
         }
         if crate::gcstats::enabled() {
-            crate::gcstats::record_cycle();
+            crate::gcstats::record_cycle(self.gcx.stack_roots);
         }
         if std::env::var_os("RH_GC_TRACE").is_some() {
             let p = &self.gcx;
             eprintln!(
-                "[gc] cycle {:.1}ms slices={} max_slice={:.2}ms work={:.2}ms freed={freed} live={} heap_slots={} in_use_before={} in_use_after={in_use}",
+                "[gc] cycle {:.1}ms slices={} max_slice={:.2}ms work={:.2}ms freed={freed} live={} heap_slots={} stack_roots={} in_use_before={} in_use_after={in_use}",
                 cycle_start.elapsed().as_secs_f64() * 1000.0,
                 p.slices,
                 p.max_slice.as_secs_f64() * 1000.0,
                 p.work.as_secs_f64() * 1000.0,
                 self.heap.live_count,
                 self.heap.len(),
+                p.stack_roots,
                 self.gc_bytes_base + self.gc_bytes_budget,
             );
         }
@@ -1987,12 +2057,16 @@ impl Realm {
         let mut budget = budget;
         let stats = crate::gcstats::enabled();
         if self.heap.phase() == crate::heap::GcPhase::Idle {
+            if !self.cycle_can_start() {
+                self.gc_requested = true;
+                return false;
+            }
             self.note_gc_start();
             // (Still due, for the pace of this cycle.)
             self.gc_external_due |= std::mem::take(&mut self.gc_requested);
             self.reap_realms();
-            let roots = self.gc_roots();
-            self.prepare_weak_realms();
+            let mut roots = self.cycle_roots();
+            self.prepare_weak_realms(&mut roots);
             self.heap.start_cycle(&roots);
             self.gcx.cycle_start = t0;
             self.gcx.cycle_alloc = self.heap.allocated_total;

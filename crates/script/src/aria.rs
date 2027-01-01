@@ -125,6 +125,8 @@ fn get_reference(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     Ok(result)
 }
 
+/// Must not become `gc_safe` (see `NativeFunction::gc_safe`) before the objects in `references` are
+/// rooted: reading the next entry of the list runs script.
 fn set_reference(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let spec = native_data::<ReferenceAttribute>(realm).expect("ARIA attribute");
     let (owner, source) = element(realm, &this)?;

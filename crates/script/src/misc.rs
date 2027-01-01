@@ -797,7 +797,7 @@ pub(crate) fn abort_signal(realm: &mut Realm, sig: ObjectId, reason: Option<Valu
     set_hidden(realm, sig, "__aborted", Value::Bool(true));
     set_hidden(realm, sig, "__reason", reason.clone());
     let mut dependents = Vec::new();
-    for d in signal_list(realm, sig, "__dependents") {
+    for d in signal_list(realm, sig, "__dependents").iter().filter_map(rabbithole_js::Root::object) {
         if !get_hidden(realm, d, "__aborted").truthy() {
             set_hidden(realm, d, "__aborted", Value::Bool(true));
             set_hidden(realm, d, "__reason", reason.clone());
@@ -812,7 +812,8 @@ pub(crate) fn abort_signal(realm: &mut Realm, sig: ObjectId, reason: Option<Valu
 }
 
 /// The signals held (weakly, for dependents) in hidden list `key` of `sig`.
-fn signal_list(realm: &mut Realm, sig: ObjectId, key: &str) -> Vec<ObjectId> {
+/// Rooted: `deref` of the next one can be a function of the page.
+fn signal_list(realm: &mut Realm, sig: ObjectId, key: &str) -> Vec<rabbithole_js::Root> {
     let list = get_hidden(realm, sig, key);
     let V::Object(a) = list.v() else { return Vec::new() };
     let items: Vec<Value> = realm.obj(a).array_elements().cloned().unwrap_or_default();
@@ -828,7 +829,7 @@ fn signal_list(realm: &mut Realm, sig: ObjectId, key: &str) -> Vec<ObjectId> {
             item
         };
         if let V::Object(o) = target.v() {
-            out.push(o);
+            out.push(realm.root_object(o));
         }
     }
     out
@@ -871,6 +872,7 @@ fn run_abort_steps(realm: &mut Realm, sig: ObjectId) {
     crate::events::dispatch(realm, TargetKey::Object(sig), "abort", crate::EventInit::simple(false, false), true);
 }
 
+/// Must not become `gc_safe` (see `NativeFunction::gc_safe`) before `abort_signal` roots all it holds.
 fn abort_controller_abort(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let sig = realm.get_str(this, "signal")?;
     if let V::Object(s) = sig.v() {
@@ -879,6 +881,7 @@ fn abort_controller_abort(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
     Ok(Value::Undefined)
 }
 
+/// Must not become `gc_safe` (see `NativeFunction::gc_safe`) before `abort_signal` roots all it holds.
 fn abort_signal_abort_static(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let s = new_abort_signal(realm);
     abort_signal(realm, s, Some(arg(args, 0)));
@@ -934,6 +937,7 @@ fn abort_signal_timeout_static(realm: &mut Realm, _this: Value, args: &[Value]) 
     Ok(Value::Object(s))
 }
 
+/// Must not become `gc_safe` (see `NativeFunction::gc_safe`) before `abort_signal` roots all it holds.
 fn abort_timeout_fire(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     if native_data::<AbortTimeoutOwner>(realm).is_some_and(|owner| !owner.is_active()) {
         return Ok(Value::Undefined);
@@ -988,8 +992,8 @@ pub(crate) fn dependent_abort_signal(realm: &mut Realm, signals: &[ObjectId]) ->
     let weak_ctor = realm.get_str(Value::Object(realm.global()), "WeakRef")?;
     let mut sources: Vec<ObjectId> = Vec::new();
     for &s in signals {
-        let from = if get_hidden(realm, s, "__dependent").truthy() { signal_list(realm, s, "__sources") } else { vec![s] };
-        for src in from {
+        let from = if get_hidden(realm, s, "__dependent").truthy() { signal_list(realm, s, "__sources") } else { vec![realm.root_object(s)] };
+        for src in from.iter().filter_map(rabbithole_js::Root::object) {
             if sources.contains(&src) {
                 continue;
             }

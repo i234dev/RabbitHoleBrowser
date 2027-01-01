@@ -42,8 +42,8 @@ fn unreferenced_url_and_query_list_cycle_is_collected() {
     let params = global_object(&mut host, "savedParams");
     run(&mut env, &mut host, "delete globalThis.savedUrl; delete globalThis.savedParams; void 0;");
     host.gc();
-    assert!(host.realm().heap.try_get(url).is_none(), "unreachable URL must not be permanently rooted");
-    assert!(host.realm().heap.try_get(params).is_none(), "unreachable query list must not be permanently rooted");
+    assert!(host.realm().heap.try_get_cached(url).is_none(), "unreachable URL must not be permanently rooted");
+    assert!(host.realm().heap.try_get_cached(params).is_none(), "unreachable query list must not be permanently rooted");
 }
 
 #[test]

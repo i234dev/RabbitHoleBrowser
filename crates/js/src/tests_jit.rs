@@ -406,10 +406,10 @@ fn active_frame_collect(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Va
     stats.gc_depth.set(before);
     assert_eq!(before > 0, stats.expected_native, "GC hook must retain the caller's generated frame");
     // Prove collection happened, rather than counting a request that could be
-    // deferred: this fresh object has no GC root, and alloc does not collect.
-    let unreachable = realm.new_object();
-    let freed = realm.gc();
-    assert!(freed > 0 && realm.heap.try_get(unreachable).is_none(), "the explicit GC must reclaim its unrooted probe");
+    // deferred. (A fresh object without a root would be on this stack.)
+    let cycles = realm.heap.gc_cycles;
+    realm.gc();
+    assert!(realm.heap.gc_cycles > cycles, "the explicit GC must run to its end");
     assert_eq!(realm.jit.live_entries, before);
     stats.collections.set(stats.collections.get() + 1);
     Ok(Value::Undefined)

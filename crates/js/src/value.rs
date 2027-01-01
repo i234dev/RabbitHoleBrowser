@@ -984,6 +984,12 @@ impl Value {
         Value(TAG_BIGINT | p)
     }
 
+    /// The object of a value with these bits, if they are those of one.
+    #[inline(always)]
+    pub(crate) fn object_in(bits: u64) -> Option<ObjectId> {
+        (bits & !(u32::MAX as u64) == TAG_OBJECT).then_some(ObjectId(bits as u32))
+    }
+
     /// The raw 64-bit word.
     #[inline(always)]
     pub fn bits(&self) -> u64 {

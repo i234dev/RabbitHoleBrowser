@@ -108,8 +108,15 @@ mod cache_storage;
 pub use cache_storage::{CacheBroker, CacheCall, CacheEntry, CacheReply, CacheRow, CacheStorage, CacheStorageLimits, CacheStorageUsage};
 pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorkerClient, ServiceWorkerNavigation, ServiceWorkerNavigationHandle};
 
+/// (As in the browser: a collection looks into its blocks.)
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_blocking_natives;
 #[cfg(test)]
 mod tests_heap_cost;
 #[cfg(test)]
@@ -735,6 +742,7 @@ impl ScriptHost {
         // Set up the new realm as the running one (the agent may be running
         // another realm's native right now: restored at the end).
         let outer_realm = realm.current_realm;
+        let left = realm.leave_for_now(index);
         realm.switch_realm(index);
         let roots_before = realm.extra_roots.len();
         rabbithole_wasm_js::install(realm);
@@ -980,6 +988,7 @@ impl ScriptHost {
             let own: Vec<rabbithole_js::ObjectId> = realm.extra_roots.get(roots_before..).unwrap_or(&[]).iter().filter_map(|v| v.as_object()).filter(|id| Some(*id) != of_agent).collect();
             host.state.borrow_mut().own_roots = own;
             realm.switch_realm(outer_realm);
+            realm.back_to_realm(left);
         }
         host
     }
@@ -996,6 +1005,7 @@ impl ScriptHost {
         // Another realm of this agent may be running (a nested entry): it
         // gets the agent back as it was.
         let outer_realm = realm.current_realm;
+        let left = realm.leave_for_now(self.index);
         if outer_realm != self.index {
             realm.switch_realm(self.index);
         }
@@ -1037,6 +1047,7 @@ impl ScriptHost {
         if realm.current_realm != outer_realm {
             realm.switch_realm(outer_realm);
         }
+        realm.back_to_realm(left);
         r
     }
 

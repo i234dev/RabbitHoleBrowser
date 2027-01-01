@@ -2931,7 +2931,7 @@ fn observer_lifetime_disconnect_and_unregistered() {
     for ctor in ["MutationObserver", "PerformanceObserver"] {
         run(&mut env, &mut host, &format!("globalThis.testObserver = new {ctor}(() => {{}});"));
         let id = release_observer_global(&mut host);
-        assert!(host.realm().heap.try_get(id).is_none(), "{ctor} before observe");
+        assert!(host.realm().heap.try_get_cached(id).is_none(), "{ctor} before observe");
     }
     run(&mut env, &mut host, r#"
         globalThis.testObserver = new MutationObserver(() => {});
@@ -2940,7 +2940,7 @@ fn observer_lifetime_disconnect_and_unregistered() {
         testObserver.disconnect();
     "#);
     let id = release_observer_global(&mut host);
-    assert!(host.realm().heap.try_get(id).is_none());
+    assert!(host.realm().heap.try_get_cached(id).is_none());
 }
 
 #[test]
@@ -2957,7 +2957,7 @@ fn observer_lifetime_live_target_and_delivery() {
     assert!(host.realm().heap.try_get(id).is_some());
     assert_eq!(run(&mut env, &mut host, "document.querySelector('div').setAttribute('title', 'a')"), ["title"]);
     host.realm().gc();
-    assert!(host.realm().heap.try_get(id).is_none());
+    assert!(host.realm().heap.try_get_cached(id).is_none());
 }
 
 #[test]
@@ -2979,7 +2979,7 @@ fn observer_lifetime_transient_moved_subtree() {
     "#), ["attributes"]);
     assert!(run(&mut env, &mut host, "span.setAttribute('title','after notification');testObserver.disconnect();").is_empty());
     assert_eq!(release_observer_global(&mut host), id);
-    assert!(host.realm().heap.try_get(id).is_none());
+    assert!(host.realm().heap.try_get_cached(id).is_none());
 }
 
 #[test]
@@ -2999,7 +2999,7 @@ fn observer_lifetime_performance_types() {
     host.run_timers(&mut env, 10000.0);
     assert!(env.logs.iter().any(|(_, msg)| msg == "observed"));
     host.realm().gc();
-    assert!(host.realm().heap.try_get(id).is_none());
+    assert!(host.realm().heap.try_get_cached(id).is_none());
 }
 
 #[test]

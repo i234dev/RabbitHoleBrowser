@@ -10,6 +10,15 @@ from pathlib import Path
 import re
 import sys
 
+# The interpreter runs with the feature `gc-detector` of rabbithole-js, which adds these.
+INTERPRETER_ONLY = "heap::quarantine::tests::"
+
+
+def same_tests(off, on):
+    """Split `off` into what the JIT run should have too and the feature's own passed tests."""
+    extra = Counter({test: count for test, count in off.items() if test[0].startswith(INTERPRETER_ONLY) and test[1] == "ok" and not on[test]})
+    return off - extra, extra
+
 
 def outcomes(path):
     result = Counter()
@@ -44,9 +53,16 @@ def outcomes(path):
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise ValueError("usage: compare-test-runs.py INTERPRETER_LOG JIT_LOG")
-    off, on = (outcomes(path) for path in sys.argv[1:])
+    args = sys.argv[1:]
+    expect_extra = "--expect-interpreter-only" in args
+    if expect_extra:
+        args.remove("--expect-interpreter-only")
+    if len(args) != 2:
+        raise ValueError("usage: compare-test-runs.py [--expect-interpreter-only] INTERPRETER_LOG JIT_LOG")
+    off, on = (outcomes(path) for path in args)
+    if expect_extra and not any(name.startswith(INTERPRETER_ONLY) and status == "ok" for name, status in off):
+        raise ValueError(f"no test of {INTERPRETER_ONLY} passed in the interpreter run: was it built with its feature?")
+    off, extra = same_tests(off, on)
     if off != on:
         for label, difference in (("interpreter only", off - on), ("JIT only", on - off)):
             for (name, status), count in sorted(difference.items()):
@@ -55,6 +71,8 @@ def main():
     passed = sum(count for (_, status), count in off.items() if status == "ok")
     ignored = sum(count for (_, status), count in off.items() if status == "ignored")
     print(f"Identical outcomes: {passed} passed, {ignored} ignored in each mode")
+    if extra:
+        print(f"Interpreter only, by its feature: {sum(extra.values())} passed")
 
 
 if __name__ == "__main__":

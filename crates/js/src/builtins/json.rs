@@ -446,6 +446,8 @@ struct Stringifier {
     allow_list: Option<Vec<PropertyKey>>,
     gap: String,
     indent: String,
+    /// The objects being written. No roots: `JSON.stringify` must not become `gc_safe` (see
+    /// `NativeFunction::gc_safe`) before these are.
     stack: Vec<ObjectId>,
 }
 

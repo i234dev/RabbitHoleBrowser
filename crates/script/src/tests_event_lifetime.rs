@@ -72,7 +72,7 @@ fn check(tag: &str, make: &str) {
         run(&mut env, &mut host, "saved = undefined; void 0;");
         host.gc();
         host.gc();
-        if host.realm().heap.try_get(event).is_some_and(|o| o.class_name().is_some_and(|c| c.ends_with("Event"))) {
+        if host.realm().heap.try_get_cached(event).is_some_and(|o| o.class_name().is_some_and(|c| c.ends_with("Event"))) {
             seen.push(format!("{fill}: the event itself stays"));
         }
     }
@@ -211,14 +211,16 @@ fn event_lifetime_listeners_of_many_targets() {
 #[test]
 fn event_lifetime_numbers_wait_for_the_host() {
     let (mut env, mut host) = setup("<body></body>");
-    run(&mut env, &mut host, "(() => { for (let i = 0; i < 50; i++) new EventTarget().addEventListener('x', () => {}); })();");
+    run(&mut env, &mut host, "var targets = []; (() => { for (let i = 0; i < 50; i++) { targets.push(new EventTarget()); targets[i].addEventListener('x', () => {}); } })();");
     let state = host.state.clone();
     let numbers: Vec<ObjectId> = state.borrow().listeners.keys().filter_map(|k| match k { TargetKey::Object(o) => Some(*o), _ => None }).collect();
+    assert_eq!(numbers.len(), 50);
     let realm = host.agent.realm_mut();
     let busy = state.borrow();
+    realm.define_global("targets", Value::Undefined);
     realm.gc();
     realm.gc();
-    let dead: Vec<ObjectId> = numbers.into_iter().filter(|&o| realm.heap.try_get(o).is_none()).collect();
+    let dead: Vec<ObjectId> = numbers.into_iter().filter(|&o| realm.heap.try_get_cached(o).is_none()).collect();
     assert!(dead.len() >= 49, "{}", dead.len());
     realm.heap.trim_slots();
     let made: Vec<_> = (0..20_000).map(|_| realm.new_object()).collect();
@@ -252,7 +254,7 @@ fn event_lifetime_nodes_of_a_gone_realm() {
         run(&mut env, &mut host, "void 0");
         host.gc();
     }
-    assert!(host.realm().heap.try_get(id).is_none(), "the node stays: nothing is tested");
+    assert!(host.realm().heap.try_get_cached(id).is_none(), "the node stays: nothing is tested");
     assert_eq!(run(&mut env, &mut host, r#"
         console.log(p.ariaActiveDescendantElement);
         for (let i = 0; i < 6000; i++) made.push(document.createElement('b'));
@@ -342,7 +344,7 @@ fn event_lifetime_filter_of_a_walker() {
         run(&mut env, &mut host, "walker = null; void 0;");
         host.gc();
         host.gc();
-        assert!(host.realm().heap.try_get(filter).is_none(), "{make}: the filter stays");
+        assert!(host.realm().heap.try_get_cached(filter).is_none(), "{make}: the filter stays");
         assert!(env.errors().is_empty(), "{:?}", env.errors());
     }
 }
@@ -453,7 +455,7 @@ fn event_lifetime_listeners_of_a_gone_realm() {
         host.gc();
     }
     assert!(host.realm().heap.try_get(target).is_some());
-    assert!(host.realm().heap.try_get(listener).is_none(), "the target keeps what listened on it");
+    assert!(host.realm().heap.try_get_cached(listener).is_none(), "the target keeps what listened on it");
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
@@ -678,7 +680,7 @@ fn event_lifetime_of_a_storage_event() {
     assert!(env.logs.iter().any(|(_, m)| m == "storage k"), "{:?}", env.logs);
 }
 
-thread_local!(static LEAVING: std::cell::RefCell<Option<ScriptHost>> = const { std::cell::RefCell::new(None) });
+rabbithole_tls::thread_local!(static LEAVING: std::cell::RefCell<Option<ScriptHost>> = const { std::cell::RefCell::new(None) });
 
 fn leave(_: &mut crate::js::Realm, _: Value, _: &[Value]) -> crate::js::JsResult<Value> {
     drop(LEAVING.take());
@@ -798,7 +800,7 @@ fn event_lifetime_of_an_id_kept_too_long() {
         let r: Result<(), String> = host.enter(&mut env, |realm| {
             let id = realm.new_object();
             realm.gc();
-            assert!(realm.heap.try_get(id).is_none(), "still alive: nothing is tested");
+            assert!(realm.heap.try_get_cached(id).is_none(), "still alive: nothing is tested");
             used(realm, id);
             Ok(())
         });
@@ -913,9 +915,42 @@ fn event_lifetime_of_what_the_bindings_look_up_by_name() {
             install(realm);
             realm.gc();
             let named: Vec<_> = crate::host::state().borrow().protos.iter().map(|(name, id)| (*name, *id)).collect();
-            let gone: Vec<_> = named.into_iter().filter(|(_, id)| realm.heap.try_get(*id).is_none()).collect();
+            let gone: Vec<_> = named.into_iter().filter(|(_, id)| realm.heap.try_get_cached(*id).is_none()).collect();
             assert!(gone.is_empty(), "after {step}: {gone:?}");
         }
+        Ok(())
+    });
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// The functions that abort a signal call into script with signals in lists, so no collection may run
+/// until they return.
+#[test]
+fn event_lifetime_functions_that_abort_a_signal_block_the_collector() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, "var signal = AbortSignal.timeout(1000);");
+    let timers: Vec<Value> = host.state.borrow().timers.iter().map(|timer| timer.callback.clone()).collect();
+    assert_eq!(timers.len(), 1);
+    let r: Result<(), String> = host.enter(&mut env, |realm| {
+        let mut marked = Vec::new();
+        for (name, function) in [
+            ("the timeout of a signal", Ok(timers[0].clone())),
+            ("AbortController.prototype.abort", realm.eval("AbortController.prototype.abort", "functions.js")),
+            ("AbortSignal.abort", realm.eval("AbortSignal.abort", "functions.js")),
+        ] {
+            let mut id = function.ok().and_then(|f| f.as_object()).unwrap_or_else(|| panic!("no {name}"));
+            // (The binding of an interface member calls the first value it has.)
+            if let ObjectKind::Native(binding) = &realm.obj(id).kind {
+                if binding.captures.len() >= 4 {
+                    id = binding.captures[0].as_object().unwrap_or(id);
+                }
+            }
+            let ObjectKind::Native(native) = &realm.obj(id).kind else { panic!("{name} is no built-in") };
+            if native.gc_safe {
+                marked.push(name);
+            }
+        }
+        assert!(marked.is_empty(), "root what these hold first: {marked:?}");
         Ok(())
     });
     assert!(r.is_ok(), "{r:?}");

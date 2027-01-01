@@ -34,6 +34,7 @@ pub mod builtins;
 pub mod bytecode;
 pub mod captures;
 pub mod compiler;
+mod conservative;
 pub mod descriptor;
 pub mod early;
 pub mod gcstats;
@@ -57,6 +58,10 @@ pub mod sampler;
 pub mod shape;
 pub mod value;
 pub mod vm;
+
+#[cfg(all(test, feature = "test-alloc"))]
+#[global_allocator]
+static TEST_ALLOC: alloc::RhAlloc = alloc::RhAlloc;
 
 #[cfg(test)]
 mod tests;
@@ -84,6 +89,8 @@ mod tests_callback_gc;
 mod tests_operand_gc;
 #[cfg(test)]
 mod tests_chain_reuse;
+#[cfg(test)]
+mod tests_native_roots;
 
 pub use heap::{Holds, NativeFn, ObjectKind, Property, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN, WRITABLE};
 pub use interop::JsResult;

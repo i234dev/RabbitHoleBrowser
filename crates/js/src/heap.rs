@@ -1275,6 +1275,8 @@ pub struct ForInState {
 #[cold]
 #[inline(never)]
 fn freed_object(id: ObjectId) -> ! {
+    #[cfg(feature = "gc-detector")]
+    quarantine::used(id);
     let info = FREED_INFO.with(|m| m.borrow().get(&id.0).cloned()).unwrap_or_default();
     panic!("use of freed object #{} {}", id.0, info)
 }
@@ -1282,6 +1284,13 @@ fn freed_object(id: ObjectId) -> ! {
 #[path = "census.rs"]
 mod census;
 pub use census::{CodeCensus, HeapCensus, CB};
+#[cfg(feature = "gc-detector")]
+#[path = "quarantine.rs"]
+mod quarantine;
+#[cfg(feature = "gc-detector")]
+pub(crate) use quarantine::Quarantine;
+#[cfg(feature = "gc-detector")]
+use quarantine::Met;
 #[path = "compact.rs"]
 mod compact;
 pub use compact::{flush_enabled, flush_stress_enabled, CompactStats, Compactor};
@@ -1404,6 +1413,10 @@ pub struct Heap {
     /// Slots freed by a sweep whose numbers the host still knows (see
     /// [`crate::Realm::set_host_keyed`]): not given again until it forgot them.
     withheld: Vec<u32>,
+    /// Freed slots held back to find references to them (tests, see
+    /// [`Quarantine`]); `None` unless asked for.
+    #[cfg(feature = "gc-detector")]
+    quarantine: Option<Rc<std::cell::RefCell<Quarantine>>>,
     /// Pairs of an object and another that lives as long as it (see [`Heap::link`]).
     links: Vec<(ObjectId, ObjectId)>,
     /// How many of them are from before the running sweep.
@@ -1524,6 +1537,8 @@ impl Heap {
             sweep_end: 0,
             swept: Vec::new(),
             withheld: Vec::new(),
+            #[cfg(feature = "gc-detector")]
+            quarantine: None,
             links: Vec::new(),
             withheld_before: 0,
             freed_in_chain: false,
@@ -1622,6 +1637,9 @@ impl Heap {
     #[inline]
     pub fn get_mut(&mut self, id: ObjectId) -> &mut Object {
         self.barrier(id);
+        #[cfg(feature = "gc-detector")]
+        return self.objects[id.0 as usize].as_mut().unwrap_or_else(|| freed_object(id));
+        #[cfg(not(feature = "gc-detector"))]
         self.objects[id.0 as usize].as_mut().expect("use of freed object")
     }
 
@@ -1631,15 +1649,28 @@ impl Heap {
         self.objects.get_mut(id.0 as usize).and_then(|o| o.as_mut())
     }
 
+    /// The object, unless it is gone. For ids that should name a live object;
+    /// see [`Heap::try_get_cached`] for the others.
     #[inline]
     pub fn try_get(&self, id: ObjectId) -> Option<&Object> {
+        #[cfg(feature = "gc-detector")]
+        if !self.in_use(id) {
+            self.looked_up(id);
+        }
+        self.objects.get(id.0 as usize).and_then(|o| o.as_ref())
+    }
+
+    /// The same for an id from a cache or a weak table, which may name an object
+    /// that is gone (the caller checks that the slot was not used again).
+    #[inline]
+    pub fn try_get_cached(&self, id: ObjectId) -> Option<&Object> {
         self.objects.get(id.0 as usize).and_then(|o| o.as_ref())
     }
 
     /// Fetch a weakly cached object while it can still be recovered. The
     /// caller must verify that the slot has not been reused first.
     pub fn upgrade_weak(&mut self, id: ObjectId) -> Option<Value> {
-        self.try_get(id)?;
+        self.try_get_cached(id)?;
         if self.phase == GcPhase::Sweeping && self.marks.get(id.0 as usize) == Some(&WHITE) {
             return None;
         }
@@ -1735,6 +1766,19 @@ impl Heap {
         }
     }
 
+    /// Freed slots held back (see `quarantine.rs`).
+    #[cfg(not(feature = "gc-detector"))]
+    #[inline(always)]
+    fn quarantined(&self) -> usize {
+        0
+    }
+
+    /// Whether `id` names an object in use.
+    #[inline]
+    pub(crate) fn in_use(&self, id: ObjectId) -> bool {
+        self.objects.get(id.0 as usize).is_some_and(Option::is_some)
+    }
+
     /// Objects in use. A sweep under way has emptied the slots it freed but
     /// only takes them off `live_count` when it ends, so they are not counted.
     pub fn live_objects(&self) -> usize {
@@ -1766,6 +1810,10 @@ impl Heap {
         self.ephemerons = Default::default();
         self.swept = Vec::new();
         self.withheld = Vec::new();
+        #[cfg(feature = "gc-detector")]
+        {
+            self.quarantine = None;
+        }
         while !self.objects.is_empty() {
             let keep = self.objects.len().saturating_sub(DRAIN_CHUNK);
             self.objects.truncate(keep);
@@ -1792,7 +1840,7 @@ impl Heap {
     /// spare capacity back (call between collections, from the host's
     /// idle/trim path).
     pub fn shrink_slots(&mut self) {
-        if self.phase != GcPhase::Idle || !self.swept.is_empty() || !self.withheld.is_empty() || self.marking {
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || !self.withheld.is_empty() || self.quarantined() > 0 || self.marking {
             self.trim_pending = true;
             return;
         }
@@ -1824,7 +1872,7 @@ impl Heap {
     /// Slot numbers never change, so object ids stay valid. Returns the
     /// bytes of table capacity released.
     pub fn trim_slots(&mut self) -> usize {
-        if self.phase != GcPhase::Idle || !self.swept.is_empty() || !self.withheld.is_empty() || self.marking {
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || !self.withheld.is_empty() || self.quarantined() > 0 || self.marking {
             self.trim_pending = true;
             return 0;
         }
@@ -1872,6 +1920,10 @@ impl Heap {
         self.marks.resize(self.objects.len(), WHITE);
         for &f in &self.free {
             self.marks[f as usize] = FREE;
+        }
+        #[cfg(feature = "gc-detector")]
+        if self.quarantine.is_some() {
+            self.quarantine_start(roots);
         }
         self.grey.clear();
         self.weak.clear();
@@ -2000,6 +2052,10 @@ impl Heap {
                 break;
             }
         }
+        #[cfg(feature = "gc-detector")]
+        if self.quarantine.is_some() {
+            self.quarantine_check();
+        }
         self.marking = false;
         self.phase = GcPhase::Sweeping;
         let Heap { links, marks, .. } = self;
@@ -2082,6 +2138,10 @@ impl Heap {
                     }
                 }
                 let slot = &mut self.objects[i];
+                #[cfg(feature = "gc-detector")]
+                if let (Some(q), Some(o)) = (&self.quarantine, slot.as_ref()) {
+                    q.borrow_mut().note_freed(i as u32, o);
+                }
                 if debug {
                     let o = slot.as_ref().unwrap();
                     let keys: Vec<String> = o.props.iter().take(6).map(|(k, _)| format!("{k:?}")).collect();
@@ -2119,6 +2179,10 @@ impl Heap {
         // `pop` takes the lowest. The slots that stay used are then the
         // low ones and the table's tail empties, where it can be trimmed
         // (see [`Heap::trim_slots`]).
+        #[cfg(feature = "gc-detector")]
+        if let Some(q) = &self.quarantine {
+            q.borrow_mut().exchange(&mut self.swept);
+        }
         merge_free(&mut self.free, &mut self.swept);
         self.collections = self.collections.saturating_add(1);
         self.gc_cycles = self.gc_cycles.wrapping_add(1);

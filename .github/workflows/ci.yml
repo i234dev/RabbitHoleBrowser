@@ -52,19 +52,34 @@ jobs:
       - name: Check test evidence parser
         run: python -B -m unittest discover -s scripts/tests -p test_compare_test_runs.py -v
       # Default target selection retains example linking and library doctests.
+      # The collector leaves the native stack out of its roots here and holds
+      # back the numbers of freed objects, so that a root that is missing shows
+      # (the other mode runs as released). The step after this one reads the report.
       - id: tests_off
-        name: Test interpreter with incremental GC stress
+        name: Test interpreter with incremental GC stress and exact roots
         shell: bash
         env:
           RABBITHOLE_JIT: "off"
           RH_WASM_JIT: "0"
           RH_GC_STRESS: inc
+          RH_GC_SCAN: "0"
+          RH_GC_QUARANTINE: "65536"
+          RH_GC_REPORT: ${{ github.workspace }}/gc-report.txt
         # Native codec diagnostics can interrupt libtest lines when streams
         # are merged. Retain complete stdout for outcome comparison and stderr
         # separately; the EXIT trap also prints diagnostics on Cargo failure.
         run: |
           trap 'cat tests-off.stderr.log >&2' EXIT
-          cargo test --workspace --profile ci --features jit --locked --no-fail-fast 2>tests-off.stderr.log | tee tests-off.log
+          cargo test --workspace --profile ci --features jit,rabbithole-js/gc-detector --locked --no-fail-fast 2>tests-off.stderr.log | tee tests-off.log
+      - name: Check that no freed object was referred to
+        if: always() && steps.tests_off.outcome != 'skipped'
+        shell: bash
+        run: |
+          if [ -s gc-report.txt ]; then
+            grep -c '^=== gc-report' gc-report.txt
+            head -c 60000 gc-report.txt
+            exit 1
+          fi
       - id: tests_on
         name: Test baseline JIT with incremental GC stress
         if: always() && steps.build.outcome == 'success' && !matrix.split_jit
@@ -79,7 +94,7 @@ jobs:
           cargo test --workspace --profile ci --features jit --locked --no-fail-fast 2>tests-on.stderr.log | tee tests-on.log
       - name: Compare executed test results
         if: always() && steps.build.outcome == 'success' && !matrix.split_jit
-        run: python scripts/compare-test-runs.py tests-off.log tests-on.log
+        run: python scripts/compare-test-runs.py --expect-interpreter-only tests-off.log tests-on.log
       - name: Headless smoke test
         run: cargo run --release --locked -p rabbithole -- screenshot about:home -o home.png --width 1000 --height 700
       - name: Check release frame isolation, local selections and opaque responses
@@ -122,6 +137,7 @@ jobs:
             tests-off.stderr.log
             tests-on.stderr.log
             windows-dependencies.txt
+            gc-report.txt
             browser.json
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
@@ -203,4 +219,4 @@ jobs:
           name: validation-jit-${{ matrix.os }}-${{ github.sha }}
           path: jit
       - name: Compare executed test results
-        run: python3 scripts/compare-test-runs.py interpreter/tests-off.log jit/tests-on.log
+        run: python3 scripts/compare-test-runs.py --expect-interpreter-only interpreter/tests-off.log jit/tests-on.log

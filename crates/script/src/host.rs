@@ -1190,7 +1190,15 @@ fn frame_roots(realm: &mut Realm, doc: u32) -> Option<ObjectId> {
         (st.frame_roots.get(&doc).and_then(|roots| roots.marker.upgrade().map(|_| roots.array)), st.frame_roots_key)
     };
     if let Some(id) = cached {
-        if realm.heap.upgrade_weak(id).is_some() {
+        // (The marker can outlive the array by a cycle; the number may be another object's then.)
+        let marked = |realm: &mut Realm| {
+            realm.heap.upgrade_weak(id)?;
+            let edge = realm.get_own_property(id, &rabbithole_js::PropertyKey::Symbol(key))?.value.as_object()?;
+            let st = st.borrow();
+            let lifetime = st.frame_roots.get(&doc)?.marker.upgrade()?;
+            realm.host_data::<Rc<()>>(edge).is_some_and(|own| Rc::ptr_eq(own, &lifetime)).then_some(())
+        };
+        if marked(realm).is_some() {
             return Some(id);
         }
     }
@@ -1339,7 +1347,7 @@ pub(crate) fn move_frame_reference(realm: &mut Realm, object: ObjectId, from: u3
 fn node_owner(realm: &mut Realm, node: NodeRef) -> Option<ObjectId> {
     let wrapper = crate::agent::wrapper_of(realm, node)?;
     // (Those of a frame that is gone may be dead, not yet forgotten.)
-    if node.doc & FRAME_DOC != 0 && node_of(realm, &Value::Object(wrapper)) != Some(node) { return None; }
+    if node.doc & FRAME_DOC != 0 && (realm.heap.try_get_cached(wrapper).is_none() || node_of(realm, &Value::Object(wrapper)) != Some(node)) { return None; }
     host_obj(realm, &Value::Object(wrapper))
 }
 
@@ -2300,5 +2308,38 @@ pub(crate) fn call_logged(realm: &mut Realm, f: &Value, this: Value, args: &[Val
             report_error(realm, &e, context);
             Value::Undefined
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_roots_tests {
+    use super::*;
+
+    /// The marker of a group that is gone may stay a while longer: the group's number, which
+    /// another object can have by then, is not used for it.
+    #[test]
+    fn the_roots_of_a_frame_are_found_only_while_their_array_lives() {
+        let (mut env, mut host) = crate::tests::setup("<body></body>");
+        let mut document = Document::new();
+        let frame = FrameDocument::new(77, &mut document).unwrap();
+        let _user = frame.clone();
+        let _kept = frame.retire(&mut document, String::new(), String::new());
+        let doc = frame.0.id;
+        let mut got = None;
+        host.enter(&mut env, |realm| {
+            let key = rabbithole_js::PropertyKey::Symbol(state().borrow().frame_roots_key);
+            let array = frame_roots(realm, doc).unwrap();
+            assert_eq!(frame_roots(realm, doc), Some(array));
+            let marker = realm.get_own_property(array, &key).unwrap().value;
+            let _marker = realm.root(marker);
+            realm.gc();
+            assert!(realm.heap.try_get_cached(array).is_none(), "the array stays: nothing is tested");
+            // (Its number is held back in the collector's test mode.)
+            let other = (0..500_000).map(|_| realm.new_array(Vec::new())).find(|&id| id == array);
+            assert!(other.is_some() || std::env::var_os("RH_GC_QUARANTINE").is_some(), "the number is not used again");
+            let fresh = frame_roots(realm, doc).unwrap();
+            got = Some((other.is_some() && fresh == array, realm.get_own_property(fresh, &key).is_some(), frame_roots(realm, doc) == Some(fresh)));
+        });
+        assert_eq!(got, Some((false, true, true)));
     }
 }

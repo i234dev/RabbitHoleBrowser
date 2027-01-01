@@ -344,3 +344,19 @@ fn regexp_replace_through_the_generic_path_keeps_its_results_and_groups_rooted()
         11,
     );
 }
+
+/// These built-ins call into script with objects in lists that are no roots, so no collection may run
+/// until they return.
+#[test]
+fn built_ins_with_lists_of_bare_objects_block_the_collector() {
+    let mut realm = crate::Realm::new();
+    let mut marked = Vec::new();
+    for name in ["structuredClone", "Array.prototype.toLocaleString"] {
+        let id = realm.eval(name, "built_ins.js").ok().and_then(|f| f.as_object()).unwrap_or_else(|| panic!("no {name}"));
+        let crate::ObjectKind::Native(native) = &realm.obj(id).kind else { panic!("{name} is no built-in") };
+        if native.gc_safe {
+            marked.push(name);
+        }
+    }
+    assert!(marked.is_empty(), "root what these hold first: {marked:?}");
+}

@@ -87,6 +87,30 @@ fn is_ours(p: *mut u8) -> bool {
 /// continues past it; a new chunk may take the slot).
 const TOMB: usize = usize::MAX;
 
+/// Copy the words at `p`, up to the largest block there is, if `p` points
+/// into memory of ours; returns how many. What a block is not long enough for
+/// is from the blocks after it, in use or free.
+pub(crate) fn copy_block(p: usize, to: &mut [u64; MAX_SMALL / 8]) -> usize {
+    if p % 8 != 0 || !is_ours(p as *mut u8) {
+        return 0;
+    }
+    // A chunk leaves the table under the lock, and is released after that: one
+    // found in it while the lock is held stays mapped until the lock is free.
+    POOL.with(|_| {
+        if !is_ours(p as *mut u8) {
+            return 0;
+        }
+        let end = (p & !(CHUNK - 1)) + CHUNK;
+        let n = ((end - p) / 8).min(to.len());
+        for (i, word) in to[..n].iter_mut().enumerate() {
+            // SAFETY: aligned and within a chunk that is mapped; any bit pattern is a
+            // u64. Another thread may write there meanwhile: whole words, then or before.
+            *word = unsafe { std::ptr::read_volatile((p + 8 * i) as *const u64) };
+        }
+        n
+    })
+}
+
 /// Bytes carved from each chunk (by table slot).
 static USED: [AtomicUsize; 1 << TABLE_BITS] = [const { AtomicUsize::new(0) }; 1 << TABLE_BITS];
 /// Chunks given back to the system by [`reclaim`] so far.

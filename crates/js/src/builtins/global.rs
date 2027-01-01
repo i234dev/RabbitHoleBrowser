@@ -328,6 +328,8 @@ fn queue_microtask(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     Ok(Value::Undefined)
 }
 
+/// Must not become `gc_safe` (see `NativeFunction::gc_safe`) before the objects in `seen` are rooted:
+/// the getters of the value run between them.
 fn structured_clone(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     fn clone_value(realm: &mut Realm, v: Value, seen: &mut Vec<(ObjectId, ObjectId)>) -> JsResult<Value> {
         let id = match v.v() {

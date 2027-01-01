@@ -414,7 +414,7 @@ fn retained_window_proxy_keeps_live_expandos_until_the_context_is_removed() {
     settle(&engine, &mut page);
     let host = page.script.host.as_mut().unwrap();
     host.gc();
-    assert!(host.realm().heap.try_get(proxy).is_none());
+    assert!(host.realm().heap.try_get_cached(proxy).is_none());
 }
 
 #[test]
@@ -1853,7 +1853,7 @@ fn unreferenced_bridged_frame_wrappers_and_listener_cycles_are_collected() {
     eval(&e, &mut page, "delete globalThis.frameClasses; void 0");
     let host = page.script.host.as_mut().unwrap();
     host.gc();
-    assert!(host.realm().heap.try_get(probe).is_none());
+    assert!(host.realm().heap.try_get_cached(probe).is_none());
 }
 
 /// A signal ends the listener of a node whose frame, document and wrapper are gone.
@@ -1911,7 +1911,7 @@ fn bridged_listeners_come_back_with_their_node_once() {
     let host = page.script.host.as_mut().unwrap();
     host.gc();
     host.gc();
-    assert!(host.realm().heap.try_get(ends).is_none(), "a copy of the listener that ended is still kept");
+    assert!(host.realm().heap.try_get_cached(ends).is_none(), "a copy of the listener that ended is still kept");
     assert!(host.realm().heap.try_get(stays).is_some());
     assert_eq!(eval(&e, &mut page, "node.dispatchEvent(new Event('probe')); heard"), "43");
 }
@@ -2584,7 +2584,7 @@ fn an_exported_range_keeps_its_original_frame_document_after_navigation() {
     eval(&e, &mut page, "delete globalThis.savedRange; void 0");
     let host = page.script.host.as_mut().unwrap();
     host.gc();
-    assert!(host.realm().heap.try_get(range).is_none());
+    assert!(host.realm().heap.try_get_cached(range).is_none());
 }
 
 #[test]

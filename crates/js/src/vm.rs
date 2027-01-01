@@ -48,6 +48,7 @@ pub struct StackMark {
     native_depth: usize,
     gc_block: usize,
     native_roots: usize,
+    left_realms: usize,
     callee: Option<ObjectId>,
     terminating: bool,
 }
@@ -182,11 +183,44 @@ pub enum ResumeMode {
     Return,
 }
 
+/// Lists of arguments longer than this are roots while the call is under way.
+/// The shorter ones are in a block that a collection looks at (see
+/// `conservative.rs`): a list that grew has room for at most twice its length,
+/// and the largest block holds 128 values. (Not so a short list in a buffer
+/// that was made, or had grown, for a long one: give `call` an exact copy.)
+const LONG_LIST: usize = crate::alloc::MAX_SMALL / std::mem::size_of::<Value>() / 2;
+
 impl Realm {
     // ---------------------------------------------------------------- calls
 
+    /// Run `f`, a call with `args`, with a long list of them as roots.
+    #[inline(always)]
+    fn with_args<T>(&mut self, args: &[Value], f: impl FnOnce(&mut Realm) -> T) -> T {
+        let mark = self.native_roots.len();
+        let long = args.len() > LONG_LIST;
+        if long {
+            self.root_list(args);
+        }
+        let r = f(self);
+        if long {
+            self.native_roots.truncate(mark);
+        }
+        r
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn root_list(&mut self, args: &[Value]) {
+        self.native_roots.extend_from_slice(args);
+    }
+
     /// Call any callable value.
     pub fn call(&mut self, f: Value, this: Value, args: &[Value]) -> JsResult<Value> {
+        self.with_args(args, |realm| realm.call_with(f, this, args))
+    }
+
+    #[inline(always)]
+    fn call_with(&mut self, f: Value, this: Value, args: &[Value]) -> JsResult<Value> {
         let id = match f.v() {
             V::Object(id) => id,
             _ => {
@@ -284,7 +318,9 @@ impl Realm {
             _ => (false, self.current_realm),
         };
         let caller_realm = self.current_realm;
+        let left = self.left_realms.len();
         if frealm != caller_realm {
+            self.left_realms.push(caller_realm);
             self.switch_realm(frealm);
         }
         let roots = self.native_roots.len();
@@ -342,6 +378,7 @@ impl Realm {
         if self.current_realm != caller_realm {
             self.switch_realm(caller_realm);
         }
+        self.left_realms.truncate(left);
         r
     }
 
@@ -374,6 +411,7 @@ impl Realm {
             native_depth: self.native_depth,
             gc_block: self.gc_block,
             native_roots: self.native_roots.len(),
+            left_realms: self.left_realms.len(),
             callee: self.current_callee,
             terminating: self.terminating,
         }
@@ -407,12 +445,18 @@ impl Realm {
         self.native_depth = mark.native_depth;
         self.gc_block = mark.gc_block;
         self.native_roots.truncate(mark.native_roots);
+        self.left_realms.truncate(mark.left_realms);
         self.current_callee = mark.callee;
         self.terminating = mark.terminating;
     }
 
     /// `[[Construct]]`.
     pub fn construct(&mut self, f: Value, args: &[Value], new_target: Value) -> JsResult<Value> {
+        self.with_args(args, |realm| realm.construct_with(f, args, new_target))
+    }
+
+    #[inline(always)]
+    fn construct_with(&mut self, f: Value, args: &[Value], new_target: Value) -> JsResult<Value> {
         let new_target = if new_target.is_undefined() { f.clone() } else { new_target };
         let id = match f.v() {
             V::Object(id) => id,
@@ -969,6 +1013,10 @@ impl Realm {
         let caller_realm = self.current_realm;
         let several = !self.realms.is_empty();
         let outer_entry_realm = if several { std::mem::replace(&mut self.entry_realm, caller_realm) } else { self.entry_realm };
+        let left = self.left_realms.len();
+        if several {
+            self.left_realms.push(caller_realm);
+        }
         let first = match self.jit_run(code, entry, pc) {
             // SAFETY: `Done` is only returned after setting `loop_end`.
             Ctl::Done => unsafe { self.loop_end.take().unwrap_unchecked() },
@@ -980,6 +1028,7 @@ impl Realm {
         };
         if several {
             self.entry_realm = outer_entry_realm;
+            self.left_realms.truncate(left);
         }
         if self.current_realm != caller_realm {
             self.switch_realm(caller_realm);
@@ -1821,7 +1870,10 @@ impl Realm {
         }
         let caller_realm = self.current_realm;
         let outer_entry_realm = std::mem::replace(&mut self.entry_realm, caller_realm);
+        let left = self.left_realms.len();
+        self.left_realms.push(caller_realm);
         let r = self.run_loops();
+        self.left_realms.truncate(left);
         self.entry_realm = outer_entry_realm;
         if self.current_realm != caller_realm {
             self.switch_realm(caller_realm);
@@ -1926,7 +1978,7 @@ impl Realm {
     /// deadline to now + grace; otherwise, and when the grace period runs out,
     /// an uncatchable `RangeError` with the same message (and `terminating`).
     pub fn check_watchdog(&mut self) -> JsResult<()> {
-        if self.heap.live_count > self.heap_limit {
+        if self.heap_is_full() {
             return Err(self.out_of_memory());
         }
         if self.wall_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
@@ -5365,6 +5417,11 @@ impl Realm {
     /// Call from the current frame; the result goes to its slot `ret`
     /// (directly, or when a pushed JS frame returns).
     fn do_call(&mut self, f: Value, this: Value, args: &[Value], ret: usize) -> JsResult<()> {
+        self.with_args(args, |realm| realm.do_call_with(f, this, args, ret))
+    }
+
+    #[inline(always)]
+    fn do_call_with(&mut self, f: Value, this: Value, args: &[Value], ret: usize) -> JsResult<()> {
         if let V::Object(id) = f.v() {
             match &self.obj(id).kind {
                 ObjectKind::Function(c) => {
@@ -5405,6 +5462,11 @@ impl Realm {
     }
 
     fn do_construct(&mut self, f: Value, args: &[Value], ret: usize) -> JsResult<()> {
+        self.with_args(args, |realm| realm.do_construct_with(f, args, ret))
+    }
+
+    #[inline(always)]
+    fn do_construct_with(&mut self, f: Value, args: &[Value], ret: usize) -> JsResult<()> {
         if let V::Object(id) = f.v() {
             if let ObjectKind::Function(_) = &self.obj(id).kind {
                 if self.is_constructor(&f) {

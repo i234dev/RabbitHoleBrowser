@@ -115,6 +115,24 @@ impl Realm {
         }
     }
 
+    /// Native code of the running realm is about to run realm `r` and then comes
+    /// back: until the list is cut to the length returned, a weak realm in it is
+    /// kept as if it ran (the code has only its number).
+    #[inline]
+    pub fn leave_for_now(&mut self, r: u16) -> usize {
+        let mark = self.left_realms.len();
+        if r != self.current_realm {
+            self.left_realms.push(self.current_realm);
+        }
+        mark
+    }
+
+    /// See [`Realm::leave_for_now`].
+    #[inline]
+    pub fn back_to_realm(&mut self, mark: usize) {
+        self.left_realms.truncate(mark);
+    }
+
     /// Create a new realm with its own intrinsics and global object
     /// (`$262.createRealm`); returns its index. The running realm does not
     /// change.
@@ -143,9 +161,11 @@ impl Realm {
     /// Run `f` with realm `r` running.
     pub fn in_realm<T>(&mut self, r: u16, f: impl FnOnce(&mut Realm) -> T) -> T {
         let prev = self.current_realm;
+        let mark = self.leave_for_now(r);
         self.switch_realm(r);
         let out = f(self);
         self.switch_realm(prev);
+        self.left_realms.truncate(mark);
         out
     }
 
@@ -300,9 +320,10 @@ impl Realm {
         self.heap.shade_value(&value);
     }
 
-    /// Hand the weak realms (but the running one) and their roots to the
-    /// collector, before a cycle starts.
-    pub(crate) fn prepare_weak_realms(&mut self) {
+    /// Hand the weak realms and their roots to the collector, before a cycle
+    /// starts; those of the running one and of the ones that native code comes
+    /// back to go to `strong`.
+    pub(crate) fn prepare_weak_realms(&mut self, strong: &mut Vec<ObjectId>) {
         if self.weak_realms.iter().all(Option::is_none) {
             return;
         }
@@ -318,7 +339,11 @@ impl Realm {
             rec.trace(&mut roots);
             roots.extend(self.template_cache.values().filter(|(_, tr, w)| *tr as usize == r && w.alive()).map(|(o, _, _)| *o));
             self.modules.trace_realm(r as u16, &mut roots);
-            list.push((r as u16, roots));
+            if self.left_realms.contains(&(r as u16)) {
+                strong.extend(roots);
+            } else {
+                list.push((r as u16, roots));
+            }
         }
         self.heap.set_weak_realms(list);
     }
@@ -560,5 +585,33 @@ mod tests {
         let r = realm.in_realm(frame, |r| r.eval("var k = 41; spin(); k + Object.keys({ a: 1 }).length", "wait.js").map_err(|e| r.error_to_string(&e)));
         assert!(!realm.realm_collected(frame), "the realm of a running script is gone");
         assert_eq!(r.unwrap().as_number(), Some(42.0));
+    }
+
+    /// Native code that runs another realm for a while has only the number of its own.
+    #[test]
+    fn a_weak_realm_that_native_code_comes_back_to_is_kept() {
+        for stress in [crate::realm::GC_STRESS_FULL, crate::realm::GC_STRESS_INCREMENTAL] {
+            let mut realm = Realm::new();
+            let (frame, other) = (realm.create_realm(), realm.create_realm());
+            realm.in_realm(frame, |r| r.eval("var k = 41", "frame.js").unwrap());
+            realm.set_realm_weak(frame, Vec::new());
+            realm.gcx.stress = stress;
+            // (A function of it on the stack would keep it, too.)
+            realm.gcx.scan = false;
+            realm.in_realm(frame, |r| {
+                r.in_realm(other, |r| {
+                    for _ in 0..40 {
+                        r.eval("for (var i = 0; i < 300; i++) ({ a: [i] })", "other.js").unwrap();
+                    }
+                });
+                assert_eq!(r.current_realm, frame);
+                assert_eq!(r.eval("k", "frame.js").unwrap().as_number(), Some(41.0));
+            });
+            assert!(!realm.realm_collected(frame) && realm.left_realms.is_empty());
+            realm.gcx.stress = 0;
+            realm.gc();
+            realm.gc();
+            assert!(realm.realm_collected(frame), "nothing comes back to it any more");
+        }
     }
 }

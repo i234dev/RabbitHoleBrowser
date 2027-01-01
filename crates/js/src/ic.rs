@@ -212,7 +212,7 @@ impl Realm {
     pub(crate) fn ic_get(&self, ic: &PropIc, recv: &Value) -> Option<&Property> {
         match ic.kind {
             IC_OWN => {
-                let o = self.heap.try_get(recv.as_object()?)?;
+                let o = self.heap.try_get_cached(recv.as_object()?)?;
                 if o.props.shape_id() == ic.shape {
                     o.props.slot(ic.slot)
                 } else {
@@ -220,7 +220,7 @@ impl Realm {
                 }
             }
             IC_PROTO => {
-                let o = self.heap.try_get(recv.as_object()?)?;
+                let o = self.heap.try_get_cached(recv.as_object()?)?;
                 if o.props.shape_id() != ic.shape || !cacheable_receiver(o) {
                     return None;
                 }
@@ -229,7 +229,7 @@ impl Realm {
                     if next.0 != ic.mid {
                         return None;
                     }
-                    let m = self.heap.try_get(next)?;
+                    let m = self.heap.try_get_cached(next)?;
                     if m.props.shape_id() != ic.mid_shape {
                         return None;
                     }
@@ -238,7 +238,7 @@ impl Realm {
                 if next.0 != ic.holder {
                     return None;
                 }
-                let h = self.heap.try_get(next)?;
+                let h = self.heap.try_get_cached(next)?;
                 if h.props.shape_id() == ic.holder_shape {
                     h.props.slot(ic.slot)
                 } else {
@@ -249,7 +249,7 @@ impl Realm {
                 if self.prim_proto(recv)?.0 != ic.holder {
                     return None;
                 }
-                let h = self.heap.try_get(ObjectId(ic.holder))?;
+                let h = self.heap.try_get_cached(ObjectId(ic.holder))?;
                 if h.props.shape_id() == ic.holder_shape {
                     h.props.slot(ic.slot)
                 } else {
@@ -257,11 +257,11 @@ impl Realm {
                 }
             }
             IC_PROTO_DEEP => {
-                let o = self.heap.try_get(recv.as_object()?)?;
+                let o = self.heap.try_get_cached(recv.as_object()?)?;
                 if o.props.shape_id() != ic.shape || o.proto?.0 != ic.mid || crate::shape::proto_epoch() != ic.mid_shape || !cacheable_receiver(o) {
                     return None;
                 }
-                let h = self.heap.try_get(ObjectId(ic.holder))?;
+                let h = self.heap.try_get_cached(ObjectId(ic.holder))?;
                 if h.props.shape_id() == ic.holder_shape {
                     h.props.slot(ic.slot)
                 } else {
@@ -269,7 +269,7 @@ impl Realm {
                 }
             }
             IC_ABSENT => {
-                let o = self.heap.try_get(recv.as_object()?)?;
+                let o = self.heap.try_get_cached(recv.as_object()?)?;
                 if o.props.shape_id() != ic.shape || o.proto.map(|p| p.0).unwrap_or(NO_OBJ) != ic.mid || crate::shape::proto_epoch() != ic.mid_shape || !cacheable_receiver(o) {
                     return None;
                 }
@@ -284,7 +284,7 @@ impl Realm {
     /// from object `recv`.
     #[inline]
     pub(crate) fn mega_get(&self, recv: &Value, key: u64) -> Option<PropIc> {
-        let o = self.heap.try_get(recv.as_object()?)?;
+        let o = self.heap.try_get_cached(recv.as_object()?)?;
         let shape = o.props.shape_id();
         let e = self.mega.get(mega_index(shape, proto_word(o), key))?;
         if e.shape == shape && e.key == key && e.ic.kind != IC_NONE {
@@ -301,7 +301,7 @@ impl Realm {
             return;
         }
         let (Some(id), Some(kb)) = (recv.as_object(), mega_word(key)) else { return };
-        let Some(o) = self.heap.try_get(id) else { return };
+        let Some(o) = self.heap.try_get_cached(id) else { return };
         let (shape, proto) = (o.props.shape_id(), proto_word(o));
         if self.mega.is_empty() {
             self.mega = vec![MegaEntry::default(); 1 << MEGA_BITS];
@@ -320,7 +320,7 @@ impl Realm {
             return;
         }
         let (Some((shape, _)), Some(id), PropertyKey::String(k)) = (before, recv.as_object(), key) else { return };
-        let Some(proto) = self.heap.try_get(id).map(proto_word) else { return };
+        let Some(proto) = self.heap.try_get_cached(id).map(proto_word) else { return };
         if self.mega.is_empty() {
             self.mega = vec![MegaEntry::default(); 1 << MEGA_BITS];
         }
@@ -342,7 +342,7 @@ impl Realm {
             if n > MAX_CHAIN {
                 return None;
             }
-            let h = self.heap.try_get(c)?;
+            let h = self.heap.try_get_cached(c)?;
             if !plain_kind(&h.kind) || matches!(h.kind, ObjectKind::Array { .. } | ObjectKind::String(_)) {
                 return None;
             }
@@ -367,7 +367,7 @@ impl Realm {
             if n > MAX_CHAIN {
                 return false;
             }
-            let Some(h) = self.heap.try_get(c) else { return false };
+            let Some(h) = self.heap.try_get_cached(c) else { return false };
             if !plain_kind(&h.kind) || matches!(h.kind, ObjectKind::Array { .. } | ObjectKind::String(_)) {
                 return false;
             }
@@ -574,7 +574,7 @@ impl Realm {
     /// The setter an `IC_SETTER` record finds for `recv`, if still valid.
     #[inline]
     pub(crate) fn ic_setter(&self, ic: &PropIc, recv: &Value) -> Option<ObjectId> {
-        let o = self.heap.try_get(recv.as_object()?)?;
+        let o = self.heap.try_get_cached(recv.as_object()?)?;
         if o.props.shape_id() != ic.shape || !cacheable_receiver(o) {
             return None;
         }
@@ -584,7 +584,7 @@ impl Realm {
             if o.proto?.0 != ic.mid || crate::shape::proto_epoch() != ic.mid_shape {
                 return None;
             }
-            let h = self.heap.try_get(ObjectId(ic.holder))?;
+            let h = self.heap.try_get_cached(ObjectId(ic.holder))?;
             if h.props.shape_id() != ic.holder_shape {
                 return None;
             }
@@ -599,7 +599,7 @@ impl Realm {
     /// The receiver and its prototype chain still match an `IC_ADD` record.
     #[inline]
     fn ic_add_valid(&self, ic: &PropIc, id: ObjectId) -> bool {
-        let Some(o) = self.heap.try_get(id) else { return false };
+        let Some(o) = self.heap.try_get_cached(id) else { return false };
         if o.props.shape_id() != ic.shape || !o.extensible() || !cacheable_receiver(o) {
             return false;
         }
@@ -610,7 +610,7 @@ impl Realm {
         if p1.0 != ic.holder {
             return false;
         }
-        let Some(h1) = self.heap.try_get(p1) else { return false };
+        let Some(h1) = self.heap.try_get_cached(p1) else { return false };
         if h1.props.shape_id() != ic.holder_shape {
             return false;
         }
@@ -621,7 +621,7 @@ impl Realm {
         if p2.0 != ic.mid {
             return false;
         }
-        let Some(h2) = self.heap.try_get(p2) else { return false };
+        let Some(h2) = self.heap.try_get_cached(p2) else { return false };
         h2.props.shape_id() == ic.mid_shape && h2.proto.is_none()
     }
 
@@ -632,7 +632,7 @@ impl Realm {
         let name = cacheable_key(key)?;
         // The store will settle a pending function prototype first.
         self.unlazy(id);
-        let o = self.heap.try_get(id)?;
+        let o = self.heap.try_get_cached(id)?;
         // A successful array resize leaves the map unchanged. It must not
         // teach the cache to call a setter hidden by the own length.
         if !plain_kind(&o.kind) || (o.kind.has_virtual_length() && name.eq_str("length")) {
@@ -788,7 +788,7 @@ impl Realm {
                 _ => None,
             },
             IC_GLOBAL_OBJ => {
-                let g = self.heap.try_get(self.global)?;
+                let g = self.heap.try_get_cached(self.global)?;
                 let p = if ic.holder_shape != 0 {
                     if g.props.shape_id() != ic.holder_shape {
                         return None;
