@@ -68,6 +68,8 @@ composition, permissions and renderer pool. It manages the profile, network
 stack, cookies, HTTP cache, request filtering, origin storage, file selection
 and downloads. Its browsing-context registry (`app/src/gui/browsing_context.rs`)
 tracks openers, groups, names, origins and the current worker for each window.
+A message between windows that names an origin leaves the browser only while
+the window shows a document of that origin.
 
 ### Renderer processes
 
@@ -87,6 +89,9 @@ addresses and `localhost` use the host itself.
 - Browser-generated pages use `internal:`, separate from web documents.
   Reader view uses the source site's key. A reserved popup can inherit its
   creator's origin for `about:blank`.
+  A blank document with an opaque origin belongs in the process
+  of the document that made it. In a window of another process it gets a
+  private one.
 - A `file://` selection, an opaque document such as a `data:` URL and a
   context without a site key each get a private renderer. An opaque
   navigation after the initial load requires a fresh process.
@@ -136,6 +141,15 @@ in between, and the last picture of the old page stays until the new page has
 one. If the pool has no free place, or the tab shows nothing, the swap comes
 first as described above. A navigation another window starts in this one
 (`ContextNavigate`) also swaps first.
+
+When a window goes to the process of another site, its record keeps the
+identity, group, opener and name of the window and nothing of the document
+it left: the origin is opaque until the new document reports its own.
+Commands sent to the old document end there. Those that follow the
+navigation which moves the window, or came while it showed no document,
+wait for the next one. A `javascript:` address runs only in a process of its
+document's site and never in that of the browser's pages. A page that sends
+its own window to `about:blank` keeps its process and origin there.
 
 In the same process the renderer keeps its page the same way. `pagehide` and
 `unload` run when a document takes the page's place. A load that brings none

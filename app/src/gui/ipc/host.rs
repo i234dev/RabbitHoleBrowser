@@ -1492,13 +1492,37 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
     channel.shutdown();
 }
 
+/// Does this command run a script URL for a document that this process does
+/// not show? The browser's own pages never run one. A document with an opaque
+/// origin is known by its key: only the window that shows it has the same.
+fn foreign_script(scope: &Scope, msg: &ToContent, binding: Option<&WindowBinding>) -> bool {
+    let ToContent::ContextNavigate { id, request, javascript_origin, .. } = msg else { return false };
+    if !scope.restrict || request.url.scheme != "javascript" { return false; }
+    let Some(key) = javascript_origin.as_deref().filter(|_| !scope.is_internal()) else { return true };
+    match policy::origin_site(key) {
+        Some(site) => !scope.keys.contains(&site),
+        None => !shows_origin(binding, *id, key),
+    }
+}
+
+/// Is the document that window `id` shows of this very origin?
+fn shows_origin(binding: Option<&WindowBinding>, id: u64, key: &str) -> bool {
+    binding.and_then(|b| b.registry()).and_then(|registry| registry.info(id)).is_some_and(|window| window.origin_key == key)
+}
+
 /// A context command can name a different site before a network request
 /// exists. Route it here, before the old renderer can load the document.
-fn context_handoff_site(scope: &Scope, msg: &ToContent) -> Option<String> {
-    let ToContent::ContextNavigate { request, blank, .. } = msg else { return None };
+fn context_handoff_site(scope: &Scope, msg: &ToContent, binding: Option<&WindowBinding>) -> Option<String> {
+    let ToContent::ContextNavigate { id, request, blank, .. } = msg else { return None };
     if !scope.restrict { return None; }
     if let Some(seed) = blank {
-        return policy::origin_site(&seed.origin).filter(|site| !scope.keys.contains(site));
+        // File and opaque documents have a process each: the same kind of
+        // process is not the same process. The window's own document tells.
+        let shared = scope.primary_url().is_some() && policy::hosts_blank(&seed.origin, seed.creator.as_deref(), scope);
+        return match policy::origin_site(&seed.origin) {
+            Some(site) => (!scope.keys.contains(&site)).then_some(site),
+            None => (!shared && !shows_origin(binding, *id, &seed.key)).then(|| sites::OPAQUE.into()),
+        };
     }
     match request.url.scheme.as_str() {
         "http" | "https" if !scope.hosts(&request.url) => Some(sites::key_for_url(&request.url)),
@@ -1517,16 +1541,74 @@ fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
         id: 1, ticket: 1, request: Request::get(url(target)), replace: false, blank, javascript_origin: None,
     };
     let inherited = |origin: &str| Some(BlankOrigin {
-        origin: origin.into(), key: origin.into(), file_origin: false, base_url: url(&format!("{origin}/path")), policy: Default::default(),
+        origin: origin.into(), key: origin.into(), file_origin: false, base_url: url(&format!("{origin}/path")), policy: Default::default(), creator: None,
     });
-    let route = |target, blank| context_handoff_site(&a, &navigation(target, blank));
+    let route = |target, blank| context_handoff_site(&a, &navigation(target, blank), None);
     assert_eq!(route("https://b.test/path", None).as_deref(), Some("https://b.test"));
     assert_eq!(route("data:text/plain,page", None).as_deref(), Some(sites::OPAQUE));
     assert_eq!(route("about:blank", inherited("https://b.test")).as_deref(), Some("https://b.test"));
     assert_eq!(route("about:blank", inherited("https://a.test")), None);
     assert_eq!(route("https://a.test/path", None), None);
     assert_eq!(route("javascript:void(0)", None), None);
-    assert_eq!(context_handoff_site(&Scope::new(Vec::new(), false), &navigation("https://b.test/", None)), None);
+    assert_eq!(context_handoff_site(&Scope::new(Vec::new(), false), &navigation("https://b.test/", None), None), None);
+    // An opaque origin has no site: the process of the document that made it
+    // counts, or that of a window that shows the same origin already.
+    let opaque = |key: &str, creator: &str| Some(BlankOrigin {
+        origin: "null".into(), key: key.into(), file_origin: false, base_url: url("https://b.test/path"), policy: Default::default(), creator: Some(creator.into()),
+    });
+    assert_eq!(route("about:blank", opaque("opaque:1:9", "https://a.test")), None);
+    for creator in ["https://b.test", sites::INTERNAL, sites::FILE, sites::OPAQUE] {
+        assert_eq!(route("about:blank", opaque("opaque:1:9", creator)).as_deref(), Some(sites::OPAQUE), "{creator}");
+    }
+    let registry = crate::gui::browsing_context::BrowsingContexts::new(Arc::new(|_, _, _| {}));
+    let binding = registry.reserve_tab(1, 1);
+    let key = registry.info(binding.id).unwrap().origin_key;
+    for kind in [vec![], vec![sites::INTERNAL.into()], vec![sites::FILE.into()], vec!["https://a.test".into()]] {
+        let scope = Scope::new(kind.clone(), true);
+        let creator = kind.first().cloned().unwrap_or(sites::OPAQUE.to_string());
+        let go = |key: &str, creator: &str| {
+            let mut msg = navigation("about:blank", opaque(key, creator));
+            let ToContent::ContextNavigate { id, .. } = &mut msg else { unreachable!() };
+            *id = binding.id;
+            context_handoff_site(&scope, &msg, Some(&binding))
+        };
+        assert_eq!(go(&key, "https://b.test"), None, "{kind:?}");
+        assert_eq!(go("opaque:9:9", "https://b.test").as_deref(), Some(sites::OPAQUE), "{kind:?}");
+        assert_eq!(go("opaque:9:9", &creator).is_none(), scope.primary_url().is_some(), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_script_address_runs_only_in_a_process_of_its_documents_site() {
+    let script = |origin: Option<&str>| ToContent::ContextNavigate {
+        id: 1, ticket: 1, request: Request::get(Url::parse_absolute("javascript:void(0)").unwrap()), replace: false, blank: None,
+        javascript_origin: origin.map(str::to_string),
+    };
+    let scope = |keys: &[&str]| Scope::new(keys.iter().map(|k| k.to_string()).collect(), true);
+    let refused = |scope: &Scope, origin| foreign_script(scope, &script(origin), None);
+    let a = scope(&["https://a.test"]);
+    assert!(!refused(&a, Some("https://a.test")));
+    assert!(!refused(&a, Some("https://www.a.test:8443")));
+    for origin in [None, Some("https://b.test"), Some("http://a.test"), Some("null"), Some("opaque:1:1")] {
+        assert!(refused(&a, origin), "{origin:?}");
+    }
+    for origin in [None, Some("https://a.test"), Some("null"), Some("opaque:1:1")] {
+        assert!(refused(&scope(&[sites::INTERNAL]), origin), "{origin:?}");
+        assert!(refused(&scope(&[]), origin), "{origin:?}");
+    }
+    assert!(!foreign_script(&Scope::new(Vec::new(), false), &script(Some("https://a.test")), None));
+    // An opaque origin is that of the document the window shows, or none here.
+    let registry = crate::gui::browsing_context::BrowsingContexts::new(Arc::new(|_, _, _| {}));
+    let binding = registry.reserve_tab(1, 1);
+    let key = registry.info(binding.id).unwrap().origin_key;
+    let to_window = |key: &str| {
+        let ToContent::ContextNavigate { ticket, request, replace, blank, .. } = script(None) else { unreachable!() };
+        ToContent::ContextNavigate { id: binding.id, ticket, request, replace, blank, javascript_origin: Some(key.to_string()) }
+    };
+    assert!(!foreign_script(&a, &to_window(&key), Some(&binding)));
+    assert!(!foreign_script(&scope(&[]), &to_window(&key), Some(&binding)));
+    assert!(foreign_script(&a, &to_window("opaque:9:9"), Some(&binding)));
+    assert!(foreign_script(&scope(&[sites::INTERNAL]), &to_window(&key), Some(&binding)));
 }
 
 /// Drains the tab's inbox into the channel; on `Shutdown` (the handle was
@@ -1542,7 +1624,14 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             Inbox::Load { .. } | Inbox::Download(_) | Inbox::TilesReady | Inbox::Network => continue,
         };
         if matches!(&msg, ToContent::ContextNavigate { .. }) {
-            if let Some(site) = context_handoff_site(&process.scope(), &msg) {
+            if foreign_script(&process.scope(), &msg, entry.binding.as_ref()) {
+                process.refuse("context navigation", "a script address for a document of another process");
+                if let ToContent::ContextNavigate { id, ticket, .. } = msg {
+                    if let Some(binding) = entry.binding.as_ref().filter(|binding| binding.id == id) { binding.acknowledge(ticket); }
+                }
+                continue;
+            }
+            if let Some(site) = context_handoff_site(&process.scope(), &msg, entry.binding.as_ref()) {
                 if !handed_off {
                     (entry.sink)(tab, epoch, FromContent::ContextHandoff { site, command: msg });
                     continue;
@@ -3285,9 +3374,12 @@ fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: 
         }
         RpcCall::Acknowledge { id, ticket } => RpcReply::Bool(id == binding.id && binding.acknowledge(ticket)),
         RpcCall::PrepareBlank { id, ticket } => {
-            // The blank a process installs must be of a site it hosts.
-            let origin = binding.registry().and_then(|registry| registry.prepared_origin(id, ticket));
-            let hosted = origin.is_some_and(|origin| policy::allow_document_origin(&origin, scope));
+            // The blank a process installs must be of a site it hosts, or made
+            // there. One with an opaque origin from elsewhere goes to a process
+            // without a site, which the command was sent to for that alone.
+            let seed = binding.registry().and_then(|registry| registry.prepared_seed(id, ticket));
+            let hosted = seed.is_some_and(|seed| policy::hosts_blank(&seed.origin, seed.creator.as_deref(), scope)
+                || seed.origin == "null" && (scope.keys.is_empty() || shows_origin(Some(binding), id, &seed.key)));
             RpcReply::Bool(id == binding.id && hosted && binding.prepare_blank(ticket))
         }
         RpcCall::AllowJavascript { id, ticket } => RpcReply::Bool(id == binding.id && binding.allow_javascript(ticket)),
@@ -7443,6 +7535,50 @@ pub(crate) mod tests {
         let same_fast = mean(20, 100, &format!("{a}png"), &a);
         let cross_fast = mean(20, 200, &format!("{b}/png"), &a);
         eprintln!("ORB, prompt server, head to end of body: same-origin {same_fast:?}, cross-origin image {cross_fast:?} per request");
+    }
+
+    /// What the process of `https://b.test` installs in its window when a
+    /// document with an opaque origin in the process of `creator` sends it to
+    /// a blank one.
+    fn prepares_blank_of(creator: &str) -> bool {
+        use crate::gui::browsing_context::BrowsingContexts;
+        use rabbithole_engine::script::WindowOpenRequest;
+        let (sink, _sent) = sink();
+        let registry = BrowsingContexts::new(sink.clone());
+        let source = registry.reserve_tab_in(1, 1, Some(creator));
+        let host = source.context().host;
+        let at = u("https://a.test/page");
+        host.document_changed(source.id, at.clone(), "null".into(), Default::default());
+        registry.presses(1).grant();
+        let window = host.open(WindowOpenRequest {
+            source: source.id, source_origin: "null".into(), source_url: at.clone(), source_base_url: at, url: None, name: "w".into(),
+            noopener: false, noreferrer: false, activated: false, policy: Default::default(),
+        }).unwrap();
+        let binding = registry.popup_binding_in(window, 2, 1, Some("https://b.test")).unwrap();
+        binding.context().host.document_changed(window, u("https://b.test/"), "https://b.test".into(), Default::default());
+        let (tx, rx) = channel();
+        registry.attach(window, 2, 1, tx, true);
+        binding.ready();
+        assert!(host.navigate(source.id, window, u("about:blank"), false));
+        let Ok(Inbox::Ui(ToContent::ContextNavigate { ticket, .. })) = rx.try_recv() else { panic!("the navigation") };
+
+        let mut cfg = config(ViewSize::new(320, 240, 1.0));
+        let (process, _peer) = rig(&["https://b.test"], true, &cfg);
+        cfg.window_context = Some(binding);
+        let entry = tab_entry(&cfg, sink, Default::default());
+        let call = |call| run_window_call(&process, &process.scope(), &entry, entry.binding.as_ref().unwrap(), entry.host.as_deref().unwrap(), call);
+        assert!(matches!(call(RpcCall::Acknowledge { id: window, ticket }), RpcReply::Bool(true)));
+        let RpcReply::Bool(prepared) = call(RpcCall::PrepareBlank { id: window, ticket }) else { panic!("no answer") };
+        assert_eq!(registry.info(window).unwrap().origin, if prepared { "null" } else { "https://b.test" });
+        prepared
+    }
+
+    #[test]
+    fn a_process_prepares_only_blank_documents_made_by_its_site() {
+        assert!(prepares_blank_of("https://b.test"));
+        for creator in ["https://a.test", sites::INTERNAL, sites::OPAQUE, sites::FILE] {
+            assert!(!prepares_blank_of(creator), "{creator}");
+        }
     }
 
     #[test]

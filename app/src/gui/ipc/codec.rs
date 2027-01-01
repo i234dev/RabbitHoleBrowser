@@ -612,7 +612,7 @@ impl Encode for BlankOrigin {
 }
 impl Decode for BlankOrigin {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, file_origin: bool::decode(r)?, base_url: Url::decode(r)?, policy: WindowPolicy::decode(r)? })
+        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, file_origin: bool::decode(r)?, base_url: Url::decode(r)?, policy: WindowPolicy::decode(r)?, creator: None })
     }
 }
 
@@ -2355,7 +2355,7 @@ mod tests {
             T::Navigate { request: request(), push_history: true },
             T::ContextNavigate {
                 id: 7, ticket: 9, request: request(), replace: true,
-                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), file_origin: false, base_url: url("https://example.test/base"), policy: Default::default() }),
+                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), file_origin: false, base_url: url("https://example.test/base"), policy: Default::default(), creator: None }),
                 javascript_origin: Some("https://example.test".into()),
             },
             T::ContextMessage { id: 1, ticket: 2, message: WindowMessage { source: 3, data: "{\"a\":1}".into(), origin: "https://example.test".into(), target_origin_key: Some("key".into()) } },

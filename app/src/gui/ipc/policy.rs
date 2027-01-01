@@ -95,6 +95,11 @@ impl Scope {
         !sites::is_opaque(&key) && self.keys.iter().any(|k| *k == key)
     }
 
+    /// Is this the process of the pages the browser makes?
+    pub fn is_internal(&self) -> bool {
+        self.hosts_key(sites::INTERNAL)
+    }
+
     fn hosts_key(&self, key: &str) -> bool {
         self.keys.iter().any(|k| k == key)
     }
@@ -322,6 +327,19 @@ pub fn allow_document_origin(origin: &str, scope: &Scope) -> bool {
     origin_site(origin).is_some_and(|key| scope.hosts_key(&key))
 }
 
+/// May the process show a blank document of `origin` that a document in the
+/// process of `creator` made? One with an origin belongs to its site. An
+/// opaque origin names none: it belongs where it was made.
+pub fn hosts_blank(origin: &str, creator: Option<&str>, scope: &Scope) -> bool {
+    if !scope.restrict {
+        return true;
+    }
+    match origin_site(origin) {
+        Some(site) => scope.hosts_key(&site),
+        None => origin == "null" && creator.is_some_and(|key| scope.hosts_key(key)),
+    }
+}
+
 /// May the process read `file:` URLs?
 pub fn allow_file(scope: &Scope) -> bool {
     !scope.restrict || scope.hosts_key("file://")
@@ -376,6 +394,21 @@ mod tests {
             let creator = if dest.is_navigation() { "https://parent.test" } else { own };
             assert_eq!(plan.request.client().creator().unwrap().origin(), creator);
         }
+    }
+
+    #[test]
+    fn a_blank_document_belongs_to_its_site_or_where_it_was_made() {
+        let (a, internal) = (scope(&["https://a.test"]), scope(&[sites::INTERNAL]));
+        assert!(hosts_blank("https://www.a.test", None, &a));
+        assert!(!hosts_blank("https://b.test", Some("https://a.test"), &a));
+        assert!(hosts_blank("null", Some("https://a.test"), &a));
+        for creator in [None, Some("https://b.test"), Some(sites::INTERNAL), Some(sites::OPAQUE)] {
+            assert!(!hosts_blank("null", creator, &a), "{creator:?}");
+        }
+        assert!(!hosts_blank("null", Some("https://a.test"), &internal));
+        assert!(!hosts_blank("https://a.test", Some("https://a.test"), &internal));
+        assert!(!hosts_blank("not an origin", Some("https://a.test"), &a));
+        assert!(hosts_blank("null", None, &Scope::new(Vec::new(), false)));
     }
 
     #[test]

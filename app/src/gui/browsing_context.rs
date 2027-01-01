@@ -9,6 +9,7 @@ use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMes
 use rabbithole_engine::LocalStorage;
 use super::content::{FromContent, Inbox, Sink, ToContent};
 use super::app_links;
+use super::ipc::sites;
 use super::popup::{Blocked, Presses};
 use super::popup::LINK_ACTIVATION;
 use super::tab::ACTIVATION;
@@ -33,6 +34,9 @@ pub struct BlankOrigin {
     pub file_origin: bool,
     pub base_url: Url,
     pub policy: WindowPolicy,
+    /// The key of the process of the document that made it, by the browser's
+    /// record: an opaque origin does not say. It stays in the browser.
+    pub creator: Option<String>,
 }
 /// What a content worker asks of the context owner. In the browser process
 /// the owner is [`BrowsingContexts`] itself; in a renderer process these
@@ -112,6 +116,8 @@ struct Record {
     creator_owner: (u64,u64),
     route: Option<Sender<Inbox>>,
     site_routing: bool,
+    /// The key of the process `owner` runs in, under the site process model.
+    site: Option<String>,
     handoff: Option<u64>,
     ready: bool,
     queued: VecDeque<ToContent>,
@@ -130,7 +136,12 @@ struct Record {
     prepared: Option<Prepared>,
 }
 struct Prepared { ticket: u64, blank: Option<BlankOrigin>, javascript: Option<String> }
-struct Pending { bytes:usize, owner:Option<(u64,u64)>, blank:Option<BlankOrigin>, javascript:Option<String> }
+/// `shown`: a document was shown when the command came, which is for that one.
+struct Pending { bytes:usize, owner:Option<(u64,u64)>, blank:Option<BlankOrigin>, javascript:Option<String>, shown:bool }
+/// What left a window's queue without being sent, still counted in the totals.
+#[derive(Default)]
+#[must_use]
+struct Dropped { bytes:usize, commands:usize }
 #[derive(Default)]
 struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record>, sessions:BTreeMap<u64,Session>, presses:BTreeMap<u64,Arc<Presses>>, blocked:BTreeMap<u64,Blocked>, seeds:BTreeMap<u64,LocalStorage>, session_total:Arc<rabbithole_engine::SessionTotal> }
 pub struct BrowsingContexts { state: Mutex<State>, sink: Sink, nonce: u64 }
@@ -141,22 +152,55 @@ impl BrowsingContexts {
     }
     fn opaque(&self, state: &mut State) -> String { state.opaque += 1; format!("opaque:{}:{}",self.nonce,state.opaque) }
     fn blank() -> Url { Url::parse_absolute("about:blank").unwrap() }
-    pub fn reserve_tab(self: &Arc<Self>, tab: u64, epoch: u64) -> WindowBinding {
+    #[cfg(test)]
+    pub fn reserve_tab(self: &Arc<Self>, tab: u64, epoch: u64) -> WindowBinding { self.reserve_tab_in(tab, epoch, None) }
+    /// `site`: the key of the process the tab will run in, under the site
+    /// process model.
+    pub fn reserve_tab_in(self: &Arc<Self>, tab: u64, epoch: u64, site: Option<&str>) -> WindowBinding {
         let mut s=self.state.lock().unwrap();
-        if let Some((&id,r))=s.records.iter_mut().find(|(_,r)|!r.info.closed&&r.owner.is_some_and(|(owner,_)|owner==tab)) {
-            r.owner=Some((tab,epoch));r.route=None;r.ready=false;
+        let known=s.records.iter().find(|(_,r)|!r.info.closed&&r.owner.is_some_and(|(owner,_)|owner==tab)).map(|(&id,_)|id);
+        if let Some(id)=known {
+            if Self::leaves_site(&s.records[&id],site){self.leave_document(&mut s,id);}
+            let r=s.records.get_mut(&id).unwrap();
+            r.owner=Some((tab,epoch));r.route=None;r.ready=false;r.site=site.map(str::to_string);
             return WindowBinding{loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch};
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
-        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new(),policy:Default::default() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,press:None,pending:BTreeMap::new(),pending_bytes:0 });
+        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new(),policy:Default::default() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,site:site.map(str::to_string),handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,press:None,pending:BTreeMap::new(),pending_bytes:0 });
         WindowBinding { loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
+    /// Does the window go to a process of another site? One without a site is
+    /// private to its document: the next one there is always another.
+    fn leaves_site(r:&Record,site:Option<&str>)->bool{
+        r.site.as_deref()!=site||site.is_some_and(|site|sites::is_opaque(site)||site==sites::FILE)
+    }
+    /// The window leaves its document for the process of another site. Nothing
+    /// there speaks for that document, and what was sent to it ends here. What
+    /// follows a navigation that moves the window is for the next document, as
+    /// is what came while none was shown.
+    fn leave_document(&self,s:&mut State,id:u64){
+        let key=self.opaque(s);
+        let (bytes,count)={let r=s.records.get_mut(&id).unwrap();
+            r.info.url=Self::blank();r.info.base_url=Self::blank();r.info.origin="null".into();r.info.origin_key=key;r.info.file_origin=false;r.prepared=None;
+            if r.handoff.is_some(){return;}
+            let Record{queued,pending,..}=r;let (mut bytes,mut count)=(0,0);
+            queued.retain(|command|{
+                let ticket=Self::ticket_of(command);
+                if pending.get(&ticket).is_some_and(|p|!p.shown&&p.javascript.is_none()){return true;}
+                if let Some(p)=pending.remove(&ticket){bytes+=p.bytes;count+=1;}
+                false
+            });
+            r.pending_bytes-=bytes;(bytes,count)
+        };s.pending_bytes-=bytes;s.pending_commands-=count;
+    }
+    #[cfg(test)]
+    pub fn popup_binding(self: &Arc<Self>, id:u64, tab:u64, epoch:u64) -> Option<WindowBinding> { self.popup_binding_in(id, tab, epoch, None) }
     /// UI adopts an already reserved popup, never a second context identity.
-    pub fn popup_binding(self: &Arc<Self>, id:u64, tab:u64, epoch:u64) -> Option<WindowBinding> {
+    pub fn popup_binding_in(self: &Arc<Self>, id:u64, tab:u64, epoch:u64, site: Option<&str>) -> Option<WindowBinding> {
         let mut s=self.state.lock().unwrap();let r=s.records.get_mut(&id)?;
         if r.info.closed || !r.script_opened || r.owner.is_some() { return None; }
-        r.owner=Some((tab,epoch));
+        r.owner=Some((tab,epoch));r.site=site.map(str::to_string);
         if let Some(seed)=s.seeds.remove(&id){s.sessions.insert(tab,Arc::new(Mutex::new(seed)));}
         Some(WindowBinding {loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
     }
@@ -178,27 +222,28 @@ impl BrowsingContexts {
     pub fn press_at(&self,id:u64)->Option<std::time::Instant>{self.state.lock().unwrap().records.get(&id)?.press}
     pub(crate) fn attach(&self,id:u64,tab:u64,epoch:u64,tx:Sender<Inbox>,site_routing:bool) {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};
-        if !r.info.closed&&r.owner==Some((tab,epoch)){r.route=Some(tx);r.site_routing=site_routing;Self::dispatch(r);}
+        if !r.info.closed&&r.owner==Some((tab,epoch)){r.route=Some(tx);r.site_routing=site_routing;let dropped=Self::dispatch(r);Self::release(&mut s,dropped);}
     }
     /// No external commands run until the initial/replacement document exists.
     pub(crate) fn ready(&self,id:u64,tab:u64,epoch:u64){
         let focus={let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};
             if r.info.closed||r.owner!=Some((tab,epoch))||r.ready{return;}
             r.ready=true;
-            Self::dispatch(r);
-            let notify=r.focus_when_attached&&!r.focus_notified;r.focus_notified|=notify;notify
+            let dropped=Self::dispatch(r);
+            let notify=r.focus_when_attached&&!r.focus_notified;r.focus_notified|=notify;
+            Self::release(&mut s,dropped);notify
         };
         if focus{(self.sink)(tab,epoch,FromContent::FocusContext(id));}
     }
     pub(crate) fn acknowledge(&self,id:u64,tab:u64,epoch:u64,ticket:u64)->bool{
-        let mut s=self.state.lock().unwrap();let (bytes,current)={let Some(r)=s.records.get_mut(&id)else{return false};
+        let mut s=self.state.lock().unwrap();let (bytes,current,dropped)={let Some(r)=s.records.get_mut(&id)else{return false};
             if r.pending.get(&ticket).is_none_or(|p|p.owner!=Some((tab,epoch))){return false;}
             let p=r.pending.remove(&ticket).unwrap();r.pending_bytes-=p.bytes;
             let current=!r.info.closed&&r.owner==Some((tab,epoch));
             r.prepared=current.then_some(Prepared{ticket,blank:p.blank,javascript:p.javascript});
-            if current{Self::dispatch(r);}
-            (p.bytes,current)
-        };s.pending_bytes-=bytes;s.pending_commands-=1;current
+            let dropped=if current{Self::dispatch(r)}else{Dropped::default()};
+            (p.bytes,current,dropped)
+        };s.pending_bytes-=bytes;s.pending_commands-=1;Self::release(&mut s,dropped);current
     }
 
     /// Keep later context commands in the browser until the new document is
@@ -240,12 +285,14 @@ impl BrowsingContexts {
         record.pending_bytes -= pending.bytes;
         // If admission refused the move, the old document can still accept
         // commands. A failed replacement will instead report its own crash.
+        let mut dropped = Dropped::default();
         if !record.info.closed && record.owner == Some((tab, epoch)) && record.route.is_some() {
             record.ready = true;
-            Self::dispatch(record);
+            dropped = Self::dispatch(record);
         }
         state.pending_bytes -= pending.bytes;
         state.pending_commands -= 1;
+        Self::release(&mut state, dropped);
     }
     pub(crate) fn renderer_gone(&self,id:u64,tab:u64,epoch:u64){
         let mut s=self.state.lock().unwrap();let (bytes,count)={let Some(r)=s.records.get_mut(&id)else{return};
@@ -273,10 +320,10 @@ impl BrowsingContexts {
     pub fn owner(&self,id:u64)->Option<(u64,u64)>{self.state.lock().unwrap().records.get(&id).and_then(|r|r.owner)}
     pub fn creator_tab(&self,id:u64)->Option<u64>{self.creator(id).map(|(tab,_)|tab)}
     pub(crate) fn creator(&self,id:u64)->Option<(u64,u64)>{self.state.lock().unwrap().records.get(&id).map(|r|r.creator_owner)}
-    /// The origin of the blank document prepared for `ticket`.
-    pub(crate) fn prepared_origin(&self,id:u64,ticket:u64)->Option<String>{
+    /// The blank document prepared for `ticket`.
+    pub(crate) fn prepared_seed(&self,id:u64,ticket:u64)->Option<BlankOrigin>{
         let s=self.state.lock().unwrap();let p=s.records.get(&id)?.prepared.as_ref()?;
-        if p.ticket!=ticket{return None;}p.blank.as_ref().map(|seed|seed.origin.clone())
+        if p.ticket!=ticket{return None;}p.blank.clone()
     }
     pub(crate) fn prepare_blank(&self,id:u64,tab:u64,epoch:u64,ticket:u64)->bool{
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
@@ -297,15 +344,35 @@ impl BrowsingContexts {
     fn allowed_url(url:&Url)->bool{Self::url_bytes(url)<=MAX_URL_BYTES&&(matches!(url.scheme.as_str(),"http"|"https"|"data"|"javascript")||url.is_blank_document())}
     fn app_url(url:&Url)->bool{app_links::taken(url)&&Self::url_bytes(url)<=MAX_URL_BYTES}
     fn ticket_of(command:&ToContent)->u64{match command{ToContent::ContextNavigate{ticket,..}|ToContent::ContextMessage{ticket,..}=>*ticket,_=>unreachable!("only context commands are queued")}}
-    fn dispatch(record: &mut Record) {
-        if record.handoff.is_some() { return; }
-        let Some(owner) = record.owner.filter(|_| record.ready && !record.info.closed) else { return };
-        let Some(tx) = record.route.clone() else { return };
+    /// Is this a message for another document than the one the window shows?
+    fn misaddressed(record: &Record, command: &ToContent) -> bool {
+        matches!(command, ToContent::ContextMessage { message, .. }
+            if message.target_origin_key.as_ref().is_some_and(|key| *key != record.info.origin_key))
+    }
+    /// Give back what `dispatch` dropped.
+    fn release(state: &mut State, dropped: Dropped) {
+        state.pending_bytes -= dropped.bytes;
+        state.pending_commands -= dropped.commands;
+    }
+    /// Send what waits to the document the window shows. A message addressed
+    /// to another origin ends here: its process is not given it to refuse.
+    fn dispatch(record: &mut Record) -> Dropped {
+        let mut dropped = Dropped::default();
+        if record.handoff.is_some() { return dropped; }
+        let Some(owner) = record.owner.filter(|_| record.ready && !record.info.closed) else { return dropped };
+        let Some(tx) = record.route.clone() else { return dropped };
         // Site processes must check the next navigation before any commands
         // behind it can leave the browser. The rest can use the existing FIFO.
-        if record.site_routing && record.pending.values().any(|p| p.owner == Some(owner)) { return; }
+        if record.site_routing && record.pending.values().any(|p| p.owner == Some(owner)) { return dropped; }
         while let Some(command) = record.queued.pop_front() {
             let ticket = Self::ticket_of(&command);
+            if Self::misaddressed(record, &command) {
+                let bytes = record.pending.remove(&ticket).unwrap().bytes;
+                record.pending_bytes -= bytes;
+                dropped.bytes += bytes;
+                dropped.commands += 1;
+                continue;
+            }
             match tx.send(Inbox::Ui(command)) {
                 Ok(()) => record.pending.get_mut(&ticket).unwrap().owner = Some(owner),
                 Err(std::sync::mpsc::SendError(Inbox::Ui(command))) => {
@@ -318,14 +385,17 @@ impl BrowsingContexts {
             }
             if record.site_routing { break; }
         }
+        dropped
     }
     fn enqueue(s:&mut State,target:u64,bytes:usize,blank:Option<BlankOrigin>,javascript:Option<String>,command:impl FnOnce(u64)->ToContent)->bool{
         let Some(r)=s.records.get(&target)else{return false};
         if r.info.closed||r.pending.len()>=MAX_PENDING||bytes>MAX_CONTEXT_BYTES.saturating_sub(r.pending_bytes)||bytes>MAX_GLOBAL_BYTES.saturating_sub(s.pending_bytes)||s.pending_commands>=MAX_GLOBAL_COMMANDS{return false;}
         let Some(ticket)=s.ticket.checked_add(1)else{return false};s.ticket=ticket;s.pending_bytes+=bytes;s.pending_commands+=1;
-        let r=s.records.get_mut(&target).unwrap();r.pending_bytes+=bytes;r.pending.insert(ticket,Pending{bytes,owner:None,blank,javascript});
+        let r=s.records.get_mut(&target).unwrap();r.pending_bytes+=bytes;let shown=r.ready;r.pending.insert(ticket,Pending{bytes,owner:None,blank,javascript,shown});
         r.queued.push_back(command(ticket));
-        Self::dispatch(r);
+        let dropped=Self::dispatch(r);
+        // (Whoever sends it is not told of what became of it.)
+        Self::release(s,dropped);
         true
     }
     /// The request of the document `from` for `url`.
@@ -342,7 +412,7 @@ impl BrowsingContexts {
         if !Self::related(s,source,target)||!Self::allowed_url(&url){return false;}
         let from=s.records[&source].info.clone();let to=&s.records[&target].info;
         if url.scheme=="javascript"&&from.origin_key!=to.origin_key{return false;}
-        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),file_origin:from.file_origin,base_url:base_override.unwrap_or(&from.base_url).clone(),policy:from.policy.clone().for_navigation()})}else{None};
+        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),file_origin:from.file_origin,base_url:base_override.unwrap_or(&from.base_url).clone(),policy:from.policy.clone().for_navigation(),creator:s.records[&source].site.clone()})}else{None};
         let javascript_origin=if url.scheme=="javascript"{Some(from.origin_key.clone())}else{None};
         let request=Self::request_of(&from,url,noreferrer);
         let bytes=Self::url_bytes(&request.url)
@@ -404,7 +474,7 @@ impl WindowHost for RendererWindowHost {
         };
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name,policy:source_info.policy.for_new_window()},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background&&press.at.elapsed()<ACTIVATION,press:Some(press.at),pending:BTreeMap::new(),pending_bytes:0});
+        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name,policy:source_info.policy.for_new_window()},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,site:None,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background&&press.at.elapsed()<ACTIVATION,press:Some(press.at),pending:BTreeMap::new(),pending_bytes:0});
         if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
@@ -610,6 +680,117 @@ mod tests {
         assert!(replacement.acknowledge(ticket));
         assert_eq!(registry.state.lock().unwrap().pending_bytes, 0);
     }
+    #[test]
+    fn a_command_for_a_shown_document_ends_when_its_window_goes_to_another_site(){
+        for (site,leaves) in [("https://example.test",false),("https://other.test",true),(sites::INTERNAL,true),(sites::OPAQUE,true)]{
+            let registry=registry();let page=registry.reserve_tab_in(1,1,Some("https://example.test"));let host=page.context().host;let own="https://one.example.test";
+            host.document_changed(page.id,url("https://one.example.test/page"),own.into(),Default::default());
+            let (tx,rx)=std::sync::mpsc::channel();registry.attach(page.id,1,1,tx,true);registry.ready(page.id,1,1);
+            // The first is with the page; the others wait for its answer.
+            assert!(host.post_message(page.id,page.id,"first".into(),None));
+            assert!(host.navigate(page.id,page.id,url("javascript:void(0)"),false));
+            assert!(host.post_message(page.id,page.id,"last".into(),None));
+            assert!(matches!(rx.try_recv(),Ok(Inbox::Ui(ToContent::ContextMessage{..}))));assert!(rx.try_recv().is_err());
+
+            let next=registry.reserve_tab_in(1,2,Some(site));page.renderer_gone();
+            let (tx,rx)=std::sync::mpsc::channel();registry.attach(page.id,1,2,tx,true);
+            let info=registry.info(page.id).unwrap();
+            assert_eq!((info.origin.as_str(),info.origin_key.as_str())==(own,own),!leaves,"{site}");
+            assert_eq!(info.url.is_blank_document()&&info.base_url.is_blank_document(),leaves,"{site}");
+            next.context().host.document_changed(page.id,url("about:blank"),"null".into(),Default::default());next.ready();
+            let came=match rx.try_recv(){Ok(Inbox::Ui(ToContent::ContextNavigate{..}))=>true,Err(_)=>false,Ok(_)=>panic!("another command")};
+            assert_eq!(came,!leaves,"{site}");
+            let state=registry.state.lock().unwrap();
+            assert_eq!((state.pending_bytes==0,state.pending_commands),(leaves,if leaves{0}else{2}),"{site}");
+        }
+    }
+
+    #[test]
+    fn a_window_in_another_process_does_not_act_as_the_document_before(){
+        let own="https://one.example.test";
+        for handed_over in [false,true]{
+            let registry=registry();let page=registry.reserve_tab_in(1,1,Some("https://example.test"));let host=page.context().host;
+            host.document_changed(page.id,url("https://one.example.test/page?token=1"),own.into(),Default::default());
+            let (to_page,messages)=std::sync::mpsc::channel();registry.attach(page.id,1,1,to_page,false);page.ready();
+            let child=pressed(&registry,&host).open(request(page.id,own,"auth")).unwrap();
+            let first=registry.popup_binding_in(child,2,1,Some("https://example.test")).unwrap();
+            let (tx,rx)=std::sync::mpsc::channel();registry.attach(child,2,1,tx,true);first.ready();
+            first.context().host.document_changed(child,url("https://one.example.test/child"),own.into(),Default::default());
+            if handed_over{
+                assert!(host.navigate(page.id,child,url("https://other.test/"),false));
+                let Ok(Inbox::Ui(command))=rx.try_recv()else{panic!("the navigation")};
+                assert!(registry.claim_handoff(child,2,1,BrowsingContexts::ticket_of(&command)));
+            }
+            let next=registry.reserve_tab_in(2,2,Some("https://other.test"));let its=next.context().host;
+            let strange=||{
+                assert!(!its.navigate(child,page.id,url("javascript:0"),false));
+                assert!(!its.set_name(child,page.id,"named".into()));
+                let seen=its.info(page.id).unwrap();assert_eq!((seen.origin.as_str(),seen.origin_key.as_str(),seen.url.to_string().as_str()),("null","","about:blank"));
+                let itself=its.info(child).unwrap();assert_eq!((itself.origin.as_str(),itself.url.to_string().as_str(),itself.base_url.to_string().as_str(),itself.file_origin),("null","about:blank","about:blank",false));
+                assert_eq!((itself.opener,itself.name.as_str()),(Some(page.id),"auth"));
+                assert!(its.open(request(child,own,"")).is_none());
+                assert!(its.post_message(child,page.id,"x".into(),None));
+                let Ok(Inbox::Ui(ToContent::ContextMessage{message,..}))=messages.try_recv()else{panic!("the message")};
+                assert_eq!(message.origin,"null");
+            };
+            strange();
+            its.document_changed(child,url("about:blank"),own.into(),Default::default());
+            strange();
+            its.document_changed(child,url("https://other.test/"),"https://other.test".into(),Default::default());
+            assert_eq!(registry.info(child).unwrap().origin,"https://other.test");
+        }
+    }
+
+    #[test]
+    fn a_message_for_a_document_still_to_come_waits_for_it_in_another_process(){
+        let registry=registry();let opener=parent(&registry);let host=opener.context().host;
+        let child=pressed(&registry,&host).open(request(opener.id,"https://one.example.test","auth")).unwrap();
+        registry.popup_binding_in(child,2,1,Some("https://example.test")).unwrap();
+        assert!(host.post_message(opener.id,child,"payload".into(),None));
+        assert!(host.navigate(opener.id,child,url("javascript:void(0)"),false));
+        let next=registry.reserve_tab_in(2,2,Some("https://other.test"));
+        let (tx,rx)=std::sync::mpsc::channel();registry.attach(child,2,2,tx,true);
+        next.context().host.document_changed(child,url("https://other.test/"),"https://other.test".into(),Default::default());next.ready();
+        let Ok(Inbox::Ui(ToContent::ContextMessage{ticket,message,..}))=rx.try_recv()else{panic!("the message")};
+        assert_eq!(message.data,"payload");assert!(next.acknowledge(ticket));
+        assert!(rx.try_recv().is_err(),"a script address is for the document it was made for");
+        assert_eq!(registry.state.lock().unwrap().pending_bytes,0);
+    }
+
+    #[test]
+    fn a_message_leaves_the_browser_only_for_the_origin_it_is_addressed_to(){
+        for site_routing in [false,true]{
+            let registry=registry();let opener=parent(&registry);let host=opener.context().host;
+            let child=pressed(&registry,&host).open(request(opener.id,"https://one.example.test","auth")).unwrap();
+            let window=registry.popup_binding(child,2,1).unwrap();let its=window.context().host;
+            let (tx,rx)=std::sync::mpsc::channel();registry.attach(child,2,1,tx,site_routing);
+            let post=|data:&str,to:Option<&str>|assert!(host.post_message(opener.id,child,data.into(),to.map(str::to_string)));
+            let (one,two)=("https://one.example.test","https://two.example.test");
+            // While the document loads each waits for it.
+            post("for one",Some(one));post("for two",Some(two));post("for any",None);
+            assert!(rx.try_recv().is_err());assert_eq!(registry.state.lock().unwrap().pending_commands,3);
+            its.document_changed(child,url("https://two.example.test/"),two.into(),Default::default());window.ready();
+            post("late for one",Some(one));post("late for nobody",Some(""));post("late for two",Some(two));
+            let mut came=Vec::new();
+            while let Ok(Inbox::Ui(ToContent::ContextMessage{ticket,message,..}))=rx.try_recv(){came.push(message.data);assert!(window.acknowledge(ticket));}
+            assert_eq!(came,["for two","for any","late for two"],"{site_routing}");
+            let state=registry.state.lock().unwrap();
+            assert_eq!((state.pending_bytes,state.pending_commands,state.records[&child].pending_bytes),(0,0,0),"{site_routing}");
+        }
+    }
+
+    #[test]
+    fn a_document_with_an_opaque_origin_is_addressed_by_its_own_key(){
+        let registry=registry();let page=parent(&registry);let host=page.context().host;
+        let (tx,rx)=std::sync::mpsc::channel();registry.attach(page.id,1,1,tx,false);page.ready();
+        let to_self=|key:&str|{assert!(host.post_message(page.id,page.id,"x".into(),Some(key.into())));rx.try_recv().is_ok()};
+        assert!(to_self("https://one.example.test"));
+        host.document_changed(page.id,url("https://one.example.test/"),"null".into(),Default::default());
+        let key=registry.info(page.id).unwrap().origin_key;
+        assert!(to_self(&key));
+        for other in ["null","https://one.example.test","opaque:9:9",""]{assert!(!to_self(other),"{other:?}");}
+    }
+
     #[test]
     fn active_inbox_bytes_remain_charged_until_consumed_or_receiver_drops(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;

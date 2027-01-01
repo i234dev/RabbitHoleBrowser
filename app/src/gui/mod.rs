@@ -1312,8 +1312,8 @@ impl App {
         let epoch = self.next_epoch;
         self.next_epoch += 1;
         let binding = match reserved {
-            Some(id) => self.browsing_contexts.popup_binding(id, tab_id, epoch)?,
-            None => self.browsing_contexts.reserve_tab(tab_id, epoch),
+            Some(id) => self.browsing_contexts.popup_binding_in(id, tab_id, epoch, site.as_deref())?,
+            None => self.browsing_contexts.reserve_tab_in(tab_id, epoch, site.as_deref()),
         };
         let mut config = self.content_config(tab_id, view, Some(binding), site);
         let network = self.network_for_tab(tab_id, epoch);
@@ -2245,6 +2245,15 @@ impl App {
             self.show_reader_view(idx, &url, push_history, req.client().clone());
             return;
         }
+        if url.is_blank_document() && *req.client() != Initiator::Browser {
+            // A page's own blank document is not one of the browser's pages: it
+            // stays with the page, or has a process for it alone.
+            let site = req.client().creator().filter(|from| from.is_http()).map(sites::key_for_url)
+                .filter(|site| self.tabs[idx].content.as_ref().and_then(ContentHandle::site) == Some(site.as_str()));
+            let html = self.about_html(&url, None);
+            self.show_generated(idx, &html, &url.to_string(), push_history, site.as_deref().unwrap_or(sites::OPAQUE));
+            return;
+        }
         if url.scheme == "about" && url.path != "home" {
             self.show_about_page(idx, &url, push_history);
             return;
@@ -2321,7 +2330,12 @@ impl App {
 
     /// Show generated HTML in a tab as if it were loaded from `url`.
     fn show_internal(&mut self, idx: usize, html: &str, url: &str, push_history: bool) {
-        if sites::active() && !self.ensure_process(idx, Some(sites::INTERNAL.to_string())) {
+        self.show_generated(idx, html, url, push_history, sites::INTERNAL)
+    }
+
+    /// The same, in the process of `site`.
+    fn show_generated(&mut self, idx: usize, html: &str, url: &str, push_history: bool, site: &str) {
+        if sites::active() && !self.ensure_process(idx, Some(site.to_string())) {
             return;
         }
         let Some(tab) = self.tabs.get_mut(idx) else { return };

@@ -720,6 +720,10 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         }
         p if p.starts_with("/ref-top-hit-") => "<!doctype html><p>hit".into(),
         "/ref-blank" => "<!doctype html><p>blank".into(),
+        "/opaque-opener" => {
+            headers = "Content-Security-Policy: sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox\r\n";
+            "<!doctype html><p>opener".into()
+        }
         p if p.starts_with("/ref-self?") => format!(r#"<!doctype html><a id=a href="http://127.0.0.1:{port}/ref-hit-{n}" {attr}>x</a>
             <script>history.pushState(null, '', '/ref-self-pushed?{n}'); a.click()</script>"#,
             n = &p[10..], attr = if p.ends_with('7') { "referrerpolicy=unsafe-url" } else { "rel=noreferrer" }),
@@ -1399,6 +1403,65 @@ fn a_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
 #[test]
 fn a_local_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
     check_late_scripts("0", LATE_OPENER);
+}
+
+/// A page that sends its window to a blank document stays what it is. The
+/// user's own blank page is one of the browser's, whatever was there before.
+#[test]
+fn desktop_a_page_that_leaves_for_a_blank_document_keeps_its_process() {
+    let script = "open $A/ref-blank
+wait-load 20
+expect-process-key http://127.0.0.1
+eval location.href='about:blank';true
+wait 1
+wait-load 20
+expect-eval document.URL about:blank
+expect-eval self.origin $A
+expect-process-key http://127.0.0.1
+open $B/ref-blank
+wait-load 20
+expect-process-key http://localhost
+open about:blank
+wait-load 20
+expect-eval self.origin null
+expect-process-key internal:";
+    loopback_session(script, 12, |_| {});
+}
+
+/// A blank document takes the origin of the one that makes it, and its place:
+/// it does not share the process of the page it replaces.
+#[test]
+fn desktop_a_blank_document_with_an_opaque_origin_shares_no_process_of_another_site() {
+    let script = "open $A/opaque-opener
+wait-load 20
+expect-eval self.origin null
+expect-process-key http://127.0.0.1
+press
+eval window.popup=window.open('$B/ref-blank','w');typeof popup
+wait-load 20
+expect-tabs 2
+tab 1
+wait-load 20
+expect-url $B/ref-blank
+expect-process-key http://localhost
+tab 0
+eval popup.location='about:blank';true
+wait 1
+tab 1
+wait-load 20
+expect-eval document.URL about:blank
+expect-eval self.origin null
+expect-process-key opaque:
+tab 0
+press
+eval typeof window.open('about:blank')
+wait-load 20
+expect-tabs 3
+tab 1
+wait-load 20
+expect-eval document.URL about:blank
+expect-process-key http://127.0.0.1";
+    loopback_session(script, 12, |_| {});
 }
 
 #[test]
