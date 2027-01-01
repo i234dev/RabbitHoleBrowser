@@ -470,6 +470,7 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
     if !ctor.is_object() {
         return;
     }
+    let _ctor_root = realm.root(ctor.clone());
     // Where the violation happened: the running script's position; with no
     // script running (the parser, an element's own load), the document.
     let at = if NO_SOURCE.with(|f| f.get()) {
@@ -483,6 +484,7 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         Some(running.unwrap_or_else(|| csp::Location { file: csp::source_file_of(&document_url.to_string()), line: 0, column: 0 }))
     };
     let init = Value::Object(realm.new_object());
+    let _init_root = realm.root(init.clone());
     let document_uri = stripped(&document_url).to_string();
     let fields: [(&str, Value); 14] = [
         ("bubbles", Value::Bool(true)),
@@ -504,11 +506,13 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         let _ = realm.set_str(init.clone(), key, value);
     }
     let Ok(event) = realm.construct(ctor.clone(), &[Value::str("securitypolicyviolation"), init], ctor) else { return };
+    let _event_root = realm.root(event.clone());
     let target = match target {
         Some(n) if !worker && with_doc(n.doc, |doc| doc.is_connected(n.node)) => crate::host::wrap(realm, n),
         _ if worker => global,
         _ => crate::host::wrap_main(realm, Document::ROOT),
     };
+    let _target_root = realm.root(target.clone());
     if let Ok(dispatch) = realm.get_str(target.clone(), "dispatchEvent") {
         if let Err(e) = realm.call(dispatch, target, &[event]) {
             crate::host::report_error(realm, &e, "securitypolicyviolation");

@@ -929,6 +929,7 @@ impl ScriptHost {
                 return crate::modules::run_worker_module(realm, source, url);
             }
             let r = realm.exec_phased(source, url);
+            let _error_root = r.as_ref().err().map(|(_, e)| realm.root(e.clone()));
             crate::shadow::flush(realm);
             match r {
                 Ok(()) => true,

@@ -522,16 +522,27 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
     Some((i, n))
 }
 
+/// The object that the state of some realm of the agent names by `id`, for use in the running one.
+/// The realm of that state can be ending: its objects then last only if the collection under way
+/// hears of them here (none: it has already given the object up).
+pub(crate) fn object_of_state(realm: &mut Realm, id: rabbithole_js::ObjectId) -> Option<rabbithole_js::ObjectId> {
+    realm.heap.upgrade_weak(id)?.as_object()
+}
+
 /// The wrapper node `n` (relative to the running realm) has in the agent,
 /// whichever realm keeps it.
-pub(crate) fn wrapper_of(realm: &Realm, n: NodeRef) -> Option<rabbithole_js::ObjectId> {
+pub(crate) fn wrapper_of(realm: &mut Realm, n: NodeRef) -> Option<rabbithole_js::ObjectId> {
     if !multi_realm(realm) {
-        return crate::host::state().borrow().wrappers.get(&n).copied();
+        let wrapper = crate::host::state().borrow().wrappers.get(&n).copied()?;
+        return object_of_state(realm, wrapper);
     }
     let (index, owned) = owner_of(realm, n)?;
-    let entry = table(realm)?.entries.get(index)?.as_ref()?;
-    let state = entry.state.try_borrow().ok()?;
-    state.wrappers.get(&owned).copied()
+    let wrapper = {
+        let entry = table(realm)?.entries.get(index)?.as_ref()?;
+        let state = entry.state.try_borrow().ok()?;
+        state.wrappers.get(&owned).copied()?
+    };
+    object_of_state(realm, wrapper)
 }
 
 /// Read a node's current document from its wrapper, which is repointed

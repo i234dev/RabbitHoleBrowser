@@ -3130,7 +3130,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_property(nl, rabbithole_js::realm::SYM_TO_STRING_TAG, Value::str("NodeList"), rabbithole_js::CONFIGURABLE);
     let nl_ctor = realm.new_native_constructor("NodeList", 0, illegal_ctor, nl);
     realm.define_global("NodeList", Value::Object(nl_ctor));
-    state().borrow_mut().protos.insert("NodeList", nl);
+    crate::host::keep_by_name(realm, "NodeList", nl);
     let hc = realm.new_object_with_proto(Some(ap));
     realm.define_method(hc, "item", 1, define_hidden_method_item);
     realm.define_method(hc, "namedItem", 1, collection_named_item);
@@ -3138,13 +3138,12 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_property(hc, rabbithole_js::realm::SYM_TO_STRING_TAG, Value::str("HTMLCollection"), rabbithole_js::CONFIGURABLE);
     let hc_ctor = realm.new_native_constructor("HTMLCollection", 0, illegal_ctor, hc);
     realm.define_global("HTMLCollection", Value::Object(hc_ctor));
-    state().borrow_mut().protos.insert("HTMLCollection", hc);
+    crate::host::keep_by_name(realm, "HTMLCollection", hc);
 
     let deliver = realm.new_native_function("deliverScriptEvents", 0, deliver_script_events);
     // Only dispatches the queued load and error events (node ids held in Rust): the collector may run in the listeners.
     realm.set_gc_safe(deliver);
-    realm.extra_roots.push(Value::Object(deliver));
-    state().borrow_mut().protos.insert("__deliver_script_events", deliver);
+    crate::host::keep_by_name(realm, "__deliver_script_events", deliver);
 }
 
 #[cfg(test)]

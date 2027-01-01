@@ -331,7 +331,9 @@ fn of(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
 
 fn this_arr(realm: &mut Realm, this: &Value) -> JsResult<(ObjectId, usize)> {
     let id = realm.to_object(this.clone())?;
-    let len = realm.length_of(Value::Object(id))?;
+    let o = Value::Object(id);
+    // (The wrapper of a primitive is a root while its `length` is read.)
+    let len = if this.is_object() { realm.length_of(o)? } else { realm.holding([&o], |r| r.length_of(o.clone()))? };
     Ok((id, len))
 }
 

@@ -108,6 +108,8 @@ impl Realm {
         std::mem::swap(&mut self.regexp_pristine, &mut rec.regexp_pristine);
         self.realms[cur as usize] = Some(rec);
         self.current_realm = r;
+        // A weak realm that runs while the collector marks is in use.
+        self.heap.reach_realm(r);
         if let Some(hook) = self.on_realm_switch {
             hook(self);
         }
@@ -324,6 +326,10 @@ impl Realm {
     /// Drop the weak realms the last marking did not reach.
     pub(crate) fn reap_realms(&mut self) {
         let dead = self.heap.take_dead_realms();
+        if !dead.is_empty() {
+            // What is cached of their globals ends with them.
+            crate::shape::bump_proto_epoch();
+        }
         for r in dead {
             if r == self.current_realm {
                 continue;
@@ -460,5 +466,99 @@ mod tests {
         realm.move_host_root(object, second, 0);
         assert!(is_strong(&realm));
         assert_eq!(realm.weak_realms[second as usize].as_deref(), Some(&[][..]));
+    }
+
+    /// Keep `f` by a property of the first realm's global: the marker comes to it late.
+    fn keep(realm: &mut Realm, f: Value) {
+        let g = realm.global;
+        realm.define_property(g, PropertyKey::from("kept"), f, crate::heap::ALL);
+    }
+
+    /// A realm with one function that reaches no other function of it: a strict method, without
+    /// prototype as its home object, that reads the realm's `k`, called once (the lookup is cached).
+    fn lone_method(realm: &mut Realm) -> (u16, ObjectId) {
+        let frame = realm.create_realm();
+        let f = realm.in_realm(frame, |r| {
+            let f = r.eval("'use strict'; var k = 41; Object.setPrototypeOf({ __proto__: null, m() { return k; } }.m, null)", "lone.js").unwrap();
+            assert_eq!(r.call(f.clone(), Value::Undefined, &[]).unwrap().as_number(), Some(41.0));
+            f
+        });
+        keep(realm, f.clone());
+        realm.gc();
+        realm.set_realm_weak(frame, Vec::new());
+        (frame, f.as_object().unwrap())
+    }
+
+    fn change(realm: &mut Realm, f: ObjectId, n: u32) {
+        let key = PropertyKey::from(format!("p{n}").as_str());
+        realm.obj_mut(f).props.insert(key, crate::heap::Property::data(Value::from(n as f64), crate::heap::ALL));
+    }
+
+    #[test]
+    fn a_function_changed_while_marking_keeps_its_weak_realm() {
+        let mut realm = Realm::new();
+        let (frame, f) = lone_method(&mut realm);
+        assert!(!realm.gc_slice(crate::heap::GcBudget::units(1), false));
+        assert!(realm.heap.marking);
+        change(&mut realm, f, 1);
+        while !realm.gc_slice(crate::heap::GcBudget::units(64), false) {}
+        assert!(!realm.realm_collected(frame), "the realm of a reachable function is gone");
+        assert_eq!(realm.call(Value::Object(f), Value::Undefined, &[]).unwrap().as_number(), Some(41.0));
+        // Unchanged, and then unreachable, as before.
+        realm.gc();
+        assert!(!realm.realm_collected(frame));
+        keep(&mut realm, Value::Undefined);
+        realm.gc();
+        realm.gc();
+        assert!(realm.realm_collected(frame));
+    }
+
+    #[test]
+    fn a_builtin_changed_while_marking_keeps_its_weak_realm() {
+        let mut realm = Realm::new();
+        let frame = realm.create_realm();
+        let f = realm.in_realm(frame, |r| r.eval("Object.setPrototypeOf(Math.max, null)", "native.js").unwrap());
+        keep(&mut realm, f.clone());
+        realm.gc();
+        realm.set_realm_weak(frame, Vec::new());
+        assert!(!realm.gc_slice(crate::heap::GcBudget::units(1), false));
+        change(&mut realm, f.as_object().unwrap(), 1);
+        while !realm.gc_slice(crate::heap::GcBudget::units(64), false) {}
+        assert!(!realm.realm_collected(frame), "the realm of a reachable built-in is gone");
+    }
+
+    #[test]
+    fn a_weak_realm_that_runs_while_marking_is_kept() {
+        let mut realm = Realm::new();
+        let frame = realm.create_realm();
+        realm.in_realm(frame, |r| r.eval("var k = 41; 0", "run.js").unwrap());
+        realm.gc();
+        realm.set_realm_weak(frame, Vec::new());
+        assert!(!realm.gc_slice(crate::heap::GcBudget::units(1), false));
+        // The host runs a script there: nothing that the marker saw refers to what it makes.
+        let f = realm.in_realm(frame, |r| {
+            while !r.gc_slice(crate::heap::GcBudget::units(64), false) {}
+            assert!(r.heap.try_get(r.global).is_some(), "the running realm's global is gone");
+            r.eval("'use strict'; (() => k)", "run.js").unwrap()
+        });
+        assert!(!realm.realm_collected(frame));
+        assert_eq!(realm.call(f, Value::Undefined, &[]).unwrap().as_number(), Some(41.0));
+    }
+
+    #[test]
+    fn a_weak_realm_whose_script_waits_for_a_call_is_kept() {
+        let mut realm = Realm::new();
+        let spin = realm.eval("(function () { for (var i = 0, a = []; i < 2000; i++) a.push({ i }); return a.length; })", "spin.js").unwrap();
+        let _held = realm.root(spin.clone());
+        let frame = realm.create_realm();
+        realm.in_realm(frame, |r| {
+            let g = r.global;
+            r.define_property(g, PropertyKey::from("spin"), spin, crate::heap::ALL);
+        });
+        realm.set_realm_weak(frame, Vec::new());
+        realm.gcx.stress = crate::realm::GC_STRESS_FULL;
+        let r = realm.in_realm(frame, |r| r.eval("var k = 41; spin(); k + Object.keys({ a: 1 }).length", "wait.js").map_err(|e| r.error_to_string(&e)));
+        assert!(!realm.realm_collected(frame), "the realm of a running script is gone");
+        assert_eq!(r.unwrap().as_number(), Some(42.0));
     }
 }

@@ -424,6 +424,10 @@ pub fn format_console_args(realm: &mut Realm, args: &[Value]) -> String {
 }
 
 pub fn inspect(realm: &mut Realm, v: &Value, depth: usize) -> String {
+    realm.holding([v], |realm| inspect_held(realm, v, depth))
+}
+
+fn inspect_held(realm: &mut Realm, v: &Value, depth: usize) -> String {
     match v.v() {
         V::String(s) => format!("'{}'", s),
         V::Object(id) => {
@@ -438,6 +442,8 @@ pub fn inspect(realm: &mut Realm, v: &Value, depth: usize) -> String {
             match &realm.obj(id).kind {
                 ObjectKind::Array { .. } => {
                     let items = realm.create_list_from_array_like(v.clone()).unwrap_or_default();
+                    // (Taken off again with `v`.)
+                    realm.native_roots.extend(items.iter().cloned());
                     let parts: Vec<String> = items.iter().take(100).map(|x| inspect(realm, x, depth + 1)).collect();
                     format!("[ {} ]", parts.join(", "))
                 }

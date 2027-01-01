@@ -1534,6 +1534,29 @@ impl Realm {
         self.native_roots.len() - 1
     }
 
+    /// Run `f` with `held` as roots. What `f` adds to `native_roots` goes with them.
+    #[inline]
+    pub(crate) fn holding<const N: usize, T>(&mut self, held: [&Value; N], f: impl FnOnce(&mut Realm) -> T) -> T {
+        let mark = self.native_roots.len();
+        self.native_roots.extend(held.into_iter().cloned());
+        let r = f(self);
+        self.native_roots.truncate(mark);
+        r
+    }
+
+    /// Run `f` in the async context `ctx`.
+    pub(crate) fn in_async_ctx<T>(&mut self, ctx: Value, f: impl FnOnce(&mut Realm) -> T) -> T {
+        let saved = std::mem::replace(&mut self.async_ctx, ctx);
+        if saved.is_undefined() {
+            let r = f(self);
+            self.async_ctx = saved;
+            return r;
+        }
+        let r = self.holding([&saved], f);
+        self.async_ctx = saved;
+        r
+    }
+
     pub fn set_native_root(&mut self, slot: usize, v: Value) {
         if let Some(s) = self.native_roots.get_mut(slot) {
             *s = v;
@@ -1959,7 +1982,7 @@ impl Realm {
 
     /// One step of the incremental collector (starting a cycle when none
     /// is running) within `budget`; returns whether the cycle finished.
-    fn gc_slice(&mut self, budget: crate::heap::GcBudget, idle: bool) -> bool {
+    pub(crate) fn gc_slice(&mut self, budget: crate::heap::GcBudget, idle: bool) -> bool {
         let t0 = std::time::Instant::now();
         let mut budget = budget;
         let stats = crate::gcstats::enabled();
@@ -2598,17 +2621,11 @@ impl Realm {
                 }
                 Job::ResolveThenable { promise, thenable, then, ctx } => {
                     self.begin_job_muting(None);
-                    let saved = std::mem::replace(&mut self.async_ctx, ctx);
-                    let r = self.run_resolve_thenable(promise, thenable, then);
-                    self.async_ctx = saved;
-                    r
+                    self.in_async_ctx(ctx, |r| r.run_resolve_thenable(promise, thenable, then))
                 }
                 Job::Callback { func, this, args, ctx } => {
                     self.begin_job_muting(None);
-                    let saved = std::mem::replace(&mut self.async_ctx, ctx);
-                    let r = self.call(func, this, &args).map(|_| ());
-                    self.async_ctx = saved;
-                    r
+                    self.in_async_ctx(ctx, |r| r.call(func, this, &args).map(|_| ()))
                 }
             };
             self.job_roots.pop();

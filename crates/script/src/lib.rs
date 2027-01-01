@@ -940,14 +940,6 @@ impl ScriptHost {
             // classList, reflected attributes...) run before it returns.
             realm.post_native = Some(shadow::run_pending_reactions);
             child_lists::install(realm);
-            // Prototypes and internal objects the bindings look up by name
-            // must survive GC even while nothing in JS references them
-            // (e.g. the NamedNodeMap prototype when no `attributes` object
-            // is alive).
-            let internals: Vec<rabbithole_js::ObjectId> = host.state.borrow().protos.values().copied().collect();
-            for id in internals {
-                realm.extra_roots.push(Value::Object(id));
-            }
             // The document wrapper (the JS-implemented APIs use `document`).
             let doc_obj = host::wrap_main(realm, Document::ROOT);
             if let V::Object(d) = doc_obj.v() {
@@ -983,7 +975,9 @@ impl ScriptHost {
         }
         {
             let realm = host.agent.realm_mut();
-            let own: Vec<rabbithole_js::ObjectId> = realm.extra_roots.get(roots_before..).unwrap_or(&[]).iter().filter_map(|v| v.as_object()).collect();
+            // (The first realm of an agent makes the map of live ranges, which stays with the agent.)
+            let of_agent = agent::table(realm).and_then(|table| table.live_range_states);
+            let own: Vec<rabbithole_js::ObjectId> = realm.extra_roots.get(roots_before..).unwrap_or(&[]).iter().filter_map(|v| v.as_object()).filter(|id| Some(*id) != of_agent).collect();
             host.state.borrow_mut().own_roots = own;
             realm.switch_realm(outer_realm);
         }
@@ -1134,6 +1128,7 @@ impl ScriptHost {
         self.own_realm().begin_task_with(script_budget(source.len()));
         self.enter(env, |realm| {
             let r = realm.run_loaded_script(source, url, false, muted).map_err(|(_, e)| e);
+            let _error_root = r.as_ref().err().map(|e| realm.root(e.clone()));
             shadow::flush(realm);
             match r {
                 Ok(_) => Ok(()),

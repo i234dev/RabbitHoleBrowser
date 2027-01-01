@@ -247,7 +247,7 @@ impl Realm {
                 if revoked {
                     return self.type_error("Cannot perform 'apply' on a proxy that has been revoked");
                 }
-                let trap = self.get_method(Value::Object(handler), PropertyKey::str("apply"))?;
+                let trap = self.lookup_trap(handler, "apply", [&f, &this], args)?;
                 match trap {
                     Some(t) => {
                         let arr = self.new_array_value(args.to_vec());
@@ -261,6 +261,17 @@ impl Realm {
                 self.type_error(&format!("{} is not a function", d))
             }
         }
+    }
+
+    /// The `apply` or `construct` trap of a proxy's handler. `held` and `args` are roots during the
+    /// lookup, which can run script.
+    fn lookup_trap(&mut self, handler: ObjectId, name: &'static str, held: [&Value; 2], args: &[Value]) -> JsResult<Option<Value>> {
+        let mark = self.native_roots.len();
+        self.native_roots.extend(held.into_iter().cloned());
+        self.native_roots.extend_from_slice(args);
+        let trap = self.get_method(Value::Object(handler), PropertyKey::str(name));
+        self.native_roots.truncate(mark);
+        trap
     }
 
     fn call_native(&mut self, id: ObjectId, func: NativeFn, this: Value, args: &[Value], construct: bool) -> JsResult<Value> {
@@ -300,7 +311,11 @@ impl Realm {
             Err(payload) => Err(self.recover_from_panic(&*payload, &mark, id)),
         };
         let asked = crate::realm::take_post_native();
-        if asked != 0 { self.run_post_native(asked); }
+        if asked != 0 {
+            // (What it returns is a root while that runs.)
+            let (Ok(v) | Err(v)) = &r;
+            self.holding([v], |realm| realm.run_post_native(asked));
+        }
         if !construct {
             self.new_target_stack.pop();
         }
@@ -435,7 +450,7 @@ impl Realm {
             }
             ObjectKind::Proxy { target, handler, .. } => {
                 let (target, handler) = (*target, *handler);
-                let trap = self.get_method(Value::Object(handler), PropertyKey::str("construct"))?;
+                let trap = self.lookup_trap(handler, "construct", [&f, &new_target], args)?;
                 match trap {
                     Some(t) => {
                         let arr = self.new_array_value(args.to_vec());
@@ -1334,7 +1349,19 @@ impl Realm {
                 Value::Empty
             } else {
                 let default = self.intrinsics.object_proto;
-                let proto = self.proto_from_ctor(new_target.clone(), default)?;
+                // The `prototype` of a closure is a data property; of anything else the lookup can run
+                // script, and the call's values are roots meanwhile.
+                let plain = new_target.as_object().is_some_and(|nt| nt == id || matches!(&self.obj(nt).kind, ObjectKind::Function(_)));
+                let mark = self.native_roots.len();
+                if !plain {
+                    self.native_roots.extend([Value::Object(id), new_target.clone()]);
+                    self.native_roots.extend_from_slice(args);
+                }
+                let proto = self.proto_from_ctor(new_target.clone(), default);
+                if !plain {
+                    self.native_roots.truncate(mark);
+                }
+                let proto = proto?;
                 Value::Object(self.alloc(Object::new(Some(proto), ObjectKind::Ordinary)))
             }
         } else if flags.is_strict {
@@ -3300,7 +3327,7 @@ impl Realm {
         let f = &self.frames[fi];
         let callee = if f.code().flags.is_strict || !f.code().flags.has_simple_params { None } else { f.func };
         let ao = self.create_arguments_object(&args, callee);
-        let key = self.to_property_key(key)?;
+        let key = self.holding([&ao], |r| r.to_property_key(key))?;
         self.get(ao, key)
     }
 
@@ -3334,6 +3361,20 @@ impl Realm {
                     self.vstack[sp] = v;
                     sp += 1;
                 }};
+            }
+            // For operands still needed when script runs: `hold!` takes one and leaves it in its
+            // slot, where the collector sees it, until `release!` empties the slots held.
+            let top = sp;
+            macro_rules! hold {
+                () => {{
+                    sp -= 1;
+                    self.vstack[sp].clone()
+                }};
+            }
+            macro_rules! release {
+                () => {
+                    self.vstack[sp..top].fill(Value::Undefined)
+                };
             }
             macro_rules! peek {
                 () => {
@@ -3840,11 +3881,12 @@ impl Realm {
                     frame!().scope = s;
                 }
                 Op::GetProp(i, ic) => {
-                    let obj = pop!();
+                    let obj = hold!();
                     let key = const_key!(i);
                     let v = self.get(obj.clone(), key.clone())?;
                     let rec = self.ic_fill_get(&obj, &key);
                     frame!().code().ics[ic as usize].set(rec);
+                    release!();
                     push!(v);
                 }
                 Op::GetPropKeep(i, ic) => {
@@ -3866,8 +3908,8 @@ impl Realm {
                     push!(o);
                 }
                 Op::SetProp(i, ic) => {
-                    let v = pop!();
-                    let obj = pop!();
+                    let v = hold!();
+                    let obj = hold!();
                     let key = const_key!(i);
                     let before = self.ic_before_set(&obj, &key);
                     let ok = self.set(obj.clone(), key.clone(), v.clone())?;
@@ -3877,12 +3919,14 @@ impl Realm {
                     }
                     let rec = if ok { self.ic_fill_set(&obj, &key, before, false) } else { Default::default() };
                     frame!().code().ics[ic as usize].set(rec);
+                    release!();
                     push!(v);
                 }
                 Op::GetElem => {
-                    let key = pop!();
-                    let obj = pop!();
+                    let key = hold!();
+                    let obj = hold!();
                     let v = self.get_elem(obj, key)?;
+                    release!();
                     push!(v);
                 }
                 Op::GetElemKeep => {
@@ -3892,9 +3936,9 @@ impl Realm {
                     push!(v);
                 }
                 Op::SetElem => {
-                    let v = pop!();
-                    let key = pop!();
-                    let obj = pop!();
+                    let v = hold!();
+                    let key = hold!();
+                    let obj = hold!();
                     if obj.is_nullish() && key.is_object() {
                         // PutValue: ToObject(base) before ToPropertyKey.
                         let what = if obj.is_undefined() { "undefined" } else { "null" };
@@ -3906,19 +3950,22 @@ impl Realm {
                         let k = self.key_display(&key);
                         return self.type_error(&format!("Cannot assign to read only property '{}' of object", k));
                     }
+                    release!();
                     push!(v);
                 }
                 Op::DeleteProp(i) => {
-                    let obj = pop!();
+                    let obj = hold!();
                     let key = const_key!(i);
                     let r = self.delete_elem(obj, key, frame!().code().flags.is_strict)?;
+                    release!();
                     push!(Value::Bool(r));
                 }
                 Op::DeleteElem => {
-                    let key = pop!();
-                    let obj = pop!();
+                    let key = hold!();
+                    let obj = hold!();
                     let key = self.to_property_key(key)?;
                     let r = self.delete_elem(obj, key, frame!().code().flags.is_strict)?;
+                    release!();
                     push!(Value::Bool(r));
                 }
                 Op::DefineProp(i, ic) => {
@@ -4013,13 +4060,14 @@ impl Realm {
                     self.obj_mut(obj).props.insert(key, Property::accessor(g, s, flags));
                 }
                 Op::CopyDataProps => {
-                    let src = pop!();
+                    let src = hold!();
                     let obj = peek!().as_object().unwrap();
                     self.copy_data_properties(obj, src, &[])?;
+                    release!();
                 }
                 Op::CopyDataPropsExcluding => {
-                    let excluded = pop!();
-                    let src = pop!();
+                    let excluded = hold!();
+                    let src = hold!();
                     let obj = peek!().as_object().unwrap();
                     let ex = self.create_list_from_array_like(excluded)?;
                     let mut keys = Vec::new();
@@ -4027,6 +4075,7 @@ impl Realm {
                         keys.push(self.to_property_key(e)?);
                     }
                     self.copy_data_properties(obj, src, &keys)?;
+                    release!();
                 }
                 Op::SetProtoLiteral => {
                     let v = pop!();
@@ -4051,10 +4100,11 @@ impl Realm {
                     push!(v);
                 }
                 Op::GetSuperProp(i) => {
-                    let base = pop!();
-                    let this = pop!();
+                    let base = hold!();
+                    let this = hold!();
                     let base = self.super_base_object(&base, Some(&const_key!(i)))?;
                     let v = self.super_get(base, const_key!(i), this)?;
+                    release!();
                     push!(v);
                 }
                 Op::GetSuperPropKeep(i) => {
@@ -4065,12 +4115,13 @@ impl Realm {
                     push!(v);
                 }
                 Op::GetSuperElem => {
-                    let base = pop!();
-                    let key = pop!();
-                    let this = pop!();
+                    let base = hold!();
+                    let key = hold!();
+                    let this = hold!();
                     let base = self.super_base_object(&base, None)?;
                     let key = self.to_property_key(key)?;
                     let v = self.super_get(base, key, this)?;
+                    release!();
                     push!(v);
                 }
                 Op::GetSuperElemKeep => {
@@ -4084,21 +4135,25 @@ impl Realm {
                     push!(v);
                 }
                 Op::SetSuperProp(i) => {
-                    let v = pop!();
-                    let base = pop!();
-                    let this = pop!();
+                    let v = hold!();
+                    let base = hold!();
+                    let this = hold!();
                     let base = self.super_base_object(&base, Some(&const_key!(i)))?;
-                    self.super_set(fi, base, const_key!(i), v.clone(), this)?;
+                    let r = self.super_set(fi, base, const_key!(i), v.clone(), this);
+                    release!();
+                    r?;
                     push!(v);
                 }
                 Op::SetSuperElem => {
-                    let v = pop!();
-                    let base = pop!();
-                    let key = pop!();
-                    let this = pop!();
+                    let v = hold!();
+                    let base = hold!();
+                    let key = hold!();
+                    let this = hold!();
                     let base = self.super_base_object(&base, None)?;
                     let key = self.to_property_key(key)?;
-                    self.super_set(fi, base, key, v.clone(), this)?;
+                    let r = self.super_set(fi, base, key, v.clone(), this);
+                    release!();
+                    r?;
                     push!(v);
                 }
                 Op::Call(argc, desc) | Op::CallEval(argc, desc) | Op::CallR(_, argc, _, desc) => {
@@ -4388,8 +4443,8 @@ impl Realm {
                     push!(v);
                 }
                 Op::WithSet(i) => {
-                    let v = pop!();
-                    let obj = pop!();
+                    let v = hold!();
+                    let obj = hold!();
                     let key = const_key!(i);
                     let id = obj.as_object().unwrap();
                     let strict = frame!().code().flags.is_strict;
@@ -4402,6 +4457,7 @@ impl Realm {
                         let k = self.key_display(&key);
                         return self.type_error(&format!("Cannot assign to read only property '{}' of object", k));
                     }
+                    release!();
                     push!(v);
                 }
                 Op::ToObject => {
@@ -4410,8 +4466,8 @@ impl Realm {
                     push!(Value::Object(id));
                 }
                 Op::In => {
-                    let obj = pop!();
-                    let key = pop!();
+                    let obj = hold!();
+                    let key = hold!();
                     let id = match obj.v() {
                         V::Object(id) => id,
                         _ => {
@@ -4421,12 +4477,14 @@ impl Realm {
                     };
                     let key = self.to_property_key(key)?;
                     let r = self.has_property(id, &key)?;
+                    release!();
                     push!(Value::Bool(r));
                 }
                 Op::Instanceof => {
-                    let target = pop!();
-                    let v = pop!();
+                    let target = hold!();
+                    let v = hold!();
                     let r = self.instance_of(v, target)?;
+                    release!();
                     push!(Value::Bool(r));
                 }
                 Op::Neg => {
@@ -4614,9 +4672,10 @@ impl Realm {
                     push!(Value::Object(f));
                 }
                 Op::MakeClass(idx) => {
-                    let superclass = pop!();
+                    let superclass = hold!();
                     let code = frame!().code().functions[idx as usize].clone();
                     let (ctor, proto) = self.make_class(fi, code, superclass)?;
+                    release!();
                     push!(Value::Object(ctor));
                     push!(Value::Object(proto));
                 }
@@ -4667,8 +4726,9 @@ impl Realm {
                     push!(Value::Number(n as f64));
                 }
                 Op::ArgsGet => {
-                    let key = pop!();
+                    let key = hold!();
                     let v = self.args_get(fi, key)?;
+                    release!();
                     push!(v);
                 }
                 Op::Callee => {
@@ -4870,7 +4930,7 @@ impl Realm {
                 }
                 Op::ForInStart => {
                     let v = pop!();
-                    let it = self.for_in_start(v)?;
+                    let it = self.holding([&v], |r| r.for_in_start(v.clone()))?;
                     push!(Value::Object(it));
                 }
                 Op::ForInNext => {
@@ -4888,18 +4948,20 @@ impl Realm {
                     }
                 }
                 Op::YieldStarStep(is_async) => {
-                    let mode = pop!();
-                    let received = pop!();
+                    let mode = hold!();
+                    let received = hold!();
                     let next = self.vstack[sp - 1].clone();
                     let it = self.vstack[sp - 2].clone();
                     let mode = mode.as_number().unwrap_or(0.0) as u8;
                     let out = self.yield_star_step(&it, &next, received, mode, is_async)?;
+                    release!();
                     push!(out);
                 }
                 Op::YieldStarCheck => {
-                    let r = pop!();
+                    let r = hold!();
                     let mode = self.ystar.1;
                     let out = self.yield_star_check(r, mode, true)?;
+                    release!();
                     push!(out);
                 }
                 Op::YStarIs(k) => {
@@ -4994,10 +5056,12 @@ impl Realm {
                     push!(v);
                 }
                 Op::SetPrivate => {
-                    let v = pop!();
-                    let key = pop!();
-                    let obj = pop!();
-                    self.private_set(&obj, &key, v.clone())?;
+                    let v = hold!();
+                    let key = hold!();
+                    let obj = hold!();
+                    let r = self.private_set(&obj, &key, v.clone());
+                    release!();
+                    r?;
                     push!(v);
                 }
                 Op::DefinePrivate => {
@@ -5122,7 +5186,7 @@ impl Realm {
             return Ok(());
         }
         let g = self.global;
-        if strict && !self.has_property(g, key)? {
+        if strict && !self.holding([&v], |r| r.has_property(g, key))? {
             let n = name.to_rust_string();
             return Err(self.new_error("ReferenceError", &format!("{} is not defined", n)));
         }
@@ -5726,7 +5790,7 @@ impl Realm {
         if !r.is_object() {
             return self.type_error("Iterator result is not an object");
         }
-        let done = self.get(r.clone(), PropertyKey::str("done"))?;
+        let done = self.holding([&r], |realm| realm.get(r.clone(), PropertyKey::str("done")))?;
         if self.to_boolean(&done) {
             let v = self.get(r, PropertyKey::str("value"))?;
             self.ystar = (if mode == 2 { 2 } else { 1 }, mode);
@@ -6142,6 +6206,7 @@ impl Realm {
         Some((keys, if crate::shape::ids_exhausted() { 0 } else { obj.props.shape_id() }))
     }
 
+    /// (Runs inside `Realm::holding`.)
     fn for_in_start(&mut self, v: Value) -> JsResult<ObjectId> {
         let mut keys: Vec<JsStr> = Vec::new();
         let object = match v.v() {
@@ -6154,6 +6219,8 @@ impl Realm {
             return Ok(self.alloc(Object::new(Some(proto), ObjectKind::ForInIterator(Box::new(crate::heap::ForInState { keys, index: 0, object, shape })))));
         }
         if let Some(id) = object {
+            self.native_roots.push(Value::Object(id));
+            let mark = self.native_roots.len();
             // Names seen on objects already visited (shadowing, even by
             // non-enumerable properties). Only materialised once a
             // prototype contributes enumerable names, which is rare.
@@ -6162,6 +6229,8 @@ impl Realm {
             let mut cur = Some(id);
             let mut first = true;
             while let Some(c) = cur {
+                self.native_roots.truncate(mark);
+                self.native_roots.push(Value::Object(c));
                 let own = self.own_keys(c)?;
                 let mut en = Vec::with_capacity(own.len());
                 let mut any = false;

@@ -287,10 +287,7 @@ fn perform_then_native_with(realm: &mut Realm, promise: ObjectId, on_ok: NativeF
 impl Realm {
     /// Run a reaction with the async context it captured.
     pub(crate) fn run_reaction(&mut self, reaction: PromiseReaction, argument: Value) -> JsResult<()> {
-        let saved = std::mem::replace(&mut self.async_ctx, reaction.ctx.clone());
-        let r = self.run_reaction_inner(reaction, argument);
-        self.async_ctx = saved;
-        r
+        self.in_async_ctx(reaction.ctx.clone(), |r| r.run_reaction_inner(reaction, argument))
     }
 
     fn run_reaction_inner(&mut self, reaction: PromiseReaction, argument: Value) -> JsResult<()> {

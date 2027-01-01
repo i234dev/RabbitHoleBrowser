@@ -352,6 +352,84 @@ mod tests {
         assert_eq!(unsafe { std::ptr::read((base + c.htmldda as usize) as *const u8) }, 0);
     }
 
+    /// The entry of an object that is gone reads as one without values, slots or elements.
+    #[test]
+    fn a_vacated_entry_reads_as_empty() {
+        let l = super::probe().expect("layout probe");
+        let mut realm = crate::realm::Realm::new();
+        let mut wrong = Vec::new();
+        for src in ["({ a: 1 })", "(() => { var o = {}; for (var i = 0; i < 20; i++) o['k' + i] = i; return o; })()", "[1, 2, 3]", "(() => { var x = 1; return () => x; })()"] {
+            let mut id = realm.eval(src, "entry.js").unwrap().as_object().unwrap();
+            if let crate::heap::ObjectKind::Function(c) = &realm.obj(id).kind {
+                id = c.scope.expect("a scope");
+            }
+            let word = |realm: &crate::realm::Realm, off: i32, size: usize| -> u64 {
+                let r = realm as *const _ as *const u8;
+                // SAFETY: the probed offsets, within the object table.
+                unsafe {
+                    let table = std::ptr::read_volatile(r.add(l.heap_ptr as usize) as *const *const u8);
+                    assert!((id.0 as usize) < std::ptr::read_volatile(r.add(l.heap_len as usize) as *const usize));
+                    let at = table.add(id.0 as usize * l.obj_size as usize + off as usize);
+                    match size {
+                        1 => std::ptr::read_volatile(at) as u64,
+                        4 => std::ptr::read_volatile(at as *const u32) as u64,
+                        _ => std::ptr::read_volatile(at as *const u64),
+                    }
+                }
+            };
+            assert_ne!(word(&realm, l.sid, 4), 0);
+            let _ = realm.eval("0", "entry.js");
+            realm.gc();
+            assert!(realm.heap.try_get(id).is_none(), "still alive: {src}");
+            let tag = word(&realm, l.scope_tag, if l.tag_niche { 8 } else { 1 });
+            let scope = tag == l.scope_tag_value;
+            let array = if l.tag_niche { tag >> 63 == 0 } else { tag == l.array_tag_value as u64 };
+            let got = (word(&realm, l.sid, 4), word(&realm, l.vals_len, 8), scope, array && word(&realm, l.array_elems_len, 8) != 0);
+            if got != (crate::shape::VACATED_ID as u64, 0, false, false) {
+                wrong.push(format!("{src}: shape {}, values {}, scope {}, array with elements {}", got.0, got.1, got.2, got.3));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The kind that native code compares before it goes into an entry (functions, scopes, arrays,
+    /// typed arrays and their buffers) is none of these in the entry of an object that is gone.
+    #[test]
+    fn a_vacated_entry_is_of_no_kind_that_native_code_enters() {
+        use crate::heap::ObjectKind;
+        let l = super::probe().expect("layout probe");
+        let c = super::call_probe().expect("call layout probe");
+        let t = super::typed_probe().expect("typed layout probe");
+        let mut realm = crate::realm::Realm::new();
+        let mut seen = Vec::new();
+        for src in ["(() => 1)", "(() => { var f; new Promise((r) => { f = r; }); return f; })()", "[1, 2]", "new Uint8Array(4)", "new ArrayBuffer(4)", "(() => { var x = 1; return () => x; })()"] {
+            let mut id = realm.eval(src, "entry.js").unwrap().as_object().unwrap();
+            if src.contains("x = 1") {
+                let ObjectKind::Function(f) = &realm.obj(id).kind else { panic!("a function") };
+                id = f.scope.expect("a scope");
+            }
+            let tag = |realm: &crate::realm::Realm| -> u64 {
+                let r = realm as *const _ as *const u8;
+                // SAFETY: the probed offsets, within the object table.
+                unsafe {
+                    let table = std::ptr::read_volatile(r.add(l.heap_ptr as usize) as *const *const u8);
+                    assert!((id.0 as usize) < std::ptr::read_volatile(r.add(l.heap_len as usize) as *const usize));
+                    let at = table.add(id.0 as usize * l.obj_size as usize + l.scope_tag as usize);
+                    if l.tag_niche { std::ptr::read_volatile(at as *const u64) } else { std::ptr::read_volatile(at) as u64 }
+                }
+            };
+            let before = tag(&realm);
+            assert_ne!(before, c.ordinary_tag, "{src}");
+            seen.push(before);
+            let _ = realm.eval("0", "entry.js");
+            realm.gc();
+            assert!(realm.heap.try_get(id).is_none(), "still alive: {src}");
+            assert_eq!(tag(&realm), c.ordinary_tag, "{src}");
+        }
+        for tag in [c.fn_tag_value, c.native_tag, t.ta_tag, t.ab_tag, l.scope_tag_value] {
+            assert!(seen.contains(&tag), "a kind was not tried: {tag:#x} of {seen:x?}");
+        }
+    }
 
     /// Fill the stack below the caller with pseudo-random bytes, so the
     /// padding of the next probe objects holds different garbage.

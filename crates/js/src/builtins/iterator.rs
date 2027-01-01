@@ -88,7 +88,7 @@ pub fn fast_step(realm: &mut Realm, it: &Value, next: &Value) -> Option<JsResult
                 return Some(match realm.generator_resume_raw(iid, ResumeMode::Next, Value::Undefined) {
                     // A `yield*` handed on an inner result object.
                     Ok(Step::Yield(r)) if std::mem::replace(&mut realm.yield_raw, false) => (|| {
-                        let done = realm.get(r.clone(), PropertyKey::str("done"))?;
+                        let done = realm.holding([&r], |realm| realm.get(r.clone(), PropertyKey::str("done")))?;
                         if realm.to_boolean(&done) {
                             return Ok(None);
                         }
@@ -136,9 +136,9 @@ fn array_iterator_step(realm: &mut Realm, id: ObjectId) -> JsResult<Option<Value
                 let ta = **ta;
                 crate::builtins::typed_array::iteration_length(realm, &ta)?
             }
-            _ => realm.length_of(target.clone())?,
+            _ => realm.holding([&target], |r| r.length_of(target.clone()))?,
         },
-        _ => realm.length_of(target.clone())?,
+        _ => realm.holding([&target], |r| r.length_of(target.clone()))?,
     };
     if index as usize >= len {
         if let ObjectKind::ArrayIterator { target, .. } = &mut realm.obj_mut(id).kind {

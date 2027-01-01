@@ -466,13 +466,12 @@ impl PairList {
         let cached = state().borrow().protos.get(name).copied();
         let prototype = cached.unwrap_or_else(|| {
             let p = realm.new_object_with_proto(Some(realm.intrinsics.iterator_proto));
-            realm.extra_roots.push(Value::Object(p));
             let next = realm.define_method(p, "next", 0, next);
             if self == Self::Header {
                 realm.define_property(p, "next", Value::Object(next), ALL);
             }
             realm.define_property(p, rabbithole_js::realm::SYM_TO_STRING_TAG, Value::str(name), CONFIGURABLE);
-            state().borrow_mut().protos.insert(name, p);
+            crate::host::keep_by_name(realm, name, p);
             p
         });
         let it = realm.new_object_with_proto(Some(prototype));
@@ -869,8 +868,8 @@ pub(crate) struct BodyData {
 struct NetworkBody {
     reader: Option<rabbithole_net::fetch::ApiBodyStream>,
     keepalive: Option<std::rc::Rc<KeepaliveReservation>>,
-    // PendingFetchRead roots the completion's resolving functions and
-    // clears this reference before those roots are released.
+    // The response keeps it (see `Heap::link`): the read that settles it
+    // can end before the page's code asks for it.
     opaque_completion: Option<ObjectId>,
 }
 
@@ -2340,6 +2339,9 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
         let redirected = reply.response_type != "opaque" && reply.redirected;
         set_slot(realm, o, "redirected", Value::Bool(redirected));
         let opaque_completion = completion.map(|result| queue_fetch_read(realm, o, result));
+        if let Some(promise) = opaque_completion {
+            realm.heap.link(o, promise);
+        }
         realm.host_data_mut::<BodyData>(o).unwrap().intercepted = reply.intercepted;
         realm.host_data_mut::<BodyData>(o).unwrap().opaque_url = opaque_url;
         realm.host_data_mut::<BodyData>(o).unwrap().from = from;

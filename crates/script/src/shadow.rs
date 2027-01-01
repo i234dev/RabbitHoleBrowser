@@ -494,6 +494,7 @@ pub(crate) fn parser_construct_element(realm: &mut Realm, node: NodeId) {
     let Some(def) = definition_for(n) else { return };
     let (parent, before) = with_doc(0, |doc| (doc.parent(node), doc.next_sibling(node)));
     let el = construct_parser_token(realm, n, &def, false);
+    let _el_root = realm.root(el.clone());
     let live_node = node_of(realm, &el).unwrap_or(n);
     if let Some(parent) = parent.filter(|_| live_node == n) {
         with_doc(0, |doc| {
@@ -521,6 +522,7 @@ fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefinition>,
     } else {
         crate::host::upgrade_custom_element(realm, n, def, true)
     };
+    let _el_root = realm.root(el.clone());
     let live_node = node_of(realm, &el).unwrap_or(n);
     for (name, value) in attributes {
         crate::element::set_attribute(realm, live_node, &name, Some(&value));
@@ -581,6 +583,7 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefiniti
     crate::child_lists::parser_moved(realm);
 
     let el = construct_parser_token(realm, n, def, directly_construct);
+    let _el_root = realm.root(el.clone());
     let live_node = node_of(realm, &el).unwrap_or(n);
     if live_node == n || directly_construct && live_node.doc == n.doc {
         // A customized built-in constructor can insert itself elsewhere.
@@ -1221,6 +1224,7 @@ pub(crate) fn construction_registry(realm: &mut Realm, node: NodeRef) -> Option<
             };
             owner.and_then(|owner| {
                 let object = *owner.borrow().protos.get("__customElements")?;
+                let object = crate::agent::object_of_state(realm, object)?;
                 realm.host_data::<Rc<Registry>>(object).cloned()
             })
         }
@@ -1235,7 +1239,8 @@ pub(crate) fn custom_element_registry_value(realm: &mut Realm, node: NodeRef) ->
         RegistryBinding::Scoped(id) => scoped_registry(id).map(|registry| registry.object),
         RegistryBinding::Null { .. } => None,
         RegistryBinding::Global => global_registry_owner(realm, node.doc)
-            .and_then(|owner| owner.borrow().protos.get("__customElements").copied()),
+            .and_then(|owner| owner.borrow().protos.get("__customElements").copied())
+            .and_then(|object| crate::agent::object_of_state(realm, object)),
     }.map_or(Value::Null, Value::Object)
 }
 
@@ -1810,8 +1815,7 @@ pub(crate) fn install(realm: &mut Realm) {
     let reg = realm.new_object_with_proto(Some(reg_proto));
     realm.set_class_name(reg, "CustomElementRegistry");
     bind_registry(realm, reg, sstate(|s| s.global_registry.clone()), false);
-    realm.extra_roots.push(Value::Object(reg));
     let g = realm.global();
     realm.define_property(g, "customElements", Value::Object(reg), ACC);
-    state().borrow_mut().protos.insert("__customElements", reg);
+    crate::host::keep_by_name(realm, "__customElements", reg);
 }

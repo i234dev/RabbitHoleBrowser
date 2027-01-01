@@ -5135,11 +5135,16 @@ pub(crate) fn clear_adopted_style_sheets(realm: &mut Realm, roots: impl Iterator
     } else {
         state().borrow().factories.get("clearAdoptedStyleSheets").cloned().into_iter().collect()
     };
+    // (Those of a realm that is ending are only held here.)
+    let callbacks: Vec<_> = callbacks.iter().filter_map(|callback| {
+        let object = crate::agent::object_of_state(realm, callback.as_object()?)?;
+        Some(realm.root_object(object))
+    }).collect();
     for root in roots {
         let target = wrap(realm, root);
         let _target_root = realm.root(target.clone());
         for callback in &callbacks {
-            call_logged(realm, callback, Value::Undefined, std::slice::from_ref(&target), "adopted stylesheets");
+            call_logged(realm, &callback.value(), Value::Undefined, std::slice::from_ref(&target), "adopted stylesheets");
         }
     }
 }

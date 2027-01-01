@@ -4766,7 +4766,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(svg_svg, "createSVGPoint", 0, svg_create_point);
     realm.define_method(svg_svg, "createSVGMatrix", 0, svg_create_point);
     realm.define_method(svg_svg, "getBBox", 0, svg_get_bbox);
-    state().borrow_mut().protos.insert("SVGElement", svg);
+    crate::host::keep_by_name(realm, "SVGElement", svg);
 
     // Misc support classes.
     let tl = define_class(realm, "DOMTokenList", None, illegal_ctor);
@@ -4791,7 +4791,7 @@ pub(crate) fn install(realm: &mut Realm) {
     let nnm = realm.new_object_with_proto(Some(realm.intrinsics.array_proto));
     realm.define_method(nnm, "getNamedItem", 1, nnm_get_named_item);
     realm.define_method(nnm, "item", 1, node::define_hidden_method_item);
-    state().borrow_mut().protos.insert("NamedNodeMap", nnm);
+    crate::host::keep_by_name(realm, "NamedNodeMap", nnm);
     define_class(realm, "Attr", Some("Node"), illegal_ctor);
     // DOMRect / DOMRectReadOnly are defined in prelude.js; this native
     // class is only the fallback before it runs.

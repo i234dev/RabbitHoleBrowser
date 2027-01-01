@@ -1217,7 +1217,11 @@ impl Realm {
     /// happens in a job so the importing code continues first.
     pub(crate) fn start_dynamic_import(&mut self, specifier: Value, referrer: &str, options: Value, phase: ImportPhase) -> ObjectId {
         let promise = self.new_promise_object();
-        let r = self.to_string(specifier).and_then(|s| self.check_import_options(options).map(|ty| (s, ty)));
+        // Converting the specifier and reading the options run script.
+        let r = self.holding([&Value::Object(promise), &specifier, &options], |realm| {
+            let s = realm.to_string(specifier.clone())?;
+            Ok((s, realm.check_import_options(options.clone())?))
+        });
         match r {
             Ok((s, ty)) => {
                 let s = match ty {
@@ -1244,6 +1248,7 @@ impl Realm {
         if attrs.is_undefined() {
             return Ok(None);
         }
+        self.native_roots.push(attrs.clone());
         let V::Object(a) = attrs.v() else { return self.type_error("The 'with' option of import() must be an object") };
         let mut ty = None;
         for k in self.own_enumerable_string_keys(a)? {

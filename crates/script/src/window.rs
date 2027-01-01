@@ -401,8 +401,7 @@ fn make_location(realm: &mut Realm) -> ObjectId {
     realm.define_method(o, "reload", 0, loc_reload);
     realm.define_method(o, "toString", 0, loc_to_string);
     realm.define_accessor(o, "ancestorOrigins", Some(loc_ancestor_origins), None, ACC);
-    realm.extra_roots.push(Value::Object(o));
-    state().borrow_mut().protos.insert("__location", o);
+    crate::host::keep_by_name(realm, "__location", o);
     o
 }
 
@@ -1576,6 +1575,7 @@ fn storage_proxy_gopd(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
 pub(crate) fn storage_event(realm: &mut Realm, key: Option<&str>, old: Option<&str>, new: Option<&str>, url: &str, local: bool) -> JsResult<()> {
     let g = Value::Object(realm.global());
     let ctor = realm.get_str(g.clone(), "StorageEvent")?;
+    let _ctor_root = realm.root(ctor.clone());
     let area = realm.get_str(g.clone(), if local { "localStorage" } else { "sessionStorage" })?;
     let opt = |s: Option<&str>| s.map(Value::str).unwrap_or(Value::Null);
     let init = object_from(realm, vec![("key", opt(key)), ("oldValue", opt(old)), ("newValue", opt(new)), ("url", Value::str(url)), ("storageArea", area)]);
@@ -1861,7 +1861,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.obj_mut(g).set_proto(Some(wp));
     realm.set_class_name(g, "Window");
     state().borrow_mut().window = g;
-    state().borrow_mut().protos.insert("__window", g);
+    crate::host::keep_by_name(realm, "__window", g);
     for name in ["window", "top", "globalThis"] {
         realm.define_accessor(g, name, Some(win_self), None, ACC);
     }

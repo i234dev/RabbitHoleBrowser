@@ -327,7 +327,7 @@ pub(crate) fn attribute_changed(realm: &mut Realm, n: NodeRef, name: &str) {
 /// The wrapper of canvas `n`, its surface and the realm (serial) that made
 /// that, if it has one. It may be another realm than the wrapper's: an adopted
 /// canvas keeps its context.
-fn drawn_canvas(realm: &Realm, n: NodeRef) -> Option<(ObjectId, u32, u64)> {
+fn drawn_canvas(realm: &mut Realm, n: NodeRef) -> Option<(ObjectId, u32, u64)> {
     let wrapper = crate::agent::wrapper_of(realm, n)?;
     match realm.host_data::<Held>(realm.slot(wrapper)?)? {
         Held::Canvas { id, realm: maker, .. } => Some((wrapper, *id, *maker)),

@@ -1408,6 +1408,8 @@ pub struct Heap {
     links: Vec<(ObjectId, ObjectId)>,
     /// How many of them are from before the running sweep.
     withheld_before: usize,
+    /// The sweep under way freed an object that cached prototype chains go through.
+    freed_in_chain: bool,
     pub allocated_since_gc: usize,
     pub live_count: usize,
     /// Objects allocated since the heap was made (pacing).
@@ -1478,6 +1480,22 @@ fn shade(marks: &mut [u8], grey: &mut Vec<u32>, id: ObjectId) {
     }
 }
 
+/// The object scanned is a function: its realm, if weak, is in use, and the realm's roots are kept.
+#[inline(always)]
+fn take_realm(kind: &ObjectKind, weak_realms: &mut [Option<Vec<ObjectId>>], marks: &mut [u8], grey: &mut Vec<u32>) {
+    if weak_realms.is_empty() {
+        return;
+    }
+    let r = match kind {
+        ObjectKind::Function(c) => c.code.realm.get() as usize,
+        ObjectKind::Native(nf) => nf.realm as usize,
+        _ => return,
+    };
+    for id in weak_realms.get_mut(r).and_then(Option::take).into_iter().flatten() {
+        shade(marks, grey, id);
+    }
+}
+
 impl Heap {
     /// Offset of the object table (a `Vec<Option<Object>>`) in the heap,
     /// for native code.
@@ -1508,6 +1526,7 @@ impl Heap {
             withheld: Vec::new(),
             links: Vec::new(),
             withheld_before: 0,
+            freed_in_chain: false,
             allocated_since_gc: 0,
             live_count: 0,
             allocated_total: 0,
@@ -1647,12 +1666,13 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn barrier_slow(&mut self, i: usize) {
-        let Heap { objects, marks, grey, weak, .. } = self;
+        let Heap { objects, marks, grey, weak, weak_realms, .. } = self;
         if marks[i] == BLACK_WEAK {
             return;
         }
         let Some(obj) = objects[i].as_ref() else { return };
         visit_refs(obj, &mut |id| shade(marks, grey, id));
+        take_realm(&obj.kind, weak_realms, marks, grey);
         if is_weak_kind(&obj.kind) {
             // Its entries wait for the ephemeron pass; values it is about
             // to lose are shaded by `WeakMap.prototype.set` / `delete`
@@ -1661,6 +1681,16 @@ impl Heap {
             weak.push(i as u32);
         } else {
             marks[i] = BLACK;
+        }
+    }
+
+    /// While marking: weak realm `r` is in use, keep it for this cycle.
+    pub(crate) fn reach_realm(&mut self, r: u16) {
+        if self.marking {
+            let Heap { marks, grey, weak_realms, .. } = self;
+            for id in weak_realms.get_mut(r as usize).and_then(Option::take).into_iter().flatten() {
+                shade(marks, grey, id);
+            }
         }
     }
 
@@ -1917,18 +1947,7 @@ impl Heap {
                         n += 1;
                         shade(marks, grey, id)
                     });
-                    if !weak_realms.is_empty() {
-                        let r = match &obj.kind {
-                            ObjectKind::Function(c) => c.code.realm.get() as usize,
-                            ObjectKind::Native(nf) => nf.realm as usize,
-                            _ => usize::MAX,
-                        };
-                        if let Some(roots) = weak_realms.get_mut(r).and_then(Option::take) {
-                            for id in roots {
-                                shade(marks, grey, id);
-                            }
-                        }
-                    }
+                    take_realm(&obj.kind, weak_realms, marks, grey);
                     if is_weak_kind(&obj.kind) {
                         marks[i] = BLACK_WEAK;
                         weak.push(i as u32);
@@ -2071,7 +2090,9 @@ impl Heap {
                 let mut keyed = false;
                 if let Some(o) = slot.as_mut() {
                     keyed = o.props.host_keyed();
+                    self.freed_in_chain |= o.props.in_chain();
                     o.props.recycle();
+                    o.kind = ObjectKind::Ordinary;
                 }
                 *slot = None;
                 if keyed { self.withheld.push(i as u32); } else { self.swept.push(i as u32); }
@@ -2090,6 +2111,10 @@ impl Heap {
         let freed = self.swept.len() + (self.withheld.len() - self.withheld_before);
         self.live_count -= freed;
         self.last_freed = freed;
+        // What was cached of chains through freed objects ends before their ids name others.
+        if std::mem::take(&mut self.freed_in_chain) {
+            crate::shape::bump_proto_epoch();
+        }
         // Reuse low slots first: `free` is kept in descending order, so that
         // `pop` takes the lowest. The slots that stay used are then the
         // low ones and the table's tail empties, where it can be trimmed

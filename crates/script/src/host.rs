@@ -1336,10 +1336,10 @@ pub(crate) fn move_frame_reference(realm: &mut Realm, object: ObjectId, from: u3
 
 /// The object that what belongs to `node` is linked to: its wrapper (or what
 /// that is a proxy of), if it has one that lives.
-fn node_owner(realm: &Realm, node: NodeRef) -> Option<ObjectId> {
+fn node_owner(realm: &mut Realm, node: NodeRef) -> Option<ObjectId> {
     let wrapper = crate::agent::wrapper_of(realm, node)?;
     // (Those of a frame that is gone may be dead, not yet forgotten.)
-    if node.doc & FRAME_DOC != 0 && (realm.heap.try_get(wrapper).is_none() || node_of(realm, &Value::Object(wrapper)) != Some(node)) { return None; }
+    if node.doc & FRAME_DOC != 0 && node_of(realm, &Value::Object(wrapper)) != Some(node) { return None; }
     host_obj(realm, &Value::Object(wrapper))
 }
 
@@ -1356,7 +1356,7 @@ pub(crate) fn keep_on_node(realm: &mut Realm, node: NodeRef, this: Option<&Value
 }
 
 /// [`node_owner`] of `node`, when `this` is its wrapper.
-fn owner_at_hand(realm: &Realm, node: NodeRef, this: &Value) -> Option<ObjectId> {
+fn owner_at_hand(realm: &mut Realm, node: NodeRef, this: &Value) -> Option<ObjectId> {
     let owner = host_obj(realm, this).filter(|&owner| realm.host_data::<HeldNode>(owner).is_some_and(|held| held.wrapper))?;
     #[cfg(any(test, debug_assertions))]
     assert_eq!(Some(owner), node_owner(realm, node), "a second wrapper of {node:?}");
@@ -1768,6 +1768,14 @@ pub(crate) fn forget_objects(realm: &mut Realm, dead: &[ObjectId]) -> bool {
     true
 }
 
+/// Keep `object`, a prototype or an internal object that the bindings look up as `name` in
+/// [`HostState::protos`], for as long as the realm, also while nothing in JS refers to it (e.g. the
+/// NamedNodeMap prototype when no `attributes` object is alive).
+pub(crate) fn keep_by_name(realm: &mut Realm, name: &'static str, object: ObjectId) {
+    realm.extra_roots.push(Value::Object(object));
+    state().borrow_mut().protos.insert(name, object);
+}
+
 pub(crate) fn root_value(realm: &mut Realm, v: &Value) {
     if !v.is_object() {
         return;
@@ -1818,7 +1826,7 @@ pub(crate) fn define_class(realm: &mut Realm, name: &'static str, parent: Option
     }
     realm.define_global(name, Value::Object(c));
     realm.define_property(p, rabbithole_js::realm::SYM_TO_STRING_TAG, Value::str(name), rabbithole_js::CONFIGURABLE);
-    state().borrow_mut().protos.insert(name, p);
+    keep_by_name(realm, name, p);
     p
 }
 
@@ -1952,6 +1960,7 @@ pub(crate) fn construct_autonomous_parser_element(realm: &mut Realm, token: Node
         Err(error) => {
             let _error_root = error.as_object().map(|error| realm.root_object(error));
             let element = wrap(realm, token);
+            let _element_root = realm.root(element.clone());
             failed_custom_element(realm, token, &element, def, true, error);
             element
         }
@@ -1962,6 +1971,7 @@ pub(crate) fn construct_autonomous_parser_element(realm: &mut Realm, token: Node
 /// has not run yet. Returns the element wrapper.
 pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &Rc<crate::shadow::CeDefinition>, synchronous_creation: bool) -> Value {
     let el = wrap(realm, n);
+    let _el_root = realm.root(el.clone());
     if state().borrow().ce_upgraded.contains(&n) || state().borrow().ce_failed.contains(&n) {
         return el;
     }

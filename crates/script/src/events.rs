@@ -7,6 +7,7 @@ use crate::host::*;
 use crate::{DefaultAction, DispatchResult, EventDetail, EventInit, NO_BUTTON};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, SymbolId, Value, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
@@ -1707,6 +1708,7 @@ pub(crate) fn dispatch_object(realm: &mut Realm, key: TargetKey, eid: ObjectId, 
 }
 
 fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, target_override: Option<Value>, parents: &[ObjectId], checkpoint: bool) -> DispatchResult {
+    let _event_root = realm.root_object(eid);
     let (composed, ty, source) = {
         let d = realm.host_data::<EventData>(eid).expect("event data");
         (d.composed, d.ty.clone(), d.sourced.as_deref().and_then(|data| data.source))
@@ -1748,17 +1750,15 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         d.bubbles
     };
     let default_action = default_action_for(realm, key, &ty);
+    // The path's targets are only held by this Rust frame between the calls
+    // into script: keep them alive across the GCs that these trigger.
+    let _path_roots: Vec<rabbithole_js::Root> = path.iter().flat_map(|entry| {
+        [realm.root(entry.invocation_target.clone()), realm.root(entry.adjusted_target.clone())]
+    }).collect();
     // Synthetic clicks: the activation target and its legacy
     // pre-activation behavior (checkboxes / radios change first).
     let synthetic_click = is_synthetic_click(realm, eid);
     let activation = if synthetic_click { pre_activation(&path, bubbles) } else { None };
-    // The event object and the path's targets are only held by this Rust
-    // frame between listener calls: keep them alive across GCs that
-    // listeners trigger.
-    let _event_root = realm.root_object(eid);
-    let _path_roots: Vec<rabbithole_js::Root> = path.iter().flat_map(|entry| {
-        [realm.root(entry.invocation_target.clone()), realm.root(entry.adjusted_target.clone())]
-    }).collect();
     let mut handled = false;
 
     // An entry whose shadow-adjusted target is itself is "at target"
@@ -1907,9 +1907,31 @@ fn set_phase_target(realm: &mut Realm, eid: ObjectId, phase: u8, current: Value,
     }
 }
 
+/// The event that `window.event` of a state names, until dropped (also by a panic).
+struct CurrentEvent {
+    state: Rc<RefCell<HostState>>,
+    outer: usize,
+}
+
+impl CurrentEvent {
+    fn enter(state: Rc<RefCell<HostState>>, event: ObjectId) -> CurrentEvent {
+        let outer = state.borrow().event_stack.len();
+        state.borrow_mut().event_stack.push(event);
+        CurrentEvent { state, outer }
+    }
+}
+
+impl Drop for CurrentEvent {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.event_stack.truncate(self.outer);
+        }
+    }
+}
+
 /// A shadow-tree listener leaves any surrounding current event in place.
 /// Use the path's flag even if an earlier listener reparented this node.
-fn with_window_event<R>(realm: &mut Realm, owner: u16, eid: ObjectId, in_shadow_tree: bool, callback: impl FnOnce(&mut Realm) -> R) -> R {
+pub(crate) fn with_window_event<R>(realm: &mut Realm, owner: u16, eid: ObjectId, in_shadow_tree: bool, callback: impl FnOnce(&mut Realm) -> R) -> R {
     if in_shadow_tree {
         return callback(realm);
     }
@@ -1919,10 +1941,8 @@ fn with_window_event<R>(realm: &mut Realm, owner: u16, eid: ObjectId, in_shadow_
         crate::agent::table(realm).and_then(|table| table.entries.get(owner as usize))
             .and_then(Option::as_ref).map(|entry| entry.state.clone()).unwrap_or_else(state)
     };
-    state.borrow_mut().event_stack.push(eid);
-    let result = callback(realm);
-    state.borrow_mut().event_stack.pop();
-    result
+    let _current = CurrentEvent::enter(state, eid);
+    callback(realm)
 }
 
 fn call_event_function(realm: &mut Realm, entry: &EventPathEntry, function: Value, arguments: &[Value]) -> JsResult<Value> {
@@ -2061,6 +2081,8 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
             let r = if realm.is_callable(&cb) {
                 call_event_function(realm, entry, cb, &[ev.clone()])
             } else {
+                // (A `once` listener has left the list already.)
+                let _callback_root = realm.root(cb.clone());
                 match realm.get_str(cb.clone(), "handleEvent") {
                     Ok(h) if realm.is_callable(&h) => realm.call(h, cb, &[ev.clone()]),
                     Ok(_) => Err(realm.throw_type_error("The listener's handleEvent is not callable.")),

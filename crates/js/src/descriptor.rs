@@ -119,7 +119,7 @@ impl Realm {
         };
         let d = match self.plain_prop_desc(id) {
             Some(d) => d,
-            None => self.prop_desc_fields(id)?,
+            None => self.holding([&v], |r| r.prop_desc_fields(id))?,
         };
         if let Some(g) = &d.get {
             if !g.is_undefined() && !self.is_callable(g) {
@@ -178,6 +178,7 @@ impl Realm {
     }
 
     /// ToPropertyDescriptor's field reads (in specification order).
+    /// (Runs inside `Realm::holding`: what it has read stays while the next fields are.)
     fn prop_desc_fields(&mut self, id: ObjectId) -> JsResult<PropDesc> {
         let mut d = PropDesc::default();
         let o = Value::Object(id);
@@ -188,7 +189,9 @@ impl Realm {
             d.configurable = Some(self.get_str(o.clone(), "configurable").map(|v| self.to_boolean(&v))?);
         }
         if self.has_property(id, &crate::value::names::value())? {
-            d.value = Some(self.get(o.clone(), crate::value::names::value())?);
+            let v = self.get(o.clone(), crate::value::names::value())?;
+            self.native_roots.push(v.clone());
+            d.value = Some(v);
         }
         if self.has_property(id, &PropertyKey::str("writable"))? {
             d.writable = Some(self.get_str(o.clone(), "writable").map(|v| self.to_boolean(&v))?);
@@ -198,6 +201,7 @@ impl Realm {
             if !g.is_undefined() && !self.is_callable(&g) {
                 return self.type_error("Getter must be a function");
             }
+            self.native_roots.push(g.clone());
             d.get = Some(g);
         }
         if self.has_property(id, &PropertyKey::str("set"))? {
@@ -534,6 +538,9 @@ impl Realm {
 
     // ---------------------------------------------------------- proxies
 
+    // Every operation runs inside `Realm::holding`, which keeps the proxy, its target and its handler
+    // while traps run; results that are still needed when more script runs are added to the roots.
+
     pub(crate) fn proxy_parts(&mut self, id: ObjectId, trap: &str) -> JsResult<(ObjectId, ObjectId, Option<Value>)> {
         let (target, handler) = match &self.obj(id).kind {
             ObjectKind::Proxy { target, handler, revoked } => {
@@ -549,6 +556,10 @@ impl Realm {
     }
 
     pub(crate) fn proxy_get_prototype_of(&mut self, id: ObjectId) -> JsResult<Option<ObjectId>> {
+        self.holding([&Value::Object(id)], |r| r.proxy_get_prototype_of_held(id))
+    }
+
+    fn proxy_get_prototype_of_held(&mut self, id: ObjectId) -> JsResult<Option<ObjectId>> {
         let (target, handler, trap) = self.proxy_parts(id, "getPrototypeOf")?;
         let Some(trap) = trap else { return self.get_prototype_of(target) };
         let r = self.call(trap, Value::Object(handler), &[Value::Object(target)])?;
@@ -557,6 +568,7 @@ impl Realm {
             V::Null => None,
             _ => return self.type_error("'getPrototypeOf' on proxy: trap returned neither object nor null"),
         };
+        self.native_roots.push(r);
         if self.is_extensible_any(target)? {
             return Ok(proto);
         }
@@ -567,9 +579,14 @@ impl Realm {
     }
 
     pub(crate) fn proxy_get(&mut self, id: ObjectId, key: &PropertyKey, receiver: Value) -> JsResult<Value> {
+        self.holding([&Value::Object(id), &receiver], |r| r.proxy_get_held(id, key, receiver.clone()))
+    }
+
+    fn proxy_get_held(&mut self, id: ObjectId, key: &PropertyKey, receiver: Value) -> JsResult<Value> {
         let (target, handler, trap) = self.proxy_parts(id, "get")?;
         let Some(trap) = trap else { return self.get_from_object(target, key, receiver) };
         let v = self.call(trap, Value::Object(handler), &[Value::Object(target), key.to_value(), receiver])?;
+        self.native_roots.push(v.clone());
         if let Some(td) = self.get_own_property_any(target, key)? {
             if !td.configurable() {
                 if !td.is_accessor() && !td.writable() && !self.same_value(&v, &td.value) {
@@ -584,6 +601,10 @@ impl Realm {
     }
 
     pub(crate) fn proxy_set(&mut self, id: ObjectId, key: PropertyKey, value: Value, receiver: Value) -> JsResult<bool> {
+        self.holding([&Value::Object(id), &value, &receiver], |r| r.proxy_set_held(id, key, value.clone(), receiver.clone()))
+    }
+
+    fn proxy_set_held(&mut self, id: ObjectId, key: PropertyKey, value: Value, receiver: Value) -> JsResult<bool> {
         let (target, handler, trap) = self.proxy_parts(id, "set")?;
         let Some(trap) = trap else { return self.set_on_object(target, key, value, receiver) };
         if !self.call(trap, Value::Object(handler), &[Value::Object(target), key.to_value(), value.clone(), receiver]).map(|v| self.to_boolean(&v))? {
@@ -603,6 +624,10 @@ impl Realm {
     }
 
     pub(crate) fn proxy_has(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<bool> {
+        self.holding([&Value::Object(id)], |r| r.proxy_has_held(id, key))
+    }
+
+    fn proxy_has_held(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<bool> {
         let (target, handler, trap) = self.proxy_parts(id, "has")?;
         let Some(trap) = trap else { return self.has_property(target, key) };
         let r = self.call(trap, Value::Object(handler), &[Value::Object(target), key.to_value()]).map(|v| self.to_boolean(&v))?;
@@ -620,6 +645,10 @@ impl Realm {
     }
 
     pub(crate) fn proxy_delete(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<bool> {
+        self.holding([&Value::Object(id)], |r| r.proxy_delete_held(id, key))
+    }
+
+    fn proxy_delete_held(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<bool> {
         let (target, handler, trap) = self.proxy_parts(id, "deleteProperty")?;
         let Some(trap) = trap else { return self.delete_property(target, key) };
         if !self.call(trap, Value::Object(handler), &[Value::Object(target), key.to_value()]).map(|v| self.to_boolean(&v))? {
@@ -637,10 +666,15 @@ impl Realm {
     }
 
     pub(crate) fn proxy_own_keys(&mut self, id: ObjectId) -> JsResult<Vec<PropertyKey>> {
+        self.holding([&Value::Object(id)], |r| r.proxy_own_keys_held(id))
+    }
+
+    fn proxy_own_keys_held(&mut self, id: ObjectId) -> JsResult<Vec<PropertyKey>> {
         let (target, handler, trap) = self.proxy_parts(id, "ownKeys")?;
         let Some(trap) = trap else { return self.own_keys(target) };
         let r = self.call(trap, Value::Object(handler), &[Value::Object(target)])?;
         let Some(rid) = r.as_object() else { return self.type_error("CreateListFromArrayLike called on non-object") };
+        self.native_roots.push(r);
         let len = self.length_of(Value::Object(rid))?;
         if len > crate::interop::MAX_LIST_LENGTH {
             return self.range_error("Too many elements in array-like object");
@@ -704,12 +738,17 @@ impl Realm {
     }
 
     pub fn proxy_get_own_property(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<Option<Property>> {
+        self.holding([&Value::Object(id)], |r| r.proxy_get_own_property_held(id, key))
+    }
+
+    fn proxy_get_own_property_held(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<Option<Property>> {
         let (target, handler, trap) = self.proxy_parts(id, "getOwnPropertyDescriptor")?;
         let Some(trap) = trap else { return self.get_own_property_any(target, key) };
         let r = self.call(trap, Value::Object(handler), &[Value::Object(target), key.to_value()])?;
         if !r.is_object() && !r.is_undefined() {
             return self.type_error("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined");
         }
+        self.native_roots.push(r.clone());
         let target_desc = self.get_own_property_any(target, key)?;
         if r.is_undefined() {
             let Some(td) = target_desc else { return Ok(None) };
@@ -741,6 +780,13 @@ impl Realm {
     }
 
     pub(crate) fn proxy_define_desc(&mut self, id: ObjectId, key: PropertyKey, desc: PropDesc) -> JsResult<bool> {
+        self.holding([&Value::Object(id)], |r| {
+            r.native_roots.extend([&desc.value, &desc.get, &desc.set].into_iter().flatten().cloned());
+            r.proxy_define_desc_held(id, key, desc)
+        })
+    }
+
+    fn proxy_define_desc_held(&mut self, id: ObjectId, key: PropertyKey, desc: PropDesc) -> JsResult<bool> {
         let (target, handler, trap) = self.proxy_parts(id, "defineProperty")?;
         let Some(trap) = trap else { return self.define_own_desc(target, key, desc) };
         let desc_obj = self.from_prop_desc(&desc);

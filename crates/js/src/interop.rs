@@ -820,10 +820,13 @@ impl Realm {
     // ------------------------------------------------------- conversions
 
     pub fn to_primitive(&mut self, v: Value, hint: Hint) -> JsResult<Value> {
-        let id = match v.v() {
-            V::Object(id) => id,
-            other => return Ok(other.to_value()),
-        };
+        match v.v() {
+            V::Object(id) => self.holding([&v], |r| r.object_to_primitive(id, hint)),
+            other => Ok(other.to_value()),
+        }
+    }
+
+    fn object_to_primitive(&mut self, id: ObjectId, hint: Hint) -> JsResult<Value> {
         if let Some(exotic) = self.get_method(Value::Object(id), PropertyKey::Symbol(SYM_TO_PRIMITIVE))? {
             let h = match hint {
                 Hint::Default => "default",
@@ -1086,7 +1089,7 @@ impl Realm {
         if !target.is_object() {
             return self.type_error("Right-hand side of 'instanceof' is not an object");
         }
-        if let Some(h) = self.get_method(target.clone(), PropertyKey::Symbol(SYM_HAS_INSTANCE))? {
+        if let Some(h) = self.holding([&v, &target], |r| r.get_method(target.clone(), PropertyKey::Symbol(SYM_HAS_INSTANCE)))? {
             // %Function.prototype[@@hasInstance]% of this realm (the usual
             // case): its steps without the native call.
             if let Some(ObjectKind::Native(n)) = h.as_object().and_then(|id| self.heap.try_get(id)).map(|o| &o.kind) {
@@ -1116,13 +1119,17 @@ impl Realm {
             V::Object(o) => o,
             _ => return Ok(false),
         };
-        let proto = self.get_str(c, "prototype")?;
+        let proto = self.holding([&v], |r| r.get_str(c, "prototype"))?;
         let proto = match proto.v() {
             V::Object(p) => p,
             _ => return self.type_error("Function has non-object prototype in instanceof check"),
         };
         loop {
-            match self.get_prototype_of(o)? {
+            let next = match &self.obj(o).kind {
+                ObjectKind::Proxy { .. } => self.holding([&Value::Object(proto)], |r| r.proxy_get_prototype_of(o))?,
+                _ => self.obj(o).proto,
+            };
+            match next {
                 None => return Ok(false),
                 Some(p) => {
                     if p == proto {
@@ -1153,7 +1160,7 @@ impl Realm {
 
     /// GetIterator: returns (iterator, next method).
     pub fn get_iterator(&mut self, v: Value) -> JsResult<(Value, Value)> {
-        let method = self.get_method(v.clone(), PropertyKey::Symbol(SYM_ITERATOR))?;
+        let method = self.holding([&v], |r| r.get_method(v.clone(), PropertyKey::Symbol(SYM_ITERATOR)))?;
         let method = match method {
             Some(m) => m,
             None => {
@@ -1179,14 +1186,14 @@ impl Realm {
     }
 
     pub fn get_async_iterator(&mut self, v: Value) -> JsResult<(Value, Value)> {
-        let method = self.get_method(v.clone(), PropertyKey::Symbol(SYM_ASYNC_ITERATOR))?;
+        let method = self.holding([&v], |r| r.get_method(v.clone(), PropertyKey::Symbol(SYM_ASYNC_ITERATOR)))?;
         match method {
             Some(m) => {
                 let it = self.call(m, v, &[])?;
                 if !it.is_object() {
                     return self.type_error("Result of the Symbol.asyncIterator method is not an object");
                 }
-                let next = self.get_str(it.clone(), "next")?;
+                let next = self.holding([&it], |r| r.get_str(it.clone(), "next"))?;
                 Ok((it, next))
             }
             None => {
@@ -1224,7 +1231,7 @@ impl Realm {
     }
 
     pub fn iterator_close(&mut self, it: &Value) -> JsResult<()> {
-        let ret = self.get_method(it.clone(), PropertyKey::str("return"))?;
+        let ret = self.holding([it], |r| r.get_method(it.clone(), PropertyKey::str("return")))?;
         if let Some(r) = ret {
             let v = self.call(r, it.clone(), &[])?;
             if !v.is_object() {
@@ -1276,7 +1283,7 @@ impl Realm {
             }
         }
         let (it, next) = self.get_iterator(v)?;
-        self.collect_iterator(&it, &next)
+        self.holding([&it, &next], |r| r.collect_iterator(&it, &next))
     }
 
     /// The remaining values of an iterator. They are GC roots while the
@@ -1545,7 +1552,7 @@ impl Realm {
     }
 
     pub fn invoke(&mut self, target: Value, name: &str, args: &[Value]) -> JsResult<Value> {
-        let f = self.get_str(target.clone(), name)?;
+        let f = self.holding([&target], |r| r.get_str(target.clone(), name))?;
         if !self.is_callable(&f) {
             return self.type_error(&format!("{} is not a function", name));
         }

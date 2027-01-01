@@ -80,6 +80,10 @@ mod tests_promise_gc;
 mod tests_await_gc;
 #[cfg(test)]
 mod tests_callback_gc;
+#[cfg(test)]
+mod tests_operand_gc;
+#[cfg(test)]
+mod tests_chain_reuse;
 
 pub use heap::{Holds, NativeFn, ObjectKind, Property, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN, WRITABLE};
 pub use interop::JsResult;

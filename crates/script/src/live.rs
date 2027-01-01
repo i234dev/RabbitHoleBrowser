@@ -636,13 +636,11 @@ pub(crate) fn install(realm: &mut Realm, natives: rabbithole_js::ObjectId) {
     let bp = realm.new_object();
     realm.define_accessor(bp, "node", Some(boundary_node_get), Some(boundary_node_set), ACC);
     realm.define_accessor(bp, "offset", Some(boundary_offset_get), Some(boundary_offset_set), ACC);
-    realm.extra_roots.push(Value::Object(bp));
-    state().borrow_mut().protos.insert("__LiveBoundary", bp);
+    crate::host::keep_by_name(realm, "__LiveBoundary", bp);
     let ip = realm.new_object();
     realm.define_accessor(ip, "node", Some(iter_node_get), Some(iter_node_set), ACC);
     realm.define_accessor(ip, "before", Some(iter_before_get), Some(iter_before_set), ACC);
-    realm.extra_roots.push(Value::Object(ip));
-    state().borrow_mut().protos.insert("__LiveIteratorPosition", ip);
+    crate::host::keep_by_name(realm, "__LiveIteratorPosition", ip);
     realm.define_method(natives, "checkRangeInsertion", 3, check_range_insertion);
     realm.define_method(natives, "liveBoundary", 2, live_boundary);
     realm.define_method(natives, "rangeClientRects", 2, range_client_rects);

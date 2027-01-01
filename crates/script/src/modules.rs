@@ -210,8 +210,10 @@ pub(crate) fn install(realm: &mut Realm) {
 pub(crate) fn parse_import_map(realm: &mut Realm, json: &str) -> JsResult<ImportMap> {
     let global = Value::Object(realm.global());
     let json_obj = realm.get_str(global, "JSON")?;
+    let _json_root = realm.root(json_obj.clone());
     let parse = realm.get_str(json_obj.clone(), "parse")?;
     let parsed = realm.call(parse, json_obj, &[Value::str(json)])?;
+    let _parsed_root = realm.root(parsed.clone());
     let mut map = ImportMap::default();
     if !parsed.is_object() {
         return Err(realm.throw_type_error("Import map must be a JSON object"));
@@ -219,6 +221,7 @@ pub(crate) fn parse_import_map(realm: &mut Realm, json: &str) -> JsResult<Import
     let imports = realm.get_str(parsed.clone(), "imports")?;
     map.imports = specifier_map(realm, &imports)?;
     let scopes = realm.get_str(parsed, "scopes")?;
+    let _scopes_root = realm.root(scopes.clone());
     if let V::Object(s) = scopes.v() {
         for key in string_keys(realm, s) {
             let entries = realm.get_str(scopes.clone(), &key)?;
@@ -235,6 +238,7 @@ fn string_keys(realm: &Realm, obj: ObjectId) -> Vec<String> {
 
 fn specifier_map(realm: &mut Realm, v: &Value) -> JsResult<SpecifierMap> {
     let V::Object(o) = v.v() else { return Ok(Vec::new()) };
+    let _map_root = realm.root_object(o);
     let mut out = Vec::new();
     for key in string_keys(realm, o) {
         let address = match realm.get_str(v.clone(), &key)?.v() {
@@ -992,6 +996,7 @@ fn css_module_sheet(realm: &mut Realm, text: &str) -> JsResult<Value> {
     let global = Value::Object(realm.global());
     let ctor = realm.get_str(global, "CSSStyleSheet")?;
     let sheet = realm.construct(ctor.clone(), &[], ctor)?;
+    let _sheet_root = realm.root(sheet.clone());
     let replace = realm.get_str(sheet.clone(), "replaceSync")?;
     realm.call(replace, sheet.clone(), &[Value::str(text)])?;
     Ok(sheet)
@@ -1000,6 +1005,7 @@ fn css_module_sheet(realm: &mut Realm, text: &str) -> JsResult<Value> {
 fn parse_json(realm: &mut Realm, text: &str) -> JsResult<Value> {
     let global = Value::Object(realm.global());
     let json = realm.get_str(global, "JSON")?;
+    let _json_root = realm.root(json.clone());
     let parse = realm.get_str(json.clone(), "parse")?;
     realm.call(parse, json, &[Value::str(text)])
 }
@@ -1103,6 +1109,7 @@ pub(crate) fn run_module_script(realm: &mut Realm, node: Option<NodeId>, source:
     };
     // (The jobs may fetch modules of their own.)
     let not_fetched = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
+    let _error_root = r.as_ref().err().map(|e| realm.root(e.clone()));
     realm.run_jobs();
     let result = match r {
         Ok(_) => Ok(()),
@@ -1129,6 +1136,7 @@ pub(crate) fn run_worker_module(realm: &mut Realm, source: &str, url: &str) -> b
     state().borrow_mut().modules.fetch_failed = false;
     let r = evaluate_entry(realm, source, url, true);
     let fetch_failed = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
+    let _error_root = r.as_ref().err().map(|e| realm.root(e.clone()));
     realm.run_jobs();
     let Err(e) = r else { return true };
     let syntax = realm.error_to_string(&e).starts_with("SyntaxError");

@@ -541,3 +541,382 @@ fn event_lifetime_abort_while_sweeping() {
         assert!(env.errors().is_empty(), "{:?}", env.errors());
     }
 }
+
+/// An object listener goes on being `this` of its `handleEvent`, also when only the dispatch has it.
+#[test]
+fn event_lifetime_of_an_object_listener() {
+    let (mut env, mut host) = setup("<body></body>");
+    let before = host.realm().heap.collections;
+    assert_eq!(run(&mut env, &mut host, r#"
+        const fill = (i) => ({ other: i }), seen = [];
+        const work = () => { let kept = []; for (let i = 0; i < 150000; i++) { kept.push(fill(i)); if (kept.length > 5000) kept = []; } };
+        const target = new EventTarget();
+        for (let n = 0; n < 4; n++) {
+            (() => {
+                const listener = { n };
+                Object.defineProperty(listener, 'handleEvent', { get: () => { work(); return function () { seen.push(this.n); }; } });
+                target.addEventListener('x', listener, { once: true });
+            })();
+            target.dispatchEvent(new Event('x'));
+        }
+        console.log(seen.join());
+    "#), ["0,1,2,3"], "{:?}", env.errors());
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+const WORK: &str = "var kept = []; function work() { for (let i = 0; i < 400000; i++) { kept.push({ other: i }); if (kept.length > 5000) kept = []; } }";
+
+/// The error of a script stays alive while the reactions left from before run.
+#[test]
+fn event_lifetime_of_the_error_of_a_script() {
+    let (mut env, mut host) = setup("<body><x-a id=a></x-a></body>");
+    run(&mut env, &mut host, WORK);
+    run(&mut env, &mut host, "customElements.define('x-a', class extends HTMLElement { connectedCallback() { if (this.ready) work(); this.ready = true; } });");
+    let node = crate::host::NodeRef::main(crate::tests::find(&env, "x-a"));
+    host.state.borrow_mut().shadow.ce_queue.push(crate::shadow::CeReaction::Connected(node));
+    let before = host.realm().heap.collections;
+    let r = host.run_script(&mut env, "throw { toString: () => 'the error' };", "throws.js", false);
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    assert_eq!(r, Err("the error".to_string()));
+}
+
+/// The same for a module that does not compile, while jobs run.
+#[test]
+fn event_lifetime_of_the_error_of_a_module() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, WORK);
+    host.enter(&mut env, |realm| realm.eval("Promise.resolve().then(work); 0", "job.js").map(|_| ()).map_err(|e| realm.error_to_string(&e))).unwrap();
+    let before = host.realm().heap.collections;
+    let r = host.run_script(&mut env, "let a; let a;", "module.js", true);
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    assert!(r.as_ref().is_err_and(|e| e.contains("SyntaxError")), "{r:?}");
+}
+
+/// Runs `code` after [`WORK`]; the log, and that the collector ran and nothing was reported.
+fn logs_while_collecting(html: &str, code: &str) -> Vec<String> {
+    let (mut env, mut host) = setup(html);
+    run(&mut env, &mut host, WORK);
+    let before = host.realm().heap.collections;
+    let out = run(&mut env, &mut host, code);
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+    out
+}
+
+/// A click that the host makes stays one while the dispatch asks for an interface object.
+#[test]
+fn event_lifetime_of_a_click_made_by_the_host() {
+    assert_eq!(logs_while_collecting("<body><button id=b></button></body>", r#"
+        const real = MouseEvent, seen = [];
+        Object.defineProperty(window, 'MouseEvent', { configurable: true, get: () => { work(); return real; } });
+        b.addEventListener('click', (e) => seen.push(e.type + (e instanceof real)));
+        for (let i = 0; i < 4; i++) b.click();
+        console.log(seen.join());
+    "#), ["clicktrue,clicktrue,clicktrue,clicktrue"]);
+}
+
+/// The report of a refused handler keeps its fields and its event.
+#[test]
+fn event_lifetime_of_a_policy_report() {
+    const PAGE: &str = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self'\"></head><body><button onclick=1></button><button onclick=2></button><button onclick=3></button></body>";
+    for change in [
+        "Object.defineProperty(Object.prototype, 'sample', { configurable: true, get() {}, set: () => { work(); } });",
+        "for (const e of all) { const real = e.dispatchEvent; Object.defineProperty(e, 'dispatchEvent', { get: () => { work(); return real; } }); }",
+        "const Real = SecurityPolicyViolationEvent; Object.defineProperty(window, 'SecurityPolicyViolationEvent', { configurable: true, get: () => class extends Real {} }); Object.defineProperty(Object.prototype, 'sample', { configurable: true, get() {}, set: () => { work(); } });",
+    ] {
+        assert_eq!(logs_while_collecting(PAGE, &format!(r#"
+            const seen = [], all = [...document.querySelectorAll('button')];
+            document.addEventListener('securitypolicyviolation', (e) => seen.push(e.effectiveDirective));
+            {change}
+            for (const e of all) e.click();
+            delete Object.prototype.sample;
+            console.log(seen.join());
+        "#)), ["script-src-attr,script-src-attr,script-src-attr"], "{change}");
+    }
+}
+
+/// What `JSON.parse` made of an import map stays alive while its members are read.
+#[test]
+fn event_lifetime_of_an_import_map() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, WORK);
+    run(&mut env, &mut host, "Object.defineProperty(Object.prototype, 'imports', { configurable: true, get: () => { work(); } });");
+    let before = host.realm().heap.collections;
+    host.set_import_map(r#"{"scopes":{"/dir/":{"x":"/y.js"}}}"#).unwrap();
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    let r = host.run_script(&mut env, "console.log(import.meta.resolve('x'));", "https://example.test/dir/m.js", true);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(env.logs.iter().any(|(_, m)| m == "https://example.test/y.js"), "{:?}", env.logs);
+}
+
+/// The sheet of a CSS module stays alive while its method is looked up.
+#[test]
+fn event_lifetime_of_a_css_module() {
+    let (mut env, mut host) = setup("<body></body>");
+    env.fetches.insert("https://example.test/dir/s.css".into(), (200, "text/css".into(), "p { color: red } b { color: red }".into()));
+    run(&mut env, &mut host, WORK);
+    run(&mut env, &mut host, "{ const real = CSSStyleSheet.prototype.replaceSync; Object.defineProperty(CSSStyleSheet.prototype, 'replaceSync', { configurable: true, get: () => { work(); return real; } }); }");
+    let before = host.realm().heap.collections;
+    let r = host.run_script(&mut env, "import sheet from './s.css' with { type: 'css' }; console.log('rules', sheet.cssRules.length);", "https://example.test/dir/m.js", true);
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    assert!(r.is_ok(), "{r:?}");
+    assert!(env.logs.iter().any(|(_, m)| m == "rules 2"), "{:?}", env.logs);
+}
+
+/// The constructor of a storage event stays alive while the area is looked up.
+#[test]
+fn event_lifetime_of_a_storage_event() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, WORK);
+    run(&mut env, &mut host, "{ const Real = StorageEvent, area = localStorage; Object.defineProperty(window, 'StorageEvent', { configurable: true, get: () => class extends Real {} });
+        Object.defineProperty(window, 'localStorage', { configurable: true, get: () => { work(); return area; } }); }
+        addEventListener('storage', (e) => console.log('storage', e.key));");
+    let before = host.realm().heap.collections;
+    host.deliver_storage_event(&mut env, Some("k"), None, Some("v"), "https://example.test/", true);
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    assert!(env.logs.iter().any(|(_, m)| m == "storage k"), "{:?}", env.logs);
+}
+
+thread_local!(static LEAVING: std::cell::RefCell<Option<ScriptHost>> = const { std::cell::RefCell::new(None) });
+
+fn leave(_: &mut crate::js::Realm, _: Value, _: &[Value]) -> crate::js::JsResult<Value> {
+    drop(LEAVING.take());
+    Ok(Value::Undefined)
+}
+
+/// Ends the frame with the test, also a failing one.
+struct Leaving;
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        drop(LEAVING.take());
+    }
+}
+
+/// Runs `code` in a page that has `other`, a document of a frame, and `leave()`, which ends that frame.
+fn logs_with_a_leaving_frame(html: &str, code: &str) -> Vec<String> {
+    let (mut env, mut host) = setup(html);
+    let mut frame_env = MockEnv::new("<body></body>");
+    let mut frame = ScriptHost::new_in_agent(&mut frame_env, &host.agent());
+    let other = frame.enter(&mut frame_env, |realm| realm.eval("document.implementation.createHTMLDocument('x')", "f.js").map_err(|e| realm.error_to_string(&e))).unwrap();
+    host.enter(&mut env, |realm| {
+        let global = realm.global();
+        realm.define_method(global, "leave", 0, leave);
+        realm.define_global("other", other);
+        Ok(())
+    }).unwrap();
+    LEAVING.set(Some(frame));
+    let _leaving = Leaving;
+    run(&mut env, &mut host, WORK);
+    run(&mut env, &mut host, "function away(e) { const d = other; other = null; Document.prototype.adoptNode.call(d, e); }");
+    let before = host.realm().heap.collections;
+    let out = run(&mut env, &mut host, code);
+    assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+    assert!(LEAVING.with_borrow(Option::is_none), "the frame stays: nothing is tested");
+    assert!(!env.errors().iter().any(|e| e.contains("internal error")), "{:?}", env.errors());
+    out
+}
+
+/// An element that the parser constructs stays alive until the parser is done with it.
+#[test]
+fn event_lifetime_of_an_element_the_parser_constructs() {
+    assert_eq!(logs_with_a_leaving_frame("<body></body>", r#"
+        const errors = [];
+        addEventListener('error', (e) => { e.preventDefault(); errors.push(e.error ? e.error.some : e.message); work(); });
+        customElements.define('x-a', class extends HTMLElement { constructor() { super(); away(this); leave(); throw { some: 'error' }; } });
+        document.write('<x-a k=1 l=2></x-a><p id=after>later</p>');
+        document.close();
+        console.log(errors.join(), document.getElementById('after').textContent);
+    "#), ["error later"]);
+}
+
+/// What the console prints of an object stays alive while the object's accessors run.
+#[test]
+fn event_lifetime_of_what_the_console_prints() {
+    const SOURCES: [(&str, &str); 3] = [
+        ("({ get a() { return { get x() { work(); return 1; }, y: 2 }; }, b: 3 })", "{ a: { x: 1, y: 2 }, b: 3 }"),
+        ("(() => { const l = [0, 0]; for (const i of [0, 1]) Object.defineProperty(l, i, { get: () => ({ get x() { work(); return i; }, y: 2 }) }); return l; })()", "[ { x: 0, y: 2 }, { x: 1, y: 2 } ]"),
+        ("({ get x() { work(); return 1; }, y: 2 })", "{ x: 1, y: 2 }"),
+    ];
+    for (source, expected) in SOURCES {
+        let (mut env, mut host) = setup("<body></body>");
+        run(&mut env, &mut host, WORK);
+        let before = host.realm().heap.collections;
+        assert_eq!(host.eval_for_console(&mut env, source), expected);
+        assert!(host.realm().heap.collections > before, "no collection: nothing is tested");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for source in [source.to_owned(), format!("Promise.resolve({source})")] {
+            let evaluation = host.start_console_evaluation(&mut env, &source, deadline).unwrap();
+            match host.poll_console_evaluation(&mut env, &evaluation, deadline).unwrap() {
+                crate::console::ConsolePoll::Resolved(text) => assert_eq!(text, expected),
+                _ => panic!("not settled"),
+            }
+        }
+        assert!(env.errors().is_empty(), "{:?}", env.errors());
+    }
+}
+
+/// The control of a label stays alive while its method is looked up.
+#[test]
+fn event_lifetime_of_the_control_of_a_label() {
+    assert_eq!(logs_with_a_leaving_frame("<body><label id=l>x<input id=c></label></body>", r#"
+        const seen = [];
+        Object.defineProperty(document.getElementById('c'), 'click', { get: () => {
+            away(document.getElementById('c'));
+            leave();
+            work();
+            return function () { seen.push(this.localName); };
+        } });
+        document.getElementById('l').click();
+        console.log(seen.join());
+    "#), ["input"]);
+}
+
+/// An id that the host kept too long ends in an error that is logged, and the page goes on.
+#[test]
+fn event_lifetime_of_an_id_kept_too_long() {
+    use crate::host::{node_data, node_of, wrap, HeldNode, NodeRef};
+    type Use = fn(&mut crate::js::Realm, ObjectId);
+    let uses: [(&str, Use); 7] = [
+        ("node_data", |realm, id| { node_data(realm, id); }),
+        ("node_of", |realm, id| { node_of(realm, &Value::Object(id)); }),
+        ("host_data", |realm, id| { realm.host_data_mut::<HeldNode>(id); }),
+        ("get", |realm, id| { let _ = realm.get_str(Value::Object(id), "x"); }),
+        ("invoke", |realm, id| { let _ = realm.invoke(Value::Object(id), "x", &[]); }),
+        ("call", |realm, id| { let _ = realm.call(Value::Object(id), Value::Undefined, &[]); }),
+        ("wrapper", |realm, id| {
+            let n = NodeRef::main(rabbithole_dom::Document::ROOT);
+            let real = crate::host::state().borrow_mut().wrappers.insert(n, id);
+            let wrapped = wrap(realm, n);
+            if let Some(real) = real { crate::host::state().borrow_mut().wrappers.insert(n, real); }
+            let _ = realm.get_str(wrapped, "nodeType");
+        }),
+    ];
+    for (name, used) in uses {
+        let (mut env, mut host) = setup("<body></body>");
+        let r: Result<(), String> = host.enter(&mut env, |realm| {
+            let id = realm.new_object();
+            realm.gc();
+            assert!(realm.heap.try_get(id).is_none(), "still alive: nothing is tested");
+            used(realm, id);
+            Ok(())
+        });
+        assert!(matches!(&r, Err(e) if e.contains("use of freed object")), "{name}: {r:?}");
+        assert_eq!(run(&mut env, &mut host, "console.log(document.nodeType);"), ["9"], "{name}");
+    }
+}
+
+/// One small step of the collector: in idle time, or under RH_GC_STRESS, where that does nothing, at the
+/// safe points of a script.
+pub(crate) fn collect_a_little(env: &mut MockEnv, host: &mut ScriptHost) {
+    if host.realm().gc_idle_slices_work() {
+        host.gc_idle(Instant::now() + Duration::from_micros(700));
+    } else {
+        run(env, host, "for (let i = 0; i < 100; i++);");
+    }
+}
+
+/// Go on until the collection under way, if there is one, has ended.
+pub(crate) fn end_collection(env: &mut MockEnv, host: &mut ScriptHost) {
+    let before = host.realm().heap.collections;
+    while host.realm().gc_in_progress() && host.realm().heap.collections == before {
+        collect_a_little(env, host);
+    }
+}
+
+/// Go on until a collection is under way.
+pub(crate) fn start_collection(env: &mut MockEnv, host: &mut ScriptHost) {
+    host.realm().request_idle_gc();
+    while !host.realm().gc_in_progress() {
+        collect_a_little(env, host);
+    }
+}
+
+/// The registry of a document whose frame is gone stays usable for the page that asked for it.
+#[test]
+fn event_lifetime_of_the_registry_of_a_gone_frame() {
+    let (mut env, mut host) = setup("<body></body>");
+    let mut frame_env = MockEnv::new("<body><p id=p></p></body>");
+    let mut frame = ScriptHost::new_in_agent(&mut frame_env, &host.agent());
+    let node = frame.enter(&mut frame_env, |realm| {
+        realm.eval("(() => { const e = document.getElementById('p'); Object.setPrototypeOf(e, null); return e; })()", "f.js").map_err(|e| realm.error_to_string(&e))
+    }).unwrap();
+    host.enter(&mut env, |realm| { realm.define_global("node", node); Ok(()) }).unwrap();
+    run(&mut env, &mut host, r#"
+        var registry = null, kept = [];
+        const get = Object.getOwnPropertyDescriptor(Element.prototype, 'customElementRegistry').get;
+        for (let i = 0; i < 300000; i++) kept.push({ other: i });
+    "#);
+    frame.retire_document(std::mem::replace(&mut frame_env.doc, rabbithole_dom::Document::new()));
+    drop(frame);
+    // Asked for while a collection is under way that started without it.
+    end_collection(&mut env, &mut host);
+    start_collection(&mut env, &mut host);
+    let before = host.realm().heap.collections;
+    run(&mut env, &mut host, "registry = get.call(node);");
+    assert!(host.realm().gc_in_progress() && host.realm().heap.collections == before, "the collection has ended: nothing is tested");
+    end_collection(&mut env, &mut host);
+    assert_eq!(run(&mut env, &mut host, "console.log(registry !== null, String(registry.get('x-a')));"), ["true undefined"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// The live ranges of an agent do not end with the realm that was its first.
+#[test]
+fn event_lifetime_of_the_live_ranges_of_an_agent() {
+    let (mut env, mut first) = setup("<body><p>one</p></body>");
+    const USE: &str = "{ const r = document.createRange(); r.selectNodeContents(document.querySelector('p')); document.querySelector('p').append('!'); console.log(String(r), r.endOffset); }";
+    assert_eq!(run(&mut env, &mut first, USE), ["one 1"]);
+    let agent = first.agent();
+    // (A realm that is alone or that runs keeps its own: there is another, and that one runs.)
+    let other = agent.realm_mut().create_realm();
+    drop(first);
+    let realm = agent.realm_mut();
+    realm.switch_realm(other);
+    for _ in 0..4 {
+        realm.gc();
+    }
+    let mut env = MockEnv::new("<body><p>two</p></body>");
+    let mut next = ScriptHost::new_in_agent(&mut env, &agent);
+    run(&mut env, &mut next, WORK);
+    run(&mut env, &mut next, "work();");
+    assert_eq!(run(&mut env, &mut next, USE), ["two 1"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// An internal error while a listener runs leaves no current event behind.
+#[test]
+fn event_lifetime_of_the_current_event_after_an_internal_error() {
+    let (mut env, mut host) = setup("<body></body>");
+    let r: Result<(), String> = host.enter(&mut env, |realm| {
+        let event = realm.eval("new Event('x')", "e.js").map_err(|e| realm.error_to_string(&e))?.as_object().unwrap();
+        let owner = realm.current_realm;
+        crate::events::with_window_event(realm, owner, event, false, |_| -> () { panic!("made by the test") });
+        Ok(())
+    });
+    assert!(r.is_err());
+    assert_eq!(run(&mut env, &mut host, "console.log(window.event);"), ["undefined"]);
+}
+
+/// What a step of a realm's setup makes for the bindings to look up by name outlives a collection
+/// that comes right after that step.
+#[test]
+fn event_lifetime_of_what_the_bindings_look_up_by_name() {
+    let (mut env, mut host) = setup("<body></body>");
+    let r: Result<(), String> = host.enter(&mut env, |realm| {
+        for (step, install) in [
+            ("node", crate::node::install as fn(&mut crate::js::Realm)),
+            ("element", crate::element::install),
+            ("document", crate::document::install),
+            ("shadow", crate::shadow::install),
+        ] {
+            install(realm);
+            realm.gc();
+            let named: Vec<_> = crate::host::state().borrow().protos.iter().map(|(name, id)| (*name, *id)).collect();
+            let gone: Vec<_> = named.into_iter().filter(|(_, id)| realm.heap.try_get(*id).is_none()).collect();
+            assert!(gone.is_empty(), "after {step}: {gone:?}");
+        }
+        Ok(())
+    });
+    assert!(r.is_ok(), "{r:?}");
+}

@@ -53,6 +53,9 @@ pub const ROOT_SHAPE_ID: u32 = 1;
 /// Id of the shape of plain functions whose `prototype` object is not
 /// created yet (see [`lazy_fn_shape`]).
 pub const LAZY_FN_SHAPE_ID: u32 = 2;
+/// The id in the table entry of an object that is gone; nothing is cached for it (see
+/// [`ids_exhausted`]).
+pub const VACATED_ID: u32 = u32::MAX;
 /// Arrays and boxed strings already have an own `length` outside the map.
 const LENGTH_ROOT_ID: u32 = 3;
 /// First id handed out by [`fresh_id`].
@@ -1070,8 +1073,10 @@ impl PropertyMap {
     }
 
     /// Give the storage of a dead object back for reuse (the map is left
-    /// empty).
+    /// empty, with [`VACATED_ID`]; it is only dropped after this).
     pub fn recycle(&mut self) {
+        // SAFETY: a plain field of `self`. (Volatile, so that the store is kept.)
+        unsafe { std::ptr::write_volatile(&mut self.sid, VACATED_ID) };
         if let ReprMut::Shaped(_) = self.repr.get_mut(dict!(self)) {
             let values = &mut self.values;
             let cap = values.capacity();
@@ -1093,6 +1098,8 @@ impl PropertyMap {
                         p.push(v);
                     }
                 });
+            } else if cap != 0 {
+                *values = Vec::new();
             }
         }
     }

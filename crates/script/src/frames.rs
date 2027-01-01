@@ -408,7 +408,7 @@ fn proxy_document_value(realm: &mut Realm, id: u64, binding: &Value) -> Value {
     if token.binding.attached.get() || token.binding.frame != id || !token.binding.observes(&origin) {
         return Value::Null;
     }
-    if let Some(observer) = token.shared.as_ref() {
+    if let Some(observer) = token.shared.clone() {
         let Some(serial) = token.binding.shared_serial() else { return Value::Null };
         let Some(document) = shared_document_object(realm, serial, true) else { return Value::Null };
         return realm.get_own_property(observer.token, &observer.slot)
@@ -422,14 +422,18 @@ fn proxy_document_value(realm: &mut Realm, id: u64, binding: &Value) -> Value {
     })
 }
 
-fn shared_document_object(realm: &Realm, serial: u64, retired: bool) -> Option<SharedDocumentObjects> {
+fn shared_document_object(realm: &mut Realm, serial: u64, retired: bool) -> Option<SharedDocumentObjects> {
     let owner = crate::agent::entry_index(realm, serial)?;
     let entry = crate::agent::table(realm)?.entries.get(owner as usize)?.as_ref()?;
     if retired && (entry.attached || entry.retired.is_none()) {
         return None;
     }
     let document = entry.state.try_borrow().ok()?.document_obj;
-    Some(SharedDocumentObjects { document, realm_anchor: realm.realm_intrinsics(owner).function_proto })
+    let realm_anchor = realm.realm_intrinsics(owner).function_proto;
+    Some(SharedDocumentObjects {
+        document: crate::agent::object_of_state(realm, document)?,
+        realm_anchor: crate::agent::object_of_state(realm, realm_anchor)?,
+    })
 }
 
 fn watch_proxy_document(realm: &mut Realm, frame: u64) -> Value {
@@ -905,5 +909,48 @@ mod bridge_namespace_tests {
         assert_eq!(next_bridge_namespace(&exhausted), None);
         assert_eq!(next_bridge_namespace(&exhausted), None);
         assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod proxy_document_tests {
+    use super::*;
+    use crate::tests::{run, setup, MockEnv};
+    use crate::ScriptHost;
+    use crate::tests_event_lifetime::{end_collection, start_collection};
+
+    /// A document that a window proxy is given while a collection is under way stays with the proxy,
+    /// also when the realm of the document is ending.
+    #[test]
+    fn a_proxy_keeps_a_document_it_is_given_during_a_collection() {
+        let (mut env, mut host) = setup("<body></body>");
+        let agent = host.agent();
+        let mut frame_env = MockEnv::new("<body></body>");
+        let mut frame = ScriptHost::new_in_agent(&mut frame_env, &agent);
+        let (serial, identity) = (frame.realm_serial(), frame_env.doc.weak_identity());
+        let binding = Rc::new(FrameProxyDocument::new(1, None));
+        binding.commit_shared(Some(identity.clone()));
+        let made: Result<_, String> = host.enter(&mut env, |realm| {
+            let token = realm.new_object();
+            let root = realm.root_object(token);
+            let slot = PropertyKey::Symbol(state().borrow().frame_proxy_lifetime);
+            let realm_slot = crate::agent::document_realm_anchor_key(realm);
+            let owner = crate::agent::table(realm).unwrap().agent.clone();
+            let observer = Rc::new(SharedProxyDocumentObserver { agent: owner, token, slot: slot.clone(), realm_slot });
+            binding.shared_observers.borrow_mut().push(Rc::downgrade(&observer));
+            realm.set_host_data(token, Box::new(FrameProxyDocumentToken { binding: binding.clone(), shared: Some(observer) }), rabbithole_js::Holds::Kept);
+            Ok((root, token, slot))
+        });
+        let (_root, token, slot) = made.unwrap();
+        run(&mut env, &mut host, "var kept = []; for (let i = 0; i < 300000; i++) kept.push({ other: i });");
+        frame.retire_document(std::mem::replace(&mut frame_env.doc, rabbithole_dom::Document::new()));
+        drop(frame);
+        end_collection(&mut env, &mut host);
+        start_collection(&mut env, &mut host);
+        binding.bind_shared_document(&identity, serial, &agent);
+        assert!(host.realm().gc_in_progress(), "the collection has ended: nothing is tested");
+        end_collection(&mut env, &mut host);
+        let document = host.realm().get_own_property(token, &slot).unwrap().value.as_object().expect("a document was handed over");
+        assert!(host.realm().heap.try_get(document).is_some(), "the proxy names a document that is gone");
     }
 }
