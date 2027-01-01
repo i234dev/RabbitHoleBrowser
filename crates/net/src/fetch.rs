@@ -108,6 +108,7 @@ impl StreamedResponse {
     pub fn save_to(mut self, dest: &std::path::Path, mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<u64, FetchError> {
         use std::io::Write;
         let mut file = std::fs::File::create(dest).map_err(|e| FetchError::Io(e.to_string()))?;
+        crate::origin_mark::mark(dest, &self.url);
         let mut buf = vec![0u8; 64 * 1024];
         let mut done: u64 = 0;
         loop {
@@ -2309,6 +2310,7 @@ impl Fetcher {
         if !req.url.is_http() {
             let resp = self.fetch_local(req)?;
             std::fs::write(dest, &resp.body).map_err(|e| FetchError::Io(e.to_string()))?;
+            crate::origin_mark::mark(dest, &req.url);
             progress(resp.body.len() as u64, Some(resp.body.len() as u64));
             return Ok(Response { body: Vec::new(), ..resp });
         }

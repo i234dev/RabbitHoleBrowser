@@ -311,6 +311,8 @@ fn write_body(mut stream: StreamedResponse, path: &PathBuf, start: u64, total: O
         Ok(f) => f,
         Err(e) => return events(DownloadEvent::Done { id, error: Some(format!("cannot write {}: {e}", path.display())) }),
     };
+    // Before the contents: a download that stops half way has the mark too.
+    rabbithole_engine::net::origin_mark::mark(path, &stream.url);
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = start;
     let mut last = Instant::now();
@@ -447,6 +449,60 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read(&path).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn origin_mark(path: &std::path::Path) -> Option<String> {
+        #[cfg(windows)]
+        return std::fs::read_to_string(format!("{}:Zone.Identifier", path.display())).ok();
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(path).output().unwrap();
+            out.status.success().then(|| String::from_utf8(out.stdout).unwrap())
+        }
+    }
+
+    /// A server, a page's `data:` URL and a copy of a local file.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_download_has_the_mark_of_the_system_and_a_local_copy_has_none() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut s = listener.accept().unwrap().0;
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) > 0 {
+                request.push(b[0]);
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\nbytes");
+        });
+        let dir = std::env::temp_dir().join(format!("rh-dl-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |url: &str, name: &str| {
+            let stream = match rabbithole_engine::net::Fetcher::isolated().request_stream(&Request::get(Url::parse_absolute(url).unwrap()).from_client(rabbithole_engine::net::Initiator::Browser)) {
+                Ok(stream) => stream,
+                Err(e) => panic!("{url}: {e}"),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = dir.join(name);
+            write_body(stream, &path, 0, None, 1, &DownloadControl::default(), &|e| { let _ = tx.send(e); });
+            assert!(rx.try_iter().any(|e| matches!(e, DownloadEvent::Done { error: None, .. })));
+            assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
+            origin_mark(&path)
+        };
+        for mark in [save(&format!("http://127.0.0.1:{port}/a?token=secret"), "web.bin"), save("data:application/octet-stream,bytes", "data.bin")] {
+            let mark = mark.expect("a mark");
+            #[cfg(windows)]
+            assert_eq!(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+            #[cfg(target_os = "macos")]
+            assert!(mark.starts_with("0081;") && mark.contains(";RabbitHole;") && !mark.contains("secret"), "{mark}");
+        }
+        let local = dir.join("local.txt");
+        std::fs::write(&local, b"bytes").unwrap();
+        let local = format!("file:///{}", local.display().to_string().replace('\\', "/").trim_start_matches('/'));
+        assert_eq!(save(&local, "copy.txt"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
