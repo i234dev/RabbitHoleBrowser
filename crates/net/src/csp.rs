@@ -145,6 +145,36 @@ pub fn check_request(policies: &[Policy], effective: &str, url: &Url, client: &c
     policies.iter().filter_map(|p| p.check_url(effective, if p.report_only { url } else { sent }, false)).collect()
 }
 
+/// The hashes that integrity `metadata` asks for, as (strength, digest without
+/// padding): what Subresource Integrity verifies, and so all of it that a
+/// policy may rely on. As Chrome does, an item is ignored when its algorithm
+/// is not one of these in lower case, or its digest is not base64 or
+/// base64url.
+pub fn integrity_hashes(metadata: &str) -> Vec<(usize, &str)> {
+    metadata.split_ascii_whitespace().filter_map(|item| {
+        let (alg, value) = item.split('?').next().unwrap_or(item).split_once('-')?;
+        let rank = match alg { "sha256" => 1, "sha384" => 2, "sha512" => 3, _ => return None };
+        let digits = value.trim_end_matches('=');
+        let base64 = !digits.is_empty() && value.len() - digits.len() <= 2
+            && digits.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/-_".contains(&b));
+        base64.then_some((rank, digits))
+    }).collect()
+}
+
+/// CSP3 §6.7.2.4, does integrity metadata match source list: it has hashes,
+/// and the list has each of them as a hash source (whose algorithm is in any
+/// case). Other sources do not count.
+fn integrity_matches_source_list(metadata: &str, list: &[String]) -> bool {
+    let plain = |digest: &str| digest.replace('-', "+").replace('_', "/");
+    let sources: Vec<(usize, String)> = list.iter().filter_map(|e| {
+        let (alg, value) = e.strip_prefix('\'')?.strip_suffix('\'')?.split_once('-')?;
+        let source = format!("{}-{value}", alg.to_ascii_lowercase());
+        integrity_hashes(&source).first().map(|(rank, digest)| (*rank, plain(digest)))
+    }).collect();
+    let hashes = integrity_hashes(metadata);
+    !hashes.is_empty() && hashes.iter().all(|(rank, digest)| sources.contains(&(*rank, plain(digest))))
+}
+
 /// Check an external `<script>` element's request (CSP3 §6.7.1.1, the
 /// script-src pre-request check): a matching nonce allows it, so do
 /// integrity hashes listed as hash sources; with `'strict-dynamic'`, only
@@ -163,11 +193,7 @@ pub fn check_script_element(policies: &[Policy], url: &Url, nonce: Option<&str>,
         if nonce.is_some_and(|n| !n.is_empty() && list.iter().any(|e| e.len() > 8 && e.to_ascii_lowercase().starts_with("'nonce-") && e.ends_with('\'') && &e[7..e.len() - 1] == n)) {
             continue;
         }
-        let integrity_items: Vec<&str> = integrity.map(|i| i.split_ascii_whitespace().collect()).unwrap_or_default();
-        if !integrity_items.is_empty() && integrity_items.iter().all(|item| {
-            let item = item.split('?').next().unwrap_or(item);
-            list.iter().any(|e| e.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')).is_some_and(|h| h.eq_ignore_ascii_case(item) || h == item))
-        }) {
+        if integrity.is_some_and(|metadata| integrity_matches_source_list(metadata, list)) {
             continue;
         }
         if list.iter().any(|e| e.eq_ignore_ascii_case("'strict-dynamic'")) {
@@ -663,6 +689,21 @@ mod tests {
         assert!(check_script_element(&p, &far, None, None, false, false).is_empty());
         let p = parse_header("script-src 'self'", &me, false);
         assert_eq!(check_script_element(&p, &far, Some("n"), None, false, false).len(), 1);
+        // Integrity metadata is compared with hash sources only.
+        for source in ["'self'", "'none'", "'unsafe-inline'", "'unsafe-eval'", "'strict-dynamic'", "'nonce-n'", "'sha256-abc'"] {
+            let p = parse_header(&format!("script-src {source}"), &me, false);
+            for metadata in [source.trim_matches('\''), "self none", "SHA256-abc", "Sha256-abc", "sha256-ABC", "md5-abc", "sha256-", "sha256", ""] {
+                let allowed = source == "'sha256-abc'" && metadata == "sha256-abc";
+                assert_eq!(check_script_element(&p, &far, None, Some(metadata), true, false).is_empty(), allowed, "{source} {metadata}");
+            }
+        }
+        let p = parse_header("script-src 'SHA256-a-_=' 'sha512-b'", &me, false);
+        for (metadata, allowed) in [
+            ("sha256-a+/", true), ("sha256-a-_=?options", true), ("sha256-a+/ sha512-b", true), ("sha256-a+/ md5-c self", true),
+            ("sha256-a+/ sha384-c", false), ("sha256-c sha512-b", false), ("sha384-b", false),
+        ] {
+            assert_eq!(check_script_element(&p, &far, None, Some(metadata), true, false).is_empty(), allowed, "{metadata}");
+        }
         // Style attributes: nonces never apply, hashes need 'unsafe-hashes'.
         let h = |alg: &str| (alg == "sha256").then(|| "AbC+/".to_string());
         let p = parse_header("style-src 'unsafe-hashes' 'sha256-AbC-_'", &me, false);

@@ -56,6 +56,31 @@ onload = () => window.result = [ran.sort().join(), refused.sort().join()].join('
 /// `window.result`: the scripts that ran, then those that got `error`.
 pub const EXPECTED: &str = "async-good,cross-cors,defer-good,empty,good-among-malformed,junk-value,module-good,nodash,novalue,options-good,several,sha1-wrong,spaces,strong-unknown,strongest-good,sync-good,unknown-algorithm,upper-good,upper-wrong,word|async-bad,back,cross-no-cors,cross-refused-noacao,defer-bad,module-bad,removed-later,short-value,strongest-bad,sync-bad,unknown-and-wrong,wrong-among-malformed";
 
+/// Scripts of two origins under a policy that lists one origin and a hash.
+const POLICY: &str = "script-src 'nonce-page' 'self' 'sha256-YaiohKMKJbCsS0WOgSZN9cvfn2wjXOpc0RyiWyrx6pk='";
+const POLICY_PAGE: &str = r#"<!doctype html><script nonce="page">
+window.result = 'pending';
+const ran = [], refused = [];
+document.addEventListener('error', e => { if (e.target.id) refused.push(e.target.id); }, true);
+onload = () => window.result = [ran.sort().join(), refused.sort().join()].join('|');
+</script>
+<script id="own" src="/s/own"></script>
+<script id="listed" src="OTHER/s/listed" integrity="sha256-YaiohKMKJbCsS0WOgSZN9cvfn2wjXOpc0RyiWyrx6pk=" crossorigin></script>
+<script id="unlisted" src="OTHER/s/unlisted" integrity="sha256-ERjzEFIYiTMIvt2MK1fLygBu2rX21AQPYXEU9b7D2cI=" crossorigin></script>
+<script id="no-metadata" src="OTHER/s/no-metadata" crossorigin></script>
+<script id="keyword" src="OTHER/s/keyword" integrity="self" crossorigin></script>
+<script id="upper" src="OTHER/s/upper" integrity="SHA256-YaiohKMKJbCsS0WOgSZN9cvfn2wjXOpc0RyiWyrx6pk=" crossorigin></script>"#;
+
+/// `window.result` of the page with the policy.
+#[allow(dead_code)]
+pub const POLICY_EXPECTED: &str = "listed,own|keyword,no-metadata,unlisted,upper";
+
+/// [`start`], for the page with the policy.
+#[allow(dead_code)]
+pub fn start_with_policy() -> String {
+    start() + "policy"
+}
+
 /// Serve the page at the returned URL; its `OTHER` scripts come from a
 /// second origin, which `back` goes through on its way to this one.
 pub fn start() -> String {
@@ -87,6 +112,7 @@ pub fn start() -> String {
                         let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     }
+                    let policy = format!("Content-Security-Policy: {POLICY}\r\n");
                     let (kind, extra, body) = match path.strip_prefix("/s/") {
                         Some(name) => {
                             if name == "sync-bad" {
@@ -95,6 +121,7 @@ pub fn start() -> String {
                             let acao = if name.ends_with("noacao") { "" } else { "Access-Control-Allow-Origin: *\r\n" };
                             ("text/javascript", acao, format!("ran.push(\"{name}\");"))
                         }
+                        None if path == "/policy" => ("text/html", policy.as_str(), POLICY_PAGE.replace("OTHER", &other)),
                         None => ("text/html", "", PAGE.replace("OTHER", &other)),
                     };
                     let cache = if kind == "text/html" { "no-store" } else { "max-age=600" };

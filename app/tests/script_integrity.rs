@@ -54,3 +54,13 @@ fn markup_script_integrity_with_a_process_per_site() {
 fn markup_script_integrity_in_a_single_process() {
     session(&integrity_site::start(), integrity_site::EXPECTED, "0");
 }
+
+#[test]
+fn policy_and_integrity_with_a_process_per_site() {
+    session(&integrity_site::start_with_policy(), integrity_site::POLICY_EXPECTED, "1");
+}
+
+#[test]
+fn policy_and_integrity_in_a_single_process() {
+    session(&integrity_site::start_with_policy(), integrity_site::POLICY_EXPECTED, "0");
+}

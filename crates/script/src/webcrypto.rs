@@ -389,23 +389,9 @@ pub(crate) fn install(realm: &mut Realm, internals: ObjectId) {
     realm.define_method(internals, "pbkdfStep", 1, pbkdf_step);
 }
 
-/// The hashes `metadata` asks for, as (strength, digest). As Chrome does, an
-/// item is ignored when its algorithm is not one of these in lower case, or
-/// its digest is not base64 or base64url.
-fn integrity_hashes(metadata: &str) -> Vec<(usize, &str)> {
-    metadata.split_ascii_whitespace().filter_map(|item| {
-        let (alg, value) = item.split('?').next().unwrap_or(item).split_once('-')?;
-        let rank = match alg { "sha256" => 1, "sha384" => 2, "sha512" => 3, _ => return None };
-        let digits = value.trim_end_matches('=');
-        let base64 = !digits.is_empty() && value.len() - digits.len() <= 2
-            && digits.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/-_".contains(&b));
-        base64.then_some((rank, digits))
-    }).collect()
-}
-
 /// Does `metadata` ask for any hash at all? Without one it restricts nothing.
 pub fn integrity_has_hash(metadata: &str) -> bool {
-    !integrity_hashes(metadata).is_empty()
+    !rabbithole_net::csp::integrity_hashes(metadata).is_empty()
 }
 
 /// Subresource Integrity (SRI §3.3.5): whether `data` matches the strongest
@@ -427,7 +413,7 @@ pub fn integrity_matches(metadata: &str, data: &[u8]) -> bool {
         out
     };
     // base64url digests are accepted as well as base64.
-    let items: Vec<(usize, String)> = integrity_hashes(metadata).into_iter().map(|(rank, value)| (rank, value.replace('-', "+").replace('_', "/"))).collect();
+    let items: Vec<(usize, String)> = rabbithole_net::csp::integrity_hashes(metadata).into_iter().map(|(rank, value)| (rank, value.replace('-', "+").replace('_', "/"))).collect();
     let Some(best) = items.iter().map(|(r, _)| *r).max() else { return true };
     let alg = match best { 1 => &digest::SHA256, 2 => &digest::SHA384, _ => &digest::SHA512 };
     let actual = encode(digest::digest(alg, data).as_ref());
