@@ -352,7 +352,7 @@ fn write_body(mut stream: StreamedResponse, path: &PathBuf, start: u64, total: O
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -452,8 +452,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The mark the system keeps with the file, as it stored it.
     #[cfg(any(windows, target_os = "macos"))]
-    fn origin_mark(path: &std::path::Path) -> Option<String> {
+    pub(crate) fn origin_mark(path: &std::path::Path) -> Option<String> {
         #[cfg(windows)]
         return std::fs::read_to_string(format!("{}:Zone.Identifier", path.display())).ok();
         #[cfg(target_os = "macos")]
@@ -463,7 +464,99 @@ mod tests {
         }
     }
 
-    /// A server, a page's `data:` URL and a copy of a local file.
+    /// Nothing but the fixed parts: no address of a page or of the file.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn is_plain_mark(mark: &str) {
+        #[cfg(windows)]
+        assert_eq!(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        #[cfg(target_os = "macos")]
+        {
+            let parts: Vec<_> = mark.trim_end().split(';').collect();
+            assert_eq!((parts.len(), parts[0], parts[2], parts[3]), (4, "0081", "RabbitHole", ""), "{mark}");
+            assert!(parts[1].len() == 8 && u32::from_str_radix(parts[1], 16).is_ok(), "{mark}");
+        }
+    }
+
+    /// The download function of a normal window and of a private one, each
+    /// with an address that has a user name, a password and a query.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn the_mark_of_a_download_holds_no_address_in_a_normal_or_private_window() {
+        use crate::gui::{content::FromContent, App, GuiOptions};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let (mut request, mut byte) = (Vec::new(), [0u8; 1]);
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) > 0 {
+                    request.push(byte[0]);
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\nbytes");
+            }
+        });
+        for private in [false, true] {
+            let owner = crate::profile::PrivateProfile::new().unwrap();
+            let dir = owner.profile().dir.join("saved");
+            std::fs::create_dir_all(&dir).unwrap();
+            let settings = crate::settings::Settings { download_dir: dir.display().to_string(), ..Default::default() };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let options = GuiOptions { private, new_window: true, from_page: None };
+            let mut app = App::with_settings(Vec::new(), options, owner.profile(), Arc::new(move |_, _, message| { let _ = tx.send(message); }), settings);
+            assert_eq!(app.options.private, private);
+            app.start_download(Url::parse(&format!("http://name:password@127.0.0.1:{port}/f.bin?token=secret#part")).unwrap());
+            let mut saved = None;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(20)).expect("the download ends") {
+                    FromContent::Download(DownloadEvent::Started { path, .. }) => saved = Some(path),
+                    FromContent::Download(DownloadEvent::Done { error, .. }) => break assert_eq!(error, None, "private={private}"),
+                    _ => {}
+                }
+            }
+            let path = saved.unwrap();
+            assert!(path.starts_with(&dir) && std::fs::read(&path).unwrap() == b"bytes");
+            is_plain_mark(&origin_mark(&path).expect("a mark"));
+        }
+    }
+
+    /// A page's `blob:` URL, which the page's own process answers.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_download_from_a_blob_has_the_mark_without_an_address() {
+        let dir = std::env::temp_dir().join(format!("rh-dl-blob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = Url::parse_absolute("blob:https://user.example.test/0b1c-secret").unwrap();
+        let response = Response {
+            url: url.clone(),
+            opaque: false,
+            status: 200,
+            content_type: "application/octet-stream".into(),
+            charset: None,
+            body: b"bytes".to_vec(),
+            headers: Vec::new(),
+            status_text: None,
+            from: None,
+        };
+        let job = LoadJob {
+            loader: Loader::default(),
+            request: Request::get(url),
+            response: Some(response),
+            viewport: Viewport { width: 800.0, height: 600.0 },
+            downloads: DownloadPrefs { dir: dir.clone(), ask: false, next_id: Arc::new(AtomicU64::new(1)) },
+            download_hook: None,
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        run(job, |_| {}, |event| events.lock().unwrap().push(event));
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|e| matches!(e, DownloadEvent::Done { error: None, .. })), "{events:?}");
+        let path = events.iter().find_map(|e| match e { DownloadEvent::Started { path, .. } => Some(path.clone()), _ => None }).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
+        is_plain_mark(&origin_mark(&path).expect("a mark"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server, by an address with a user name, a password and a query; a
+    /// page's `data:` URL; and a copy of a local file.
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_download_has_the_mark_of_the_system_and_a_local_copy_has_none() {
@@ -492,12 +585,8 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
             origin_mark(&path)
         };
-        for mark in [save(&format!("http://127.0.0.1:{port}/a?token=secret"), "web.bin"), save("data:application/octet-stream,bytes", "data.bin")] {
-            let mark = mark.expect("a mark");
-            #[cfg(windows)]
-            assert_eq!(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
-            #[cfg(target_os = "macos")]
-            assert!(mark.starts_with("0081;") && mark.contains(";RabbitHole;") && !mark.contains("secret"), "{mark}");
+        for mark in [save(&format!("http://name:password@127.0.0.1:{port}/a?token=secret#part"), "web.bin"), save("data:application/octet-stream,bytes", "data.bin")] {
+            is_plain_mark(&mark.expect("a mark"));
         }
         let local = dir.join("local.txt");
         std::fs::write(&local, b"bytes").unwrap();

@@ -4426,6 +4426,39 @@ pub(crate) mod tests {
         assert!(gone(pid, 15), "a hung renderer is killed when the UI abandons it");
     }
 
+    /// From a normal window and from a private one. (An address with a user
+    /// name is not one a renderer may save; the loader's tests have it.)
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn the_mark_of_a_download_holds_no_address_in_any_window() {
+        use crate::gui::loader::{tests::{is_plain_mark, origin_mark}, DownloadEvent};
+        let (port, seen) = recording_server(|_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbytes".to_vec()
+        });
+        let dir = std::env::temp_dir().join(format!("rh-ipc-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        for private in [false, true] {
+            let _window = private.then(WindowScope::private);
+            assert_eq!(host().private, private);
+            let mut cfg = config(view());
+            cfg.settings.download_dir = dir.clone();
+            let (handle, rx) = t.spawn_with(1, 1, Some("http://127.0.0.1"), cfg);
+            handle.send(ToContent::SaveUrl(u(&format!("http://127.0.0.1:{port}/f{private}.bin?token=secret#part"))));
+            let mut saved = None;
+            let done = until(&rx, 30, |m| {
+                if let FromContent::Download(DownloadEvent::Started { path, .. }) = m { saved = Some(path.clone()); }
+                matches!(m, FromContent::Download(DownloadEvent::Done { .. }))
+            });
+            assert!(matches!(done, Some(FromContent::Download(DownloadEvent::Done { error: None, .. }))), "private={private}");
+            let path = saved.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
+            is_plain_mark(&origin_mark(&path).expect("a mark"));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_url_downloads_in_the_browser() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
