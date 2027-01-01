@@ -433,7 +433,8 @@ impl Client {
 
     /// Drop every pooled connection.
     pub fn clear(&self) {
-        for (_, c) in self.h2.lock().unwrap().drain() {
+        let gone: Vec<H2Conn> = self.h2.lock().unwrap().drain().map(|(_, c)| c).collect();
+        for c in gone {
             c.close();
         }
         self.idle.lock().unwrap().clear();
@@ -593,7 +594,9 @@ impl Client {
 
     fn mark_no_h2(&self, key: &str) {
         self.stats.h2_fallbacks.fetch_add(1, Ordering::Relaxed);
-        if let Some(c) = self.h2.lock().unwrap().remove(key) {
+        // Closed once the map is free again for the other origins.
+        let gone = self.h2.lock().unwrap().remove(key);
+        if let Some(c) = gone {
             c.close();
         }
         let mut o = self.origins.lock().unwrap();

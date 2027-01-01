@@ -688,13 +688,13 @@ impl Stream {
         match self {
             Stream::Plain(s) => {
                 let r = s.try_clone()?;
-                let shared = Arc::new(SplitShared { tls: None, wsock: Mutex::new(s) });
+                let shared = Arc::new(SplitShared { tls: None, control: s.try_clone()?, wsock: Mutex::new(s) });
                 Ok((ReadHalf { shared: shared.clone(), sock: r, plain: Vec::new(), pos: 0, eof: false }, WriteHalf { shared }))
             }
             Stream::Tls(t) => {
                 let TlsStream { core, sock, plain, pos, .. } = *t;
                 let r = sock.try_clone()?;
-                let shared = Arc::new(SplitShared { tls: Some(Mutex::new(core)), wsock: Mutex::new(sock) });
+                let shared = Arc::new(SplitShared { tls: Some(Mutex::new(core)), control: sock.try_clone()?, wsock: Mutex::new(sock) });
                 Ok((ReadHalf { shared: shared.clone(), sock: r, plain, pos, eof: false }, WriteHalf { shared }))
             }
         }
@@ -862,12 +862,17 @@ struct SplitShared {
     tls: Option<Mutex<Core>>,
     /// Socket used for writing; its lock also orders TLS records.
     wsock: Mutex<TcpStream>,
+    /// The same socket, for what does not wait for a writer.
+    control: TcpStream,
 }
 
 impl SplitShared {
     /// Encrypt (if TLS) and send `data`. Lock order: socket, then TLS.
     fn send(&self, data: &[u8]) -> io::Result<()> {
-        let mut sock = self.wsock.lock().unwrap();
+        self.send_on(&mut self.wsock.lock().unwrap(), data)
+    }
+
+    fn send_on(&self, sock: &mut TcpStream, data: &[u8]) -> io::Result<()> {
         match &self.tls {
             None => sock.write_all(data),
             Some(tls) => {
@@ -964,17 +969,31 @@ impl WriteHalf {
         self.shared.send(data)
     }
 
-    /// Shut down both directions of the socket (wakes a blocked reader).
-    pub fn shutdown(&self) {
-        if let Ok(s) = self.shared.wsock.lock() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+    /// The last words on a connection about to be shut down: sent if the
+    /// other writers and the socket leave room for them within `LAST_WAIT`.
+    pub fn send_last(&self, data: &[u8]) -> io::Result<()> {
+        const LAST_WAIT: Duration = Duration::from_millis(100);
+        self.set_write_timeout(Some(LAST_WAIT));
+        let end = Instant::now() + LAST_WAIT;
+        loop {
+            if let Ok(mut sock) = self.shared.wsock.try_lock() {
+                return self.shared.send_on(&mut sock, data);
+            }
+            if Instant::now() >= end {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
+    /// Shut down both directions of the socket (wakes a blocked reader or
+    /// writer).
+    pub fn shutdown(&self) {
+        let _ = self.shared.control.shutdown(std::net::Shutdown::Both);
+    }
+
     pub fn set_write_timeout(&self, t: Option<Duration>) {
-        if let Ok(s) = self.shared.wsock.lock() {
-            let _ = s.set_write_timeout(t);
-        }
+        let _ = self.shared.control.set_write_timeout(t);
     }
 }
 
@@ -1204,5 +1223,24 @@ mod tests {
         r.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"hello");
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_shuts_down_while_a_writer_holds_it() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = connect("http", "127.0.0.1", l.local_addr().unwrap().port(), Alpn::Http1, Duration::from_secs(5)).unwrap();
+        let (mut r, w) = c.stream.split().unwrap();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let other = w.clone();
+        let writer = w.shared.wsock.lock().unwrap();
+        let t = std::thread::spawn(move || {
+            other.shutdown();
+            let _ = done_tx.send(());
+        });
+        let in_time = done.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        t.join().unwrap();
+        in_time.expect("shut down without the writer");
+        assert_eq!(r.read(&mut [0; 1]).unwrap(), 0);
     }
 }

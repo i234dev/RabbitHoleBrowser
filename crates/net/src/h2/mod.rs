@@ -15,13 +15,19 @@ use crate::transport::{ReadHalf, Stream, WriteHalf};
 use frame::*;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Our receive window per stream (what Chrome advertises).
 const STREAM_WINDOW: u32 = 6 * 1024 * 1024;
 /// Our connection receive window (65535 + Chrome's 15663105 increment).
 const CONN_WINDOW: u32 = 15 * 1024 * 1024;
+/// With more than this unread in the streams of a connection, its window
+/// opens only as they are read. Below it a stream that nobody reads does not
+/// hold the others back.
+const MAX_UNREAD: usize = 32 * 1024 * 1024;
+/// Small DATA payloads are joined up to this size.
+const JOINED_DATA: usize = 16 * 1024;
 /// Our HPACK decoder table size.
 const HEADER_TABLE: u32 = 65_536;
 /// Our SETTINGS_MAX_HEADER_LIST_SIZE.
@@ -120,6 +126,8 @@ struct StreamState {
     reset: Option<u32>,
     /// Bytes delivered to the reader but not yet credited back.
     unacked: u32,
+    /// What the peer has used of our window and has not got back.
+    received: u32,
     send_window: i64,
     /// Counted in `open` until both sides are closed.
     counted: bool,
@@ -138,6 +146,10 @@ struct ConnState {
     peer_initial_window: i64,
     peer_max_frame: usize,
     conn_send_window: i64,
+    /// What the peer has used of our connection window and has not got back.
+    received: u32,
+    /// The bytes in `data` of every stream.
+    unread: usize,
     /// GOAWAY received: last stream id the server will process.
     goaway: Option<u32>,
     /// Connection is dead (error text).
@@ -176,6 +188,11 @@ impl Inner {
         self.w.send(&f.to_bytes())
     }
 
+    /// Send `f` before [`Inner::fail`], without waiting for other writers.
+    fn send_last(&self, f: Frame) -> io::Result<()> {
+        self.w.send_last(&f.to_bytes())
+    }
+
     fn fail(&self, msg: String, protocol: bool) {
         let mut st = self.st.lock().unwrap();
         if st.closed.is_none() {
@@ -190,13 +207,37 @@ impl Inner {
     /// Forget a stream; returns true when it was still open (the caller
     /// should send RST_STREAM CANCEL).
     fn remove_stream(st: &mut ConnState, id: u32) -> bool {
-        match st.streams.remove(&id) {
+        let gone = st.streams.remove(&id);
+        st.unread -= gone.iter().flat_map(|s| &s.data).map(Vec::len).sum::<usize>();
+        match gone {
             Some(s) if s.counted => {
                 st.open = st.open.saturating_sub(1);
                 s.reset.is_none()
             }
             _ => false,
         }
+    }
+
+    /// What the connection window opens by now: all that was received, except
+    /// what is unread over [`MAX_UNREAD`], once it is a quarter of the window.
+    fn take_credit(st: &mut ConnState) -> Option<u32> {
+        let credit = st.received.saturating_sub(st.unread.saturating_sub(MAX_UNREAD) as u32);
+        if credit < CONN_WINDOW / 4 {
+            return None;
+        }
+        st.received -= credit;
+        Some(credit)
+    }
+
+    /// [`Inner::remove_stream`], and what it gives back to the connection.
+    fn forget(&self, mut st: MutexGuard<'_, ConnState>, id: u32) -> bool {
+        let open = Self::remove_stream(&mut st, id);
+        let credit = Self::take_credit(&mut st);
+        drop(st);
+        if let Some(n) = credit {
+            let _ = self.send_frame(window_update(0, n));
+        }
+        open
     }
 
     fn close_stream_if_done(st: &mut ConnState, id: u32) {
@@ -265,6 +306,8 @@ impl H2Conn {
                 peer_initial_window: 65_535,
                 peer_max_frame: DEFAULT_MAX_FRAME,
                 conn_send_window: 65_535,
+                received: 0,
+                unread: 0,
                 goaway: None,
                 closed: None,
                 protocol_error: false,
@@ -312,7 +355,7 @@ impl H2Conn {
     /// Close politely (GOAWAY) and drop the socket.
     pub fn close(&self) {
         let last = self.inner.st.lock().unwrap().last_opened;
-        let _ = self.inner.send_frame(goaway(last, NO_ERROR, b""));
+        let _ = self.inner.send_last(goaway(last, NO_ERROR, b""));
         self.inner.fail("closed".into(), false);
     }
 
@@ -427,7 +470,7 @@ impl H2Conn {
                         let s = st.streams.get(&id).ok_or_else(|| H2Error::Io("stream vanished".into()))?;
                         if let Some(code) = s.reset {
                             let e = reset_error(code, s.head.is_some());
-                            Inner::remove_stream(&mut st, id);
+                            inner.forget(st, id);
                             return Err(e);
                         }
                         if s.head.is_some() && s.remote_closed {
@@ -486,12 +529,12 @@ impl H2Conn {
                 return Ok(H2Response { status, headers, body: H2Body { conn: self.clone(), id, done: false, tunnel: false, idle: read_timeout } });
             }
             if let Some(code) = s.reset {
-                Inner::remove_stream(&mut st, id);
+                inner.forget(st, id);
                 return Err(reset_error(code, false));
             }
             if let Some(last) = st.goaway {
                 if id > last {
-                    Inner::remove_stream(&mut st, id);
+                    inner.forget(st, id);
                     return Err(H2Error::Retryable("GOAWAY before processing".into()));
                 }
             }
@@ -503,7 +546,7 @@ impl H2Conn {
                 } else {
                     H2Error::Retryable(e.clone())
                 };
-                Inner::remove_stream(&mut st, id);
+                inner.forget(st, id);
                 return Err(err);
             }
             let now = Instant::now();
@@ -519,9 +562,8 @@ impl H2Conn {
     /// Abandon a stream (RST_STREAM CANCEL if still open).
     fn cancel(&self, id: u32) {
         let mut st = self.inner.st.lock().unwrap();
-        let need_rst = Inner::remove_stream(&mut st, id);
         st.last_used = Instant::now();
-        drop(st);
+        let need_rst = self.inner.forget(st, id);
         self.inner.cv.notify_all();
         if need_rst {
             let _ = self.inner.send_frame(rst_stream(id, CANCEL));
@@ -607,7 +649,7 @@ impl H2Conn {
         loop {
             let Some(s) = st.streams.get(&id) else { return Err(H2Error::Io("stream vanished".into())) };
             if let Some(code) = s.reset {
-                Inner::remove_stream(&mut st, id);
+                inner.forget(st, id);
                 return Err(reset_error(code, false));
             }
             if let Some((status, headers)) = &s.head {
@@ -617,7 +659,7 @@ impl H2Conn {
             }
             if let Some(e) = &st.closed {
                 let e = e.clone();
-                Inner::remove_stream(&mut st, id);
+                inner.forget(st, id);
                 return Err(H2Error::Io(e));
             }
             let now = Instant::now();
@@ -687,7 +729,12 @@ impl H2Tunnel {
     /// Abandon the tunnel (RST_STREAM CANCEL) and close its connection
     /// (a tunnel has a connection of its own).
     pub fn shutdown(&self) {
-        self.conn.cancel(self.id);
+        let inner = &self.conn.inner;
+        let need_rst = Inner::remove_stream(&mut inner.st.lock().unwrap(), self.id);
+        inner.cv.notify_all();
+        if need_rst {
+            let _ = inner.send_last(rst_stream(self.id, CANCEL));
+        }
         self.conn.close();
     }
 }
@@ -739,26 +786,30 @@ impl Read for H2Body {
                 } else {
                     chunk.drain(..n);
                 }
-                // Credit the window back once half of it was consumed.
+                // Credit the windows back: the stream's once half of it was consumed.
                 s.unacked += n as u32;
                 let credit = if s.unacked >= STREAM_WINDOW / 2 && !s.remote_closed {
                     let c = s.unacked;
                     s.unacked = 0;
+                    s.received -= c;
                     Some(c)
                 } else {
                     None
                 };
+                st.unread -= n;
+                let conn_credit = Inner::take_credit(&mut st);
                 drop(st);
-                if let Some(c) = credit {
-                    let _ = inner.send_frame(window_update(self.id, c));
+                for (id, credit) in [(self.id, credit), (0, conn_credit)] {
+                    if let Some(c) = credit {
+                        let _ = inner.send_frame(window_update(id, c));
+                    }
                 }
                 return Ok(n);
             }
             if s.remote_closed {
-                let need_rst = Inner::remove_stream(&mut st, self.id);
                 st.last_used = Instant::now();
+                let need_rst = inner.forget(st, self.id);
                 self.done = true;
-                drop(st);
                 inner.cv.notify_all();
                 if need_rst {
                     // Response complete while we were still uploading.
@@ -798,7 +849,6 @@ impl Drop for H2Body {
 fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
     let mut decoder = hpack::Decoder::new(HEADER_TABLE as usize);
     decoder.max_list_size = MAX_HEADER_LIST as usize;
-    let mut conn_unacked: u32 = 0;
     // Header block being assembled: (stream, end_stream, bytes).
     let mut pending_block: Option<(u32, bool, Vec<u8>)> = None;
     let mut last_peer_stream = 0u32;
@@ -809,14 +859,14 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
                 let idle = inner.st.lock().unwrap().open == 0;
                 if idle {
                     let last = inner.st.lock().unwrap().last_opened;
-                    let _ = inner.send_frame(goaway(last, NO_ERROR, b"idle"));
+                    let _ = inner.send_last(goaway(last, NO_ERROR, b"idle"));
                     inner.fail("idle timeout".into(), false);
                     return;
                 }
                 continue;
             }
             Err(FrameError::TooLarge(n)) => {
-                let _ = inner.send_frame(goaway(last_peer_stream, FRAME_SIZE_ERROR, b""));
+                let _ = inner.send_last(goaway(last_peer_stream, FRAME_SIZE_ERROR, b""));
                 inner.fail(format!("frame too large ({n})"), true);
                 return;
             }
@@ -828,7 +878,7 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
         // CONTINUATION must directly follow HEADERS of the same stream.
         if let Some((sid, _, _)) = &pending_block {
             if f.kind != CONTINUATION || f.stream != *sid {
-                let _ = inner.send_frame(goaway(last_peer_stream, PROTOCOL_ERROR, b"expected CONTINUATION"));
+                let _ = inner.send_last(goaway(last_peer_stream, PROTOCOL_ERROR, b"expected CONTINUATION"));
                 inner.fail("expected CONTINUATION".into(), true);
                 return;
             }
@@ -840,9 +890,14 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
                         return Err((PROTOCOL_ERROR, "DATA on stream 0".into()));
                     }
                     let data = f.unpadded().map_err(|e| (PROTOCOL_ERROR, e.to_string()))?.to_vec();
-                    conn_unacked += f.payload.len() as u32;
+                    let len = f.payload.len() as u32;
                     let mut st = inner.st.lock().unwrap();
+                    st.received += len;
+                    if st.received > CONN_WINDOW {
+                        return Err((FLOW_CONTROL_ERROR, "connection window exceeded".into()));
+                    }
                     let mut rst = None;
+                    let (mut queued, mut dropped) = (0, 0);
                     match st.streams.get_mut(&f.stream) {
                         // A tunnel's data before its response headers: a
                         // malformed response (RFC 9113 §8.1.1).
@@ -850,11 +905,20 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
                             s.reset = Some(PROTOCOL_ERROR);
                             rst = Some((f.stream, PROTOCOL_ERROR));
                         }
+                        Some(s) if s.reset.is_none() && !s.remote_closed && s.received + len > STREAM_WINDOW => {
+                            dropped = s.data.drain(..).map(|chunk| chunk.len()).sum();
+                            s.reset = Some(FLOW_CONTROL_ERROR);
+                            rst = Some((f.stream, FLOW_CONTROL_ERROR));
+                        }
                         Some(s) if s.reset.is_none() && !s.remote_closed => {
+                            s.received += len;
                             // Padding is flow-controlled but never delivered.
-                            s.unacked += (f.payload.len() - data.len()) as u32;
-                            if !data.is_empty() {
-                                s.data.push_back(data);
+                            s.unacked += len - data.len() as u32;
+                            queued = data.len();
+                            match s.data.back_mut() {
+                                Some(last) if last.len() + data.len() <= JOINED_DATA => last.extend_from_slice(&data),
+                                _ if data.is_empty() => {}
+                                _ => s.data.push_back(data),
                             }
                             if f.has(FLAG_END_STREAM) {
                                 s.remote_closed = true;
@@ -868,15 +932,16 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
                             rst = Some((f.stream, STREAM_CLOSED));
                         }
                     }
+                    st.unread = st.unread + queued - dropped;
                     Inner::close_stream_if_done(&mut st, f.stream);
+                    let credit = Inner::take_credit(&mut st);
                     drop(st);
                     inner.cv.notify_all();
                     if let Some((id, code)) = rst {
                         let _ = inner.send_frame(rst_stream(id, code));
                     }
-                    if conn_unacked >= CONN_WINDOW / 4 {
-                        let _ = inner.send_frame(window_update(0, conn_unacked));
-                        conn_unacked = 0;
+                    if let Some(n) = credit {
+                        let _ = inner.send_frame(window_update(0, n));
                     }
                 }
                 HEADERS => {
@@ -1038,7 +1103,7 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
         })();
         if let Err((code, msg)) = res {
             if code != u32::MAX {
-                let _ = inner.send_frame(goaway(last_peer_stream, code, msg.as_bytes()));
+                let _ = inner.send_last(goaway(last_peer_stream, code, msg.as_bytes()));
                 inner.fail(msg, true);
             }
             return;

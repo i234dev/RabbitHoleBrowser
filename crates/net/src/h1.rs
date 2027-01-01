@@ -6,7 +6,7 @@ use crate::transport::Stream;
 use crate::url::Url;
 use crate::RequestHeaderValue;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct H1Conn {
     pub(crate) peer: Option<crate::local_network::Peer>,
@@ -126,6 +126,52 @@ fn check_head_line(line: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The longest response head: blank lines before it, status line and fields.
+const MAX_HEAD: usize = 256 * 1024;
+/// How many interim responses may come before the final one.
+const MAX_INTERIM: usize = 100;
+/// How long one head may take from its first byte to its last.
+const HEAD_TIME: Duration = Duration::from_secs(60);
+
+/// The lines of one response head, within its limits of size and time.
+struct HeadLines<'a> {
+    io: &'a mut BufReader<Stream>,
+    total: usize,
+    time: Duration,
+    deadline: Option<Instant>,
+}
+
+impl HeadLines<'_> {
+    /// Replace `line` by the next one, its LF included. It is shorter when
+    /// the connection ends, and then empty.
+    fn next(&mut self, line: &mut Vec<u8>) -> io::Result<()> {
+        line.clear();
+        loop {
+            let available = match self.io.fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => r?,
+            };
+            if available.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() > *self.deadline.get_or_insert_with(|| Instant::now() + self.time) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "response head took too long"));
+            }
+            let end = available.iter().position(|&b| b == b'\n').map(|at| at + 1);
+            let n = end.unwrap_or(available.len());
+            self.total += n;
+            if self.total > MAX_HEAD {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "response head too large"));
+            }
+            line.extend_from_slice(&available[..n]);
+            self.io.consume(n);
+            if end.is_some() {
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Read a response head, skipping interim 1xx responses (except 101).
 /// Returns `Ok(None)` when the connection was closed before any byte.
 pub fn read_head(io: &mut BufReader<Stream>) -> io::Result<Option<Head>> {
@@ -136,26 +182,28 @@ pub fn read_head(io: &mut BufReader<Stream>) -> io::Result<Option<Head>> {
 }
 
 pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<Option<Head>> {
+    read_head_within(io, HEAD_TIME)
+}
+
+fn read_head_within(io: &mut BufReader<Stream>, time: Duration) -> io::Result<Option<Head>> {
     fn trim_ows(mut value: &[u8]) -> &[u8] {
         while value.first().is_some_and(|byte| matches!(*byte, b' ' | b'\t')) { value = &value[1..]; }
         while value.last().is_some_and(|byte| matches!(*byte, b' ' | b'\t')) { value = &value[..value.len() - 1]; }
         value
     }
 
-    loop {
-        let mut total = 0usize;
+    for _ in 0..=MAX_INTERIM {
+        let mut lines = HeadLines { io: &mut *io, total: 0, time, deadline: None };
         let mut line = Vec::new();
         // Status line (tolerate leading blank lines).
         loop {
-            line.clear();
-            let n = io.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                if total == 0 {
+            lines.next(&mut line)?;
+            if line.is_empty() {
+                if lines.total == 0 {
                     return Ok(None);
                 }
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed in response head"));
             }
-            total += n;
             // Stray CRLFs between responses are skipped; a bare LF, or any other
             // leading whitespace, is not part of a valid status line.
             if line != b"\r\n" {
@@ -183,16 +231,11 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
         let reason = parts.next().unwrap_or("").to_string();
         let mut headers: Vec<(String, String)> = Vec::new();
         loop {
-            line.clear();
-            let n = io.read_until(b'\n', &mut line)?;
-            if n == 0 {
+            lines.next(&mut line)?;
+            if line.is_empty() {
                 // A close after the status line ends the head, as in
                 // browsers (servers and `.asis` files omit the blank line).
                 break;
-            }
-            total += n;
-            if total > 256 * 1024 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "response head too large"));
             }
             check_head_line(&line)?;
             let line = line.strip_suffix(b"\n").unwrap_or(&line);
@@ -228,6 +271,7 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
         }
         return Ok(Some(Head { status, reason, headers, http10: version == "HTTP/1.0" }));
     }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "too many interim responses"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -421,20 +465,21 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    fn serve_once(response: &'static [u8]) -> u16 {
+    fn serve_once(response: impl AsRef<[u8]> + Send + 'static) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
-            s.write_all(response).unwrap();
+            // A refused response is not read to its end.
+            let _ = s.write_all(response.as_ref());
         });
         port
     }
 
     fn get(port: u16) -> (Head, Vec<u8>, bool) {
-        let c = crate::transport::connect("http", "127.0.0.1", port, crate::transport::Alpn::Http1, std::time::Duration::from_secs(5)).unwrap();
+        let c = crate::transport::connect("http", "127.0.0.1", port, crate::transport::Alpn::Http1, Duration::from_secs(5)).unwrap();
         let mut conn = H1Conn::new(c.stream, false);
         let url = Url::parse_absolute(&format!("http://127.0.0.1:{port}/x")).unwrap();
         write_request(&mut conn, "GET", &url, &[], None, None).unwrap();
@@ -492,9 +537,9 @@ mod tests {
         assert!(check_head_line(b"X: a\0b\r\n").is_err());
     }
 
-    fn head_result(response: &'static [u8]) -> io::Result<Option<Head>> {
+    fn head_result(response: impl AsRef<[u8]> + Send + 'static) -> io::Result<Option<Head>> {
         let port = serve_once(response);
-        let c = crate::transport::connect("http", "127.0.0.1", port, crate::transport::Alpn::Http1, std::time::Duration::from_secs(5)).unwrap();
+        let c = crate::transport::connect("http", "127.0.0.1", port, crate::transport::Alpn::Http1, Duration::from_secs(5)).unwrap();
         let mut conn = H1Conn::new(c.stream, false);
         let url = Url::parse_absolute(&format!("http://127.0.0.1:{port}/x")).unwrap();
         write_request(&mut conn, "GET", &url, &[], None, None).unwrap();
@@ -518,5 +563,56 @@ mod tests {
         let head = head_result(b"HTTP/1.1 77 HI\r\nA: b\r\n c\r\n\r\n").unwrap().unwrap();
         assert_eq!((head.status, head.reason.as_str()), (77, "HI"));
         assert_eq!(head.get("a"), Some("b c"));
+    }
+
+    #[test]
+    fn a_head_has_a_limit_of_256_kib_in_all() {
+        // `long` fills the head up to `size` bytes.
+        type Part = fn(usize) -> String;
+        let heads: [(&str, &str, Part, &str); 3] = [
+            ("blank lines", "", |n| "\r\n".repeat(n / 2), "HTTP/1.1 200 OK!\r\nA: b\r\n\r\n"),
+            ("status line", "HTTP/1.1 200 ", |n| "x".repeat(n), "\r\nA: b\r\n\r\n"),
+            ("field", "HTTP/1.1 200 OK\r\nA: b\r\nC: ", |n| "x".repeat(n), "\r\n\r\n"),
+        ];
+        for (name, before, long, after) in heads {
+            let head = |size: usize| [before, &long(size - before.len() - after.len()), after].concat();
+            let allowed = head(MAX_HEAD);
+            assert_eq!(allowed.len(), MAX_HEAD, "{name}");
+            let read = head_result(allowed).unwrap_or_else(|e| panic!("{name}: {e}")).unwrap();
+            assert_eq!((read.status, read.get("a")), (200, Some("b")), "{name}");
+            assert_eq!(head_result(head(MAX_HEAD + 2)).unwrap_err().kind(), io::ErrorKind::InvalidData, "{name}");
+        }
+    }
+
+    #[test]
+    fn interim_responses_are_limited() {
+        let after = |interim: usize| "HTTP/1.1 102 Processing\r\n\r\n".repeat(interim) + "HTTP/1.1 200 OK\r\n\r\n";
+        assert_eq!(head_result(after(MAX_INTERIM)).unwrap().unwrap().status, 200);
+        assert_eq!(head_result(after(MAX_INTERIM + 1)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_head_has_a_limit_of_time() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // The time counts from the first byte.
+            std::thread::sleep(Duration::from_millis(600));
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 200 OK\r\n").unwrap();
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(50));
+                if s.write_all(b"A: b\r\n").is_err() {
+                    break;
+                }
+            }
+        });
+        let c = crate::transport::connect("http", "127.0.0.1", port, crate::transport::Alpn::Http1, Duration::from_secs(5)).unwrap();
+        let mut conn = H1Conn::new(c.stream, false);
+        let limit = Duration::from_millis(500);
+        assert_eq!(read_head_within(&mut conn.io, limit).unwrap().unwrap().status, 200);
+        assert_eq!(read_head_within(&mut conn.io, limit).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(conn);
+        server.join().unwrap();
     }
 }
