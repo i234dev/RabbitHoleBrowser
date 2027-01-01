@@ -39,19 +39,29 @@ pub(crate) fn absolute_target(url: &Url) -> String {
     url.to_string()
 }
 
+/// The request target for the server itself.
+pub(crate) fn origin_target(url: &Url) -> String {
+    let mut target = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
+    if let Some(q) = &url.query {
+        target.push('?');
+        target.push_str(q);
+    }
+    target
+}
+
+/// A request line has two spaces and one end: no part of it may hold another.
+pub(crate) fn check_request_line(target: &str, host: &str) -> io::Result<()> {
+    if target.bytes().chain(host.bytes()).any(|b| b <= b' ' || b == 0x7f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid character in the address of a request"));
+    }
+    Ok(())
+}
+
 /// Serialize and send a request. `headers` must not contain Host,
 /// Content-Length or Connection.
 pub fn write_request(conn: &mut H1Conn, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&[u8]>, proxy_auth: Option<&str>) -> io::Result<()> {
-    let target = if conn.via_proxy {
-        absolute_target(url)
-    } else {
-        let mut t = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
-        if let Some(q) = &url.query {
-            t.push('?');
-            t.push_str(q);
-        }
-        t
-    };
+    let target = if conn.via_proxy { absolute_target(url) } else { origin_target(url) };
+    check_request_line(&target, &url.host_with_port())?;
     let mut buf = Vec::with_capacity(512);
     buf.extend_from_slice(method.as_bytes());
     buf.push(b' ');
@@ -476,6 +486,34 @@ mod tests {
             let _ = s.write_all(response.as_ref());
         });
         port
+    }
+
+    #[test]
+    fn a_request_line_holds_no_control_characters_or_spaces() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let own = Url::parse_absolute(&format!("http://127.0.0.1:{port}/x?y")).unwrap();
+        let sent = |via_proxy: bool, change: &dyn Fn(&mut Url)| {
+            let c = crate::transport::connect("http", "127.0.0.1", port, crate::transport::Alpn::Http1, std::time::Duration::from_secs(5)).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let mut url = own.clone();
+            change(&mut url);
+            let mut conn = H1Conn::new(c.stream, via_proxy);
+            let result = write_request(&mut conn, "GET", &url, &[], None, None);
+            drop(conn);
+            let mut text = String::new();
+            server.read_to_string(&mut text).unwrap();
+            assert_eq!(result.is_ok(), !text.is_empty());
+            text
+        };
+        assert!(sent(false, &|_| ()).starts_with("GET /x?y HTTP/1.1\r\n"));
+        for via_proxy in [false, true] {
+            for bad in [" ", "\r\n", "\t", "\0", "\x7f"] {
+                assert_eq!(sent(via_proxy, &|url| url.path = format!("/a{bad}b")), "", "{bad:?}");
+                assert_eq!(sent(via_proxy, &|url| url.query = Some(format!("a{bad}b"))), "", "{bad:?}");
+                assert_eq!(sent(via_proxy, &|url| url.host = format!("a{bad}b")), "", "{bad:?}");
+            }
+        }
     }
 
     fn get(port: u16) -> (Head, Vec<u8>, bool) {

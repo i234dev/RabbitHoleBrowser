@@ -2985,7 +2985,7 @@ impl App {
                 _ => true,
             };
         }
-        if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }
+        if !url.is_canonical() { return false; }
         let source = self.tabs.get(idx).and_then(|tab| tab.content.as_ref());
         match url.scheme.as_str() {
             "file" => !new_tab && source.is_some_and(|c| c.permits_file(url)),

@@ -308,6 +308,12 @@ pub fn origin_site(origin: &str) -> Option<String> {
     (!sites::is_opaque(&key)).then_some(key)
 }
 
+/// Is this the one text of an origin, as [`Url::origin`] writes it? It is the
+/// key of what belongs to the origin. (All local files share one.)
+fn is_origin(origin: &str) -> bool {
+    origin == sites::FILE || origin.len() <= MAX_ORIGIN && Url::parse_absolute(origin).is_some_and(|url| url.origin() == origin)
+}
+
 /// May the process use storage of `origin`?
 pub fn allow_storage_origin(origin: &str, scope: &Scope) -> bool {
     if origin.len() > MAX_ORIGIN || origin == "null" {
@@ -316,7 +322,7 @@ pub fn allow_storage_origin(origin: &str, scope: &Scope) -> bool {
     if !scope.restrict {
         return true;
     }
-    origin_site(origin).is_some_and(|key| scope.hosts_key(&key))
+    is_origin(origin) && origin_site(origin).is_some_and(|key| scope.hosts_key(&key))
 }
 
 /// May a window of this process report a document with this origin?
@@ -324,7 +330,7 @@ pub fn allow_document_origin(origin: &str, scope: &Scope) -> bool {
     if origin == "null" || !scope.restrict {
         return true;
     }
-    origin_site(origin).is_some_and(|key| scope.hosts_key(&key))
+    is_origin(origin) && origin_site(origin).is_some_and(|key| scope.hosts_key(&key))
 }
 
 /// May the process show a blank document of `origin` that a document in the
@@ -604,6 +610,30 @@ mod tests {
         assert!(allow_document_origin("https://sub.a.test", &s));
         assert!(!allow_document_origin("https://b.test", &s));
         assert!(!allow_document_origin("garbage", &s));
+        for other in ["https://a.test/", "https://a.test/x", "https://A.test", "https://a.test:443", "https://u@a.test", " https://a.test", "https://a.test#"] {
+            assert!(!allow_document_origin(other, &s), "{other:?}");
+            assert!(!allow_storage_origin(other, &s), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn an_origin_has_one_text() {
+        for (site, origins) in [
+            ("https://a.test", vec!["https://a.test", "https://www.a.test:8443"]), ("http://127.0.0.1", vec!["http://127.0.0.1:3000"]),
+            ("http://[::1]", vec!["http://[::1]:3000", "http://[::1]"]), ("https://xn--bcher-kva.test", vec!["https://www.xn--bcher-kva.test"]),
+            ("http://localhost", vec!["http://localhost:8000"]), ("file://", vec!["file://"]),
+        ] {
+            for origin in origins {
+                assert!(allow_storage_origin(origin, &scope(&[site])) && allow_document_origin(origin, &scope(&[site])), "{origin}");
+            }
+        }
+        for (site, origin) in [
+            ("https://a.test", "https://a.test\n"), ("https://a.test", "https://a\t.test"), ("https://a.test", "HTTPS://a.test"), ("https://a.test", "https:a.test"),
+            ("https://a.test", "https://a.test?"), ("https://xn--bcher-kva.test", "https://b\u{fc}cher.test"), ("http://[::1]", "http://[0::1]"),
+            ("http://127.0.0.1", "http://127.1"), ("file://", "file:///"), ("file://", "file:///d/a.html"), ("file://", "file://\n"),
+        ] {
+            assert!(!allow_storage_origin(origin, &scope(&[site])) && !allow_document_origin(origin, &scope(&[site])), "{origin:?}");
+        }
     }
 
     #[test]

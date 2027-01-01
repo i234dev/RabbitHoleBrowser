@@ -265,7 +265,8 @@ pub(super) fn clean_transport(plan: &mut NetPlan) -> Result<(), FetchError> {
 /// A WebSocket handshake has no CORS response check. Do not send an
 /// unrelated site's Origin, even on a connection without credentials.
 pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], client: &Initiator) -> bool {
-    url.username.is_empty() && url.password.is_empty() && url.fragment.is_none() && !url.opaque_path
+    url.username.is_empty() && url.password.is_empty() && url.fragment.is_none() && url.is_canonical()
+        && !url.port.is_some_and(rabbithole_engine::net::url::is_bad_port)
         && protocols.iter().all(|protocol| is_http_token(protocol))
         && (!scope.is_opaque_frame() || matches!(client, Initiator::Opaque(_)))
         && client.creator().is_some_and(|origin| embedding::clean_url(origin) && scope.allows_navigation(origin))

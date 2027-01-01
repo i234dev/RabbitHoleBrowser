@@ -1391,6 +1391,26 @@ impl Url {
         parse_with_base(input, None)
     }
 
+    /// Does the text of this address read back as this address? So does all the
+    /// parser and the setters give. One put together from its parts may have a
+    /// text that names another host, or none.
+    pub fn is_canonical(&self) -> bool {
+        if !self.opaque_path {
+            return Url::parse_absolute(&self.to_string()).as_ref() == Some(self);
+        }
+        // The path may be a whole file (`data:`): its parts are read in place.
+        // (Spaces at its end stay when what followed them is taken away.)
+        let scheme = self.scheme.as_bytes();
+        let plain = |text: &str, set, end: &[u8]| !text.bytes().any(|b| in_set(set, b) || end.contains(&b));
+        scheme.first().is_some_and(u8::is_ascii_lowercase)
+            && scheme.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(b))
+            && !self.is_special() && !self.has_host && self.host.is_empty() && self.port.is_none()
+            && self.username.is_empty() && self.password.is_empty()
+            && !self.path.starts_with('/') && plain(&self.path, EncodeSet::C0Control, b"?#")
+            && self.query.as_ref().is_none_or(|q| plain(q, EncodeSet::Query, b""))
+            && self.fragment.as_ref().is_none_or(|f| plain(f, EncodeSet::Fragment, b""))
+    }
+
     /// Resolve `reference` against `self` (the URL parser with a base).
     pub fn join(&self, reference: &str) -> Option<Url> {
         parse_with_base(reference, Some(self))
@@ -1631,10 +1651,17 @@ pub fn site_of(host: &str) -> String {
 /// URLs). The caller decides what `opaque:` means: `about:blank` popups stay
 /// with their opener, other opaque documents get a process of their own.
 /// The site part is [`site_of`], the registrable domain by the Public
-/// Suffix List (ICANN and private sections).
+/// Suffix List (ICANN and private sections). A host the parser would not give
+/// has no site.
 pub fn site_key(url: &Url) -> String {
+    // (The brackets of an IPv6 address hold only hexadecimal digits, colons and dots.)
+    let host = url.host.as_str();
+    let named = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(address) => address.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')),
+        None => !host.bytes().any(|b| b <= b' ' || b == 0x7f || b"#/:<>?@[\\]^|%".contains(&b)),
+    };
     match url.scheme.as_str() {
-        "http" | "https" if url.has_host && !url.host.trim_end_matches('.').is_empty() => format!("{}://{}", url.scheme, site_of(&url.host)),
+        "http" | "https" if url.has_host && named && !host.trim_end_matches('.').is_empty() => format!("{}://{}", url.scheme, site_of(&url.host)),
         "file" => "file://".to_string(),
         _ => "opaque:".to_string(),
     }
@@ -1671,6 +1698,50 @@ mod tests {
         assert_eq!(k("HTTPS://WWW.EXAMPLE.TEST/"), "https://example.test");
         assert_eq!(k("https://www.example.test./"), "https://example.test");
         assert_eq!(site_key(&Url::default()), "opaque:");
+    }
+
+    #[test]
+    fn a_host_the_parser_would_not_give_has_no_site() {
+        let mut url = Url::parse_absolute("https://www.example.test/").unwrap();
+        for host in ["other.test/x.example.test", "other.test#.example.test", "other.test?.example.test", "other.test\\.example.test", "other.test:1.example.test",
+            "u@www.example.test", "other.test\r\n.example.test", "other.test .example.test", "[::1]x.example.test", "[::1/]", "%2e.example.test"] {
+            url.host = host.into();
+            assert_eq!(site_key(&url), "opaque:", "{host:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_from_the_parser_is_canonical_and_one_made_of_parts_may_not_be() {
+        let parsed = |s: &str| Url::parse_absolute(s).unwrap();
+        for text in ["https://a.test/", "http://a.test:8080/x%20y?q='#f", "https://u:p@a.test/", "wss://a.test/s", "file:///d/a%20b.html", "file:///C:/d/a.html",
+            "about:blank", "about:home#x", "about:", "data:text/html,a b?c d#e f", "data:,x #f", "blob:https://a.test/0b30557a", "javascript:f('a b')", "rabbithole://settings/set?a=b",
+            "mailto:a@b.test", "intent://x/y#Intent;scheme=app;end", "app:/.//x", "app:x?'#`", "http://[::1]:3000/", "https://xn--bcher-kva.test/"] {
+            let url = parsed(text);
+            assert!(url.is_canonical(), "{text}");
+            assert!(url.without_fragment().is_canonical(), "{text}");
+        }
+        assert!(!Url::default().is_canonical());
+        let changed = |text: &str, change: &dyn Fn(&mut Url)| { let mut url = parsed(text); change(&mut url); url };
+        let web = "https://www.a.test/p?q#f";
+        for host in ["", "other.test/x.a.test", "other.test#.a.test", "other.test\\.a.test", "www.a.test:80", "u@www.a.test", "WWW.a.test", "www.a\n.test", "www.a.test "] {
+            assert!(!changed(web, &|u| u.host = host.into()).is_canonical(), "{host:?}");
+        }
+        for path in ["", "x", "/x y", "/x\r\ny", "/x?y", "/x#y", "/../x", "\\x", "/\u{e9}"] {
+            assert!(!changed(web, &|u| u.path = path.into()).is_canonical(), "{path:?}");
+        }
+        for part in ["a b", "a\nb", "a#b"] { assert!(!changed(web, &|u| u.query = Some(part.into())).is_canonical(), "{part:?}"); }
+        assert!(!changed(web, &|u| u.fragment = Some("a\nb".into())).is_canonical());
+        assert!(!changed(web, &|u| u.port = Some(443)).is_canonical());
+        assert!(!changed(web, &|u| u.scheme = "HTTPS".into()).is_canonical());
+        assert!(!changed(web, &|u| u.opaque_path = true).is_canonical());
+        let opaque = "data:text/plain,x";
+        for path in ["/x", "a?b", "a#b", "a\nb", "\u{e9}"] { assert!(!changed(opaque, &|u| u.path = path.into()).is_canonical(), "{path:?}"); }
+        for scheme in ["", "https", "Data", "da ta", "1a"] { assert!(!changed(opaque, &|u| u.scheme = scheme.into()).is_canonical(), "{scheme:?}"); }
+        assert!(!changed(opaque, &|u| u.host = "a.test".into()).is_canonical());
+        assert!(!changed(opaque, &|u| u.has_host = true).is_canonical());
+        assert!(!changed(opaque, &|u| u.username = "u".into()).is_canonical());
+        assert!(!changed(opaque, &|u| u.query = Some("a b".into())).is_canonical());
+        assert!(!changed(opaque, &|u| u.fragment = Some("a b".into())).is_canonical());
     }
 
     #[test]

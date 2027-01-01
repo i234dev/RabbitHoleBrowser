@@ -401,8 +401,13 @@ impl DocumentState {
         self.delivered = None;
     }
 
-    /// Whether the tab may show `url` as its document.
+    /// Whether the tab may show `url` as its document. What is checked here is
+    /// what the user reads: the text of the address, with the origin that a
+    /// `blob:` one starts with.
     pub(super) fn may_show(&self, url: &Url, scope: &Scope) -> bool {
+        let said = url.scheme != "blob" || !Url::parse_absolute(&url.path).is_some_and(|inner| inner.is_http())
+            || url.path.strip_prefix(&url.origin()).is_some_and(|rest| rest.starts_with('/'));
+        if !said || !url.is_canonical() { return false; }
         let named = self.issued.iter().chain(&self.loading).map(|r| &r.url).chain(self.delivered.iter().map(|(url, _)| url)).any(|u| same_target(u, url));
         let shown = self.committed.as_ref().is_some_and(|c| same_target(c, url));
         match url.scheme.as_str() {
@@ -571,6 +576,24 @@ mod tests {
         let form = Request::post(here.clone(), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: Vec::new() });
         for state in [DocumentState::default(), sent(form), sent(Request::get(app))] {
             assert!(state.redirected(&next, ReferrerPolicy::Origin, AddressSpace::Public, &scope).is_none());
+        }
+    }
+
+    #[test]
+    fn a_document_shows_only_an_address_that_reads_as_itself() {
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let own = Url::parse_absolute("https://www.a.test/").unwrap();
+        let mut state = DocumentState::default();
+        assert!(state.commit(&own, false, &scope).is_some());
+        for host in ["b.test/x.a.test", "b.test#.a.test", "b.test?.a.test", "b.test\\.a.test", "b.test\r\n.a.test", "u@www.a.test"] {
+            let mut url = own.clone();
+            url.host = host.into();
+            assert!(state.commit(&url, false, &scope).is_none(), "{host:?}");
+            assert!(!state.may_show(&url, &scope) && !state.moved(&url, &scope) && !state.claims_hold(&url, &url.origin(), &scope), "{host:?}");
+            assert_eq!(state.committed.as_ref(), Some(&own));
+        }
+        for (text, shown) in [("blob:https://www.a.test/1", true), ("blob:https://b.test@www.a.test/1", false), ("blob:https:www.a.test/1", false), ("blob:https://b.test/1", false)] {
+            assert_eq!(state.may_show(&Url::parse_absolute(text).unwrap(), &scope), shown, "{text}");
         }
     }
 

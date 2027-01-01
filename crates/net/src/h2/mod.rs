@@ -374,6 +374,7 @@ impl H2Conn {
         read_timeout: Duration,
         cancel: Option<&crate::client::CancelToken>,
     ) -> Result<H2Response, H2Error> {
+        crate::h1::check_request_line(path, authority).map_err(|e| H2Error::Io(e.to_string()))?;
         let inner = &self.inner;
         let deadline = Instant::now() + inner.timeout;
         // 1. Wait for a free stream slot.
@@ -585,6 +586,7 @@ impl H2Conn {
     /// and headers, the receiving side (no read deadline) and the sending
     /// side.
     pub fn open_tunnel(&self, protocol: &str, scheme: &str, authority: &str, path: &str, headers: &[(String, crate::RequestHeaderValue)]) -> Result<(u16, Vec<(String, String)>, H2Body, H2Tunnel), H2Error> {
+        crate::h1::check_request_line(path, authority).map_err(|e| H2Error::Io(e.to_string()))?;
         let inner = &self.inner;
         let deadline = Instant::now() + inner.timeout;
         {

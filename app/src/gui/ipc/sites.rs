@@ -125,7 +125,7 @@ pub fn handoffs(previous: u8, redirected: bool) -> Option<u8> {
 /// alone is too broad (subdomains and ports can share one process).
 pub fn same_document_url(current: Option<&Url>, next: &Url) -> bool {
     let Some(current) = current else { return false };
-    if Url::parse_absolute(&next.to_string()).as_ref() != Some(next) {
+    if !next.is_canonical() {
         return false;
     }
     if !current.is_http() {

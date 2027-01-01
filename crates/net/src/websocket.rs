@@ -449,6 +449,12 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initia
     }
     let secure = fetcher.strict_socket(url, client);
     let url = secure.as_ref().unwrap_or(url);
+    // Whoever asks may be another process: what `connect` checks there is
+    // checked here, before anything is sent.
+    if url.port.is_some_and(crate::url::is_bad_port) {
+        return Err("Restricted network port".into());
+    }
+    h1::check_request_line(&h1::origin_target(url), &url.host_with_port()).map_err(|e| e.to_string())?;
     if let Some(access) = fetcher.net.access() {
         access.check_url(url)?;
     }
@@ -553,11 +559,7 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     http_url.scheme = "https".into();
     let (headers, ctx) = handshake_headers(fetcher, &http_url, protocols, client);
     let headers: Vec<(String, crate::RequestHeaderValue)> = headers.into_iter().map(|(k, v)| (k, v.into())).collect();
-    let mut path = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
-    if let Some(q) = &url.query {
-        path.push('?');
-        path.push_str(q);
-    }
+    let path = h1::origin_target(url);
     if check.is_some_and(|p| !p.clone().quiet().permits_peer(conn.peer)) {
         return Err(crate::local_network::DENIED.into());
     }
@@ -636,11 +638,8 @@ fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
 
 fn write_upgrade(conn: &mut H1Conn, url: &Url, headers: &[(String, String)]) -> io::Result<()> {
     use std::io::Write;
-    let mut target = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
-    if let Some(q) = &url.query {
-        target.push('?');
-        target.push_str(q);
-    }
+    let target = h1::origin_target(url);
+    h1::check_request_line(&target, &url.host_with_port())?;
     let mut head = format!("GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\n", url.host_with_port());
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -915,6 +914,26 @@ mod tests {
             ]);
             assert!(socket.poll().is_empty());
         }
+    }
+
+    /// The side that opens the connection checks for itself.
+    #[test]
+    fn a_handshake_for_another_process_checks_the_port_and_the_request_line() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let own = Url::parse_absolute(&format!("ws://127.0.0.1:{}/", listener.local_addr().unwrap().port())).unwrap();
+        let connect = |change: &dyn Fn(&mut Url)| {
+            let mut url = own.clone();
+            change(&mut url);
+            connect_raw(&Fetcher::default(), &url, &[], &crate::Initiator::Browser, &CancelToken::new()).err().unwrap()
+        };
+        assert_eq!(connect(&|url| url.port = Some(25)), "Restricted network port");
+        for bad in [" ", "\r\n", "\0"] {
+            for error in [connect(&|url| url.path = format!("/a{bad}b")), connect(&|url| url.query = Some(format!("a{bad}b"))), connect(&|url| url.host = format!("127.0.0.1{bad}"))] {
+                assert!(error.contains("invalid character"), "{bad:?}: {error}");
+            }
+        }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock), "nothing was opened");
     }
 
     #[test]

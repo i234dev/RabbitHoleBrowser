@@ -3671,7 +3671,7 @@ fn upgraded(url: &Url, dest: Destination) -> Option<Url> {
     if url.scheme != "http" || crate::cookies::is_ip_host(&url.host) || !matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
         return None;
     }
-    let port = url.port.filter(|port| *port != 80);
+    let port = url.port.filter(|port| *port != 80 && *port != 443);
     Some(Url { scheme: "https".into(), port, ..url.clone() })
 }
 
@@ -4572,6 +4572,14 @@ mod tests {
         assert_eq!(mime_for_extension("HTM"), "text/html");
         assert_eq!(mime_for_extension("svg"), "image/svg+xml");
         assert_eq!(mime_for_extension("bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn a_picture_moved_to_https_has_a_canonical_address() {
+        for (port, kept) in [("", None), (":80", None), (":443", None), (":8443", Some(8443))] {
+            let moved = upgraded(&Url::parse_absolute(&format!("http://a.test{port}/x.png")).unwrap(), Destination::Image).unwrap();
+            assert!(moved.is_canonical() && moved.scheme == "https" && moved.port == kept, "{moved:?}");
+        }
     }
 
     #[test]

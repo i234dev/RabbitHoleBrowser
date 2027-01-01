@@ -5435,6 +5435,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_socket_opens_only_to_a_canonical_address_on_an_open_port() {
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&seen).push(path_of(&head));
+            let accept = accept_key(&header_of(&head, "sec-websocket-key").unwrap_or_default());
+            let _ = stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes());
+        });
+        let (cfg, _jar) = cfg_with_jar();
+        let own = u(&format!("ws://127.0.0.1:{port}/good"));
+        let connect = |change: &dyn Fn(&mut Url)| {
+            let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+            let raw = Raw::new(end);
+            let mut url = own.clone();
+            change(&mut url);
+            raw.send(&ToBrowser::WsConnect { id: 1, url, protocols: Vec::new(), initiator: Initiator::of(&u("http://127.0.0.1/")) });
+            let answer = loop {
+                match raw.next(Duration::from_secs(20)) {
+                    Some(ToRenderer::WsOpen { id: 1, result }) => break Some(result.is_ok()),
+                    Some(_) => {}
+                    // The browser ended the channel: the message was no message.
+                    None => break None,
+                }
+            };
+            (answer, process.closing.load(Ordering::SeqCst))
+        };
+        assert_eq!(connect(&|_| ()).0, Some(true));
+        assert_eq!(connect(&|url| url.port = Some(25)).0, Some(false), "a restricted port");
+        for bad in ["/a b", "/a\r\nb", "a"] {
+            assert_eq!(connect(&|url| url.path = bad.into()), (None, true), "{bad:?}");
+        }
+        assert_eq!(connect(&|url| url.query = Some("a\r\nb".into())), (None, true));
+        assert_eq!(connect(&|url| url.host = "127.0.0.1/a".into()), (None, true));
+        assert_eq!(*lock(&heads), ["/good"]);
+    }
+
+    #[test]
     fn the_renderer_broker_reads_files_only_in_a_file_process() {
         let dir = std::env::temp_dir().join(format!("rh-ipc-bridge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

@@ -644,7 +644,9 @@ impl LocalStorage {
         use std::io::Write;
 
         let mut out = String::new();
-        for (o, m) in &self.data {
+        // (An origin has no control characters; a text with one would end its
+        // column or its line.)
+        for (o, m) in self.data.iter().filter(|(o, _)| !o.chars().any(|c| c.is_ascii_control())) {
             for (k, v) in m {
                 out.push_str(&format!("{}\t{}\t{}\n", o, escape(k), escape(v)));
             }
@@ -5107,5 +5109,31 @@ mod request_client_tests {
             EngineEnv { engine: &engine, page: &mut page }.stamp_client(&mut request);
             assert_eq!(request.client(), &own);
         }
+    }
+}
+
+#[cfg(test)]
+mod storage_file_tests {
+    use super::LocalStorage;
+
+    #[test]
+    fn what_is_saved_comes_back_under_its_own_origin() {
+        let dir = std::env::temp_dir().join(format!("rh-storage-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("storage");
+        let mut area = LocalStorage::default();
+        let origins = ["https://a.test", "https://a.test:8443", "https://xn--bcher-kva.test", "http://[::1]:3000", "file://"];
+        for origin in origins { area.set(origin, "k\ta\nb", Some("v\r\n\t\\")); }
+        // No origin has these texts.
+        for odd in ["https://a.test\nhttps://b.test\tk\tv\nx", "https://b.test\tk", "https://b.test\r"] { area.set(odd, "k", Some("v")); }
+        area.write_snapshot(&path).unwrap();
+        let mut read = LocalStorage::load_read_only(&path);
+        for origin in origins { assert_eq!(read.entries(origin), [("k\ta\nb".to_string(), "v\r\n\t\\".to_string())], "{origin}"); }
+        assert_eq!(read.data.len(), origins.len(), "{:?}", read.data.keys());
+        // A profile written before, whatever it holds, still loads.
+        std::fs::write(&path, "https://a.test\tk\tv\nhttps://a.test/x\tk\told\n").unwrap();
+        let mut read = LocalStorage::load_read_only(&path);
+        assert_eq!((read.get("https://a.test", "k").as_deref(), read.get("https://a.test/x", "k").as_deref()), (Some("v"), Some("old")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

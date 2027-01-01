@@ -87,6 +87,7 @@ fn urltestdata() {
             Some(b) => b.join(input),
             None => Url::parse_absolute(input),
         };
+        if let Some(u) = &got { assert!(u.is_canonical(), "{input:?} gave {u:?}"); }
         let ok = if case["failure"].as_bool() == Some(true) {
             got.is_none()
         } else {
@@ -133,6 +134,7 @@ fn setters() {
                 }
                 _ => continue,
             }
+            assert!(u.is_canonical(), "{setter} {v:?} of {} gave {u:?}", case["href"]);
             let comps = components(&u);
             let expected = case["expected"].as_object().unwrap();
             let ok = expected.iter().all(|(k, e)| comps.iter().find(|(n, _)| n == k).map(|(_, v)| Some(v.as_str()) == e.as_str()).unwrap_or(true));
@@ -169,7 +171,9 @@ fn host_cases(name: &str, min_percent: usize) {
             continue;
         }
         total += 1;
-        let got = Url::parse_absolute(&format!("https://{input}/x")).map(|u| u.host_component());
+        let url = Url::parse_absolute(&format!("https://{input}/x"));
+        if let Some(u) = &url { assert!(u.is_canonical(), "{input:?} gave {u:?}"); }
+        let got = url.map(|u| u.host_component());
         let ok = match case["output"].as_str() {
             None => got.is_none(),
             Some(e) => got.as_deref() == Some(e),

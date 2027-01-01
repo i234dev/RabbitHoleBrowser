@@ -600,6 +600,7 @@ pub(crate) fn proxy_challenge(e: &io::Error) -> Option<Vec<(String, String)>> {
 
 /// Open a CONNECT tunnel through `proxy` to `host:port`.
 fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: Duration, target: Option<(&Check, Peer)>) -> io::Result<TcpStream> {
+    crate::h1::check_request_line("", host)?;
     let mut s = tcp_connect_with(state, &proxy.host, proxy.port, timeout, None, None)?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;

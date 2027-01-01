@@ -501,6 +501,14 @@ fn key_of(c: &Cookie) -> CookieKey {
     (c.name.clone(), c.domain.clone(), c.host_only, c.path.clone(), c.partition_key.clone())
 }
 
+/// The cookie file has one cookie in a line, in columns divided by tabs: no
+/// part of a cookie may begin another. (The value is the last column.)
+fn fits_a_line(c: &Cookie) -> bool {
+    let plain = |text: &str| !text.chars().any(|ch| ch.is_ascii_control());
+    plain(&c.domain) && plain(&c.path) && plain(&c.name) && c.partition_key.as_deref().is_none_or(plain)
+        && !c.value.chars().any(|ch| ch.is_ascii_control() && ch != '\t')
+}
+
 impl CookieJar {
     pub fn new() -> CookieJar {
         CookieJar::default()
@@ -823,7 +831,7 @@ impl CookieJar {
                 None if session => 0,
                 None => continue,
             };
-            if c.is_expired() {
+            if c.is_expired() || !fits_a_line(c) {
                 continue;
             }
             let domain = if c.host_only { c.domain.clone() } else { format!(".{}", c.domain) };
@@ -1109,6 +1117,24 @@ mod tests {
         assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784111777));
         assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(784111777));
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+    }
+
+    #[test]
+    fn a_line_of_the_cookie_file_holds_one_cookie() {
+        let own = Url::parse_absolute("https://a.test/dir/page").unwrap();
+        let mut jar = CookieJar::new();
+        jar.store_from_script(&own, "plain=1; max-age=1000");
+        let line = "b.test\tTRUE\t/\tTRUE\t99999999999\tforged\t1";
+        for (host, path) in [("a.test".to_string(), format!("/x\n{line}\n/page")), (format!("a.test\n{line}\n"), "/".into()), ("a.test".into(), "/x\ty/page".into())] {
+            let url = Url { host, path, ..own.clone() };
+            jar.store_from_script(&url, "odd=1; max-age=1000");
+        }
+        let read = CookieJar::from_netscape(&jar.to_netscape_with_session());
+        assert_eq!(read.cookies.iter().map(|c| (c.domain.as_str(), c.name.as_str(), c.path.as_str())).collect::<Vec<_>>(), [("a.test", "plain", "/dir")]);
+        // A tab may be part of a value, which is the last column.
+        let tab = Cookie { value: "a\tb".into(), ..read.cookies[0].clone() };
+        jar.cookies = vec![tab];
+        assert_eq!(CookieJar::from_netscape(&jar.to_netscape()).cookies[0].value, "a\tb");
     }
 
     #[test]

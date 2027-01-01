@@ -444,6 +444,11 @@ identifies the worker, its epoch, site and optional embedding parameters.
 The browser strips the download directory and filters per-site settings
 before transmission. It keeps the parent frame policy for broker checks.
 
+An address crosses as its parts. `Url::decode` takes them only if they are
+the parts of its text (`Url::is_canonical`), in every message and for every
+scheme. The path of an opaque address, such as `data:`, is checked in place
+and may end in spaces. Length limits apply where an address is used.
+
 Worker events must match a tab and epoch on that connection. Remote frame
 snapshots also carry a revision. The browser ignores stale routes and
 rejects forged redirect events. Protocol errors can close the whole channel.
@@ -756,6 +761,7 @@ broker requests. The OS sandbox separately restricts direct system calls.
   localStorage mutations are sent asynchronously in channel order.
   Persistent top-level stores use the profile. Private windows and
   embedded partitions use separate stores.
+  An origin is accepted only as `Url::origin` writes it, or `file://`.
 - Cache Storage calls use the browser's store for the partition. The
   browser checks the site, trustworthy origin, cache identity, revision and
   budgets before accepting changes. The renderer cannot select the profile

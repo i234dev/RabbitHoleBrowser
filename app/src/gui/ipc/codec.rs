@@ -277,9 +277,12 @@ impl Encode for Url {
         self.fragment.encode(w);
     }
 }
+/// An address crosses as its parts, and is taken only if they are those of its
+/// text ([`Url::is_canonical`]): whoever reads the message checks the parts,
+/// shows the text and sends either.
 impl Decode for Url {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(Url {
+        let url = Url {
             scheme: String::decode(r)?,
             username: String::decode(r)?,
             password: String::decode(r)?,
@@ -290,7 +293,9 @@ impl Decode for Url {
             opaque_path: bool::decode(r)?,
             query: Option::<String>::decode(r)?,
             fragment: Option::<String>::decode(r)?,
-        })
+        };
+        if !url.is_canonical() { return Err(WireError::Invalid("address")); }
+        Ok(url)
     }
 }
 
@@ -2856,6 +2861,44 @@ mod tests {
             let message = ToContent::RemoteMessage { message: remote_message(), origin: origin.into() };
             assert!(matches!(from_bytes::<ToContent>(&to_bytes(&message)), Err(WireError::Invalid("remote frame origin"))));
         }
+    }
+
+    /// The rule holds where an address is read, for every message that has one.
+    #[test]
+    fn only_canonical_addresses_cross() {
+        let changed = |change: &dyn Fn(&mut Url)| { let mut url = url("https://www.a.test/p?q#f"); change(&mut url); url };
+        assert_eq!(from_bytes::<Url>(&to_bytes(&changed(&|_| ()))).unwrap(), changed(&|_| ()));
+        for bad in [
+            changed(&|u| u.host = "b.test/x.a.test".into()), changed(&|u| u.path = "/x y".into()), changed(&|u| u.path = "/x\r\ny".into()),
+            changed(&|u| u.query = Some("a\nb".into())), changed(&|u| u.port = Some(443)), changed(&|u| u.opaque_path = true), Url::default(),
+        ] {
+            let refused = Err(WireError::Invalid("address"));
+            assert_eq!(from_bytes::<Url>(&to_bytes(&bad)), refused, "{bad:?}");
+            assert_eq!(from_bytes::<Option<Url>>(&to_bytes(&Some(bad.clone()))), refused.clone().map(Some), "{bad:?}");
+            assert!(from_bytes::<Request>(&to_bytes(&Request::get(bad.clone()))).is_err(), "{bad:?}");
+            assert!(from_bytes::<FromContent>(&to_bytes(&FromContent::UrlChanged { url: bad.clone(), push_history: false })).is_err(), "{bad:?}");
+            assert!(from_bytes::<Initiator>(&to_bytes(&Initiator::Opaque(Some(bad.clone())))).is_err(), "{bad:?}");
+        }
+        for good in ["about:blank", "about:home", "data:text/html,a b?c d#e", "blob:https://a.test/1", "blob:null/1", "file:///d/a%20b", "rabbithole://settings/set?a=b",
+            "javascript:f('a b')", "mailto:a@b.test", "intent://x/y#Intent;scheme=app;end", "wss://a.test:8443/s"] {
+            assert_eq!(from_bytes::<Url>(&to_bytes(&url(good))).unwrap(), url(good));
+        }
+        // What pages write, as the parser takes it: names of any script, hosts
+        // that are numbers, and what it encodes or leaves as it is.
+        for text in ["https://b\u{fc}cher.test/\u{fc}?\u{fc}#\u{fc}", "https://\u{4f8b}\u{3048}.test/", "https://stra\u{df}e.test/", "HTTP://A.TEST:80/a/../b", "http://[2001:DB8:0::1]:8080/", "http://[::ffff:1.2.3.4]/",
+            "http://0x7f.1/", "http://2130706433/", "http://a.test./", "http://a_b.test/", "https://a.test/%zz%2F%41?%zz|[]{}^`\"<>'", "https://a.test/|[]^`{}\"<>'", "https://a.test//x//", "https://a.test/;,:@&=+$!*()~",
+            "ws://[::1]:9000/s?a=b%20c&d=\u{e9}", "wss://\u{4f8b}.test:8443/s?t=a+b", "file:///d/\u{e9} #?.html", "file:///C|/d", "file://host/share/x", "data:text/html;charset=utf-8,<p>\u{e9} a  #x y", "data:text/plain;base64,YQ==",
+            "blob:https://a.test/0b30557a-9fc4-490e-b358-7da2c7ec1136#x", "about:reader?url=https%3A%2F%2Fa.test%2F", "about:blank?x#y", "javascript:'\u{e9}\n'", "tel:+34 600", "someapp:/x/./y", "someapp:////x", "someapp://H\u{e9}/ x", "view-source:https://a.test/"] {
+            let made = Url::parse_absolute(text).unwrap_or_else(|| panic!("{text:?}"));
+            assert_eq!(from_bytes::<Url>(&to_bytes(&made)).unwrap(), made, "{text:?}");
+            let plain = made.without_fragment();
+            assert_eq!(from_bytes::<Url>(&to_bytes(&plain)).unwrap(), plain, "{text:?}");
+        }
+        // The length has limits of its own, where an address is used.
+        let long = url(&format!("https://a.test/?{}", "x".repeat(2 * super::super::policy::MAX_URL)));
+        assert_eq!(from_bytes::<Url>(&to_bytes(&long)).unwrap(), long);
+        let at_limit = url(&format!("https://a.test/?{}", "x".repeat(super::super::policy::MAX_URL - "https://a.test/?".len())));
+        assert!(super::super::embedding::clean_url(&at_limit) && !super::super::embedding::clean_url(&long));
     }
 
     #[test]

@@ -355,6 +355,23 @@ fn websocket_handshake_requires_the_authenticated_site_and_valid_protocols() {
 }
 
 #[test]
+fn a_socket_goes_only_to_a_canonical_address_on_an_open_port() {
+    let client = Initiator::of(&url(CHILD));
+    let endpoint = url("wss://other.test/x?y");
+    let allowed = |change: &dyn Fn(&mut Url)| { let mut to = endpoint.clone(); change(&mut to); socket_allowed(&scope(), &to, &[], &client) };
+    assert!(allowed(&|_| ()));
+    assert!(allowed(&|to| to.port = Some(8443)));
+    for text in ["ws://127.0.0.1:9000/", "wss://[2001:db8::1]:8443/s?a=b%20c&d=\u{e9}|[x]", "wss://b\u{fc}cher.test/\u{fc} x?t=a+b'c", "wss://a.test:443//x//", "ws://a.test"] {
+        assert!(socket_allowed(&scope(), &url(text), &[], &client), "{text}");
+    }
+    for path in ["", "x", "/x y", "/x\r\ny", "/x?y", "/x#y"] { assert!(!allowed(&|to| to.path = path.into()), "{path:?}"); }
+    for query in ["x y", "x\ny", "x#y"] { assert!(!allowed(&|to| to.query = Some(query.into())), "{query:?}"); }
+    for host in ["other.test/x", "other.test ", "other.test\r\n", "u@other.test", "OTHER.test"] { assert!(!allowed(&|to| to.host = host.into()), "{host:?}"); }
+    assert!(!allowed(&|to| to.opaque_path = true));
+    for port in [25, 443, 6667] { assert!(!allowed(&|to| to.port = Some(port)), "{port}"); }
+}
+
+#[test]
 fn a_stopped_or_blocked_fetch_cannot_grant_a_late_commit() {
     let child = url(CHILD);
     let request = frame_get(CHILD);

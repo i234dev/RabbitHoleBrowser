@@ -241,8 +241,7 @@ pub(crate) fn clean_url(url: &Url) -> bool {
         || !url.username.is_empty() || !url.password.is_empty() {
         return false;
     }
-    let text = url.to_string();
-    text.len() <= policy::MAX_URL && Url::parse_absolute(&text).as_ref() == Some(url)
+    url.to_string().len() <= policy::MAX_URL && url.is_canonical()
 }
 
 fn form_type(t: &str) -> bool {

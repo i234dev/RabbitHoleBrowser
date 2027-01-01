@@ -720,6 +720,9 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         }
         p if p.starts_with("/ref-top-hit-") => "<!doctype html><p>hit".into(),
         "/ref-blank" => "<!doctype html><p>blank".into(),
+        p if p.starts_with("/plain") => r#"<!doctype html><title>plain</title><a id=far href="$B/plain?far=%20%C3%A9&r='x'#part">far</a>
+            <script>window.loads = 0; window.got = ''; addEventListener('message', e => { got += e.origin.split(':')[1] + '=' + e.data + ';'; });
+            function frame(set) { var f = document.createElement('iframe'); f.onload = () => loads++; set(f); document.body.append(f); }</script>"#.into(),
         "/opaque-opener" => {
             headers = "Content-Security-Policy: sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox\r\n";
             "<!doctype html><p>opener".into()
@@ -1403,6 +1406,119 @@ fn a_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
 #[test]
 fn a_local_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
     check_late_scripts("0", LATE_OPENER);
+}
+
+/// What pages do every day passes the checks between processes: none of it is
+/// refused.
+fn ordinary_session(script: &str) {
+    loopback_session(script, 12, |dir| {
+        let errors = fs::read_to_string(dir.join("stderr")).unwrap();
+        assert!(!errors.contains("refused"), "{errors}");
+    });
+}
+
+#[test]
+fn desktop_ordinary_navigation_is_never_refused() {
+    ordinary_session("open $A/plain?q=%20%C3%A9&r='x'#part
+wait-load 20
+expect-url $A/plain?q=%20%C3%A9&r=%27x%27#part
+eval location.hash='other part';true
+expect-eval location.hash #other%20part
+expect-url #other%20part
+eval history.pushState(null,'','?pushed=[1]|2');true
+expect-eval 1 1
+expect-url $A/plain?pushed=[1]|2
+eval document.getElementById('far').click();true
+wait 1
+wait-load 20
+expect-url $B/plain?far=%20%C3%A9&r=%27x%27#part
+expect-process-key http://localhost
+back
+wait-load 20
+expect-url $A/plain?pushed=[1]|2
+expect-process-key http://127.0.0.1
+forward
+wait-load 20
+expect-url $B/plain?far
+reload
+wait-load 20
+expect-url $B/plain?far
+open $B/redirect
+wait-load 20
+expect-url $A/landing
+open about:home
+wait-load 20
+expect-process-key internal:
+back
+wait-load 20
+expect-url $A/landing
+open $A/plain
+wait-load 20
+eval location.href='data:text/csv,a%2Cb';true
+expect-url data:text/csv,a%2Cb
+wait-load 20
+back
+wait-load 20
+expect-url $A/plain");
+}
+
+#[test]
+fn desktop_ordinary_frames_are_never_refused() {
+    ordinary_session("open $A/plain
+wait-load 20
+eval frame(f=>{});true
+eval frame(f=>{f.src='about:blank'});true
+eval frame(f=>{f.srcdoc='<p>in'});true
+eval frame(f=>{f.src=URL.createObjectURL(new Blob(['<p>made'],{type:'text/html'}))});true
+eval frame(f=>{f.src='data:text/html,<p>a%20b'});true
+eval frame(f=>{f.src='/plain?own'});true
+eval frame(f=>{f.src='$B/plain?other=%20#part'});true
+wait-eval loads 7
+eval frames[6].postMessage('hello','$B');true
+eval frames[5].postMessage('hello','*');true
+wait-eval frames[5].got //127.0.0.1=hello;
+expect-eval got.length 0");
+}
+
+/// A window that starts blank, goes to another site, talks with its opener,
+/// comes back and closes, as those for signing in do.
+#[test]
+fn desktop_ordinary_windows_are_never_refused() {
+    ordinary_session("open $A/plain
+wait-load 20
+press
+eval window.w=window.open('','w','width=400,height=300');typeof w
+wait-load 20
+expect-tabs 2
+tab 1
+expect-eval document.URL+self.origin about:blank$A
+tab 0
+eval w.location='$B/plain?pop';w.postMessage('first','$B');true
+tab 1
+wait-eval window.got //127.0.0.1=first;
+expect-url $B/plain?pop
+expect-process-key http://localhost
+eval opener.postMessage('token','$A');true
+tab 0
+wait-eval got //localhost=token;
+eval w.postMessage('answer','$B');true
+tab 1
+wait-eval got.split(';')[1] //127.0.0.1=answer
+eval location.href='$A/plain?back';true
+wait 1
+wait-load 20
+expect-url $A/plain?back
+eval opener.postMessage('done',location.origin);true
+tab 0
+wait-eval got.split(';')[1] //127.0.0.1=done
+eval w.location='about:blank';true
+tab 1
+wait-eval document.URL about:blank
+expect-eval self.origin $A
+expect-process-key http://127.0.0.1
+eval setTimeout(close,300);true
+wait-tabs 1
+expect-eval w.closed true");
 }
 
 /// A page that sends its window to a blank document stays what it is. The
