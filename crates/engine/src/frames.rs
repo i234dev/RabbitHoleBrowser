@@ -2471,7 +2471,7 @@ impl Engine {
         let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page), overlay_host: page.overlay_host_for_frames().filter(|_| !popup) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, margins: if popup { Default::default() } else { rabbithole_dom::FrameMargins::of(&page.doc, node) }, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page), overlay_host: page.overlay_host_for_frames().filter(|_| !popup) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -3230,7 +3230,7 @@ impl Engine {
         let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page), overlay_host: page.overlay_host_for_frames().filter(|_| !popup) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, margins: if popup { Default::default() } else { rabbithole_dom::FrameMargins::of(&page.doc, node) }, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page), overlay_host: page.overlay_host_for_frames().filter(|_| !popup) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -3950,6 +3950,8 @@ pub(crate) struct FrameContext {
     pub depth: u32,
     pub name: Option<String>,
     pub origin: Option<String>,
+    /// What the frame element sets for the document's body.
+    pub margins: rabbithole_dom::FrameMargins,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     /// [`DocumentSandbox::sandboxed`] of the container.

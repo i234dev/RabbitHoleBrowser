@@ -26,6 +26,7 @@ mod form_state;
 pub use form_state::{bounded_form_state, SavedControl, SavedState, MAX_SAVED_CONTROLS, MAX_SAVED_ENTRY, MAX_SAVED_VALUE};
 pub mod frames;
 mod geometry;
+pub use rabbithole_dom::{FrameMargins, MAX_PAGE_MARGIN};
 pub use permissions_policy::{delegated_features, feature_bit, own_features, FeatureSet, FrameContainer, ALL_FEATURES, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
 pub use frames::{response_is_opaque, allows_embedded_headers, allows_frame_response, allows_frame_target, remote_frame_color, MAX_REMOTE_NAME, MAX_POLICIES, MAX_SOURCE_LIST, frame_policy_fits, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, DARK_CANVAS, RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 mod home;
@@ -4096,6 +4097,7 @@ impl Engine {
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let violations_found = std::mem::take(&mut loaded.violations_found);
+        loaded.doc.frame_margins = frame.as_ref().map(|f| f.margins).unwrap_or_default();
         let file_origin = loaded.url.scheme == "file" || frame.as_ref().is_some_and(|f| f.file_origin);
         let phone = loaded.phone_viewport.filter(|_| self.viewport_meta.is_some() && frame.is_none() && !self.has_remote_parent());
         let mut page = Page {

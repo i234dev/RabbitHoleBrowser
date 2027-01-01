@@ -84,7 +84,7 @@ fn node(tree: &mut Tree, owner: Route, at: (u32, u32, u32, u32), anchor: RemoteA
     let rect = Rect::new(at.0 as f32, at.1 as f32, at.2 as f32, at.3 as f32);
     let spec = RemoteFrame {
         name: String::new(), id: n, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: true, anchor, rect, clip: rect,
-        interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false, forms_disabled: false,
+        interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false, margins: Default::default(), forms_disabled: false,
         origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
     };
     let document = Document {

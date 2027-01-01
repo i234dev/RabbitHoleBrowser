@@ -147,6 +147,39 @@ impl Namespace {
     }
 }
 
+/// The page margins that a frame element sets for its document, in px. An
+/// attribute that is present without a number gives the default of 8.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameMargins {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// A body margin attribute: a non-negative integer, or the default.
+pub fn page_margin(value: &str) -> u32 {
+    let value = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+    let (negative, digits) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let digits = &digits[..digits.bytes().take_while(u8::is_ascii_digit).count()];
+    if digits.is_empty() || (negative && digits.bytes().any(|d| d != b'0')) { return 8; }
+    digits.parse().unwrap_or(MAX_PAGE_MARGIN).min(MAX_PAGE_MARGIN)
+}
+
+/// Largest margin taken from an attribute. No page needs more, and the value
+/// of a frame element goes to another process.
+pub const MAX_PAGE_MARGIN: u32 = 1_000_000;
+
+impl FrameMargins {
+    /// Of the frame element `node` of `doc`.
+    pub fn of(doc: &Document, node: NodeId) -> Self {
+        let read = |name| doc.attr(node, name).map(page_margin);
+        if !doc.is_element(node, "iframe") && !doc.is_element(node, "frame") { return Self::default(); }
+        Self { width: read("marginwidth"), height: read("marginheight") }
+    }
+}
+
 /// How the document was parsed (HTML "quirks mode", from the DOCTYPE).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuirksMode {
@@ -465,6 +498,9 @@ pub struct Document {
     /// Fast path for documents that have never had a nonempty details name.
     has_named_details: bool,
     autofocus: DocumentAutofocus,
+    /// `marginwidth` and `marginheight` of the frame element this document is
+    /// in: body margins when the body has no attribute for them (HTML §15.3.3).
+    pub frame_margins: FrameMargins,
     /// Quirks mode decided by the parser from the DOCTYPE.
     pub quirks_mode: QuirksMode,
     /// Whether a document parser may attach declarative shadow roots.
@@ -658,6 +694,7 @@ impl Document {
             pending_details_toggles: Vec::new(),
             has_named_details: false,
             autofocus: DocumentAutofocus::default(),
+            frame_margins: FrameMargins::default(),
             quirks_mode: QuirksMode::NoQuirks,
             allow_declarative_shadow_roots: false,
             html_parser_token_end: None,
@@ -3013,6 +3050,13 @@ impl Iterator for Descendants<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_margins_are_non_negative_integers_or_the_default() {
+        for (value, px) in [("0", 0), (" +12px", 12), ("-0", 0), ("007", 7), ("-3", 8), ("", 8), ("x", 8), ("1e9", 1), ("99999999999", MAX_PAGE_MARGIN)] {
+            assert_eq!(page_margin(value), px, "{value:?}");
+        }
+    }
 
     #[test]
     fn typed_style_units_move_with_the_declaration_and_leave_no_old_marker() {

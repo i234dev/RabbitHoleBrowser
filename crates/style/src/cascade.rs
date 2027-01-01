@@ -4271,6 +4271,21 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
             }
         }
     }
+    // The page margins (HTML §15.3.3): the first attribute there is, on the
+    // body or on the frame element around the document.
+    if tag == "body" && el.ns == rabbithole_dom::Namespace::Html {
+        let read = |name| el.attr(name).map(rabbithole_dom::page_margin);
+        let (width, height) = (read("marginwidth"), read("marginheight"));
+        // (`rightmargin` and `bottommargin` do nothing.)
+        for (side, px) in [
+            ("top", height.or_else(|| read("topmargin")).or(doc.frame_margins.height)), ("bottom", height.or(doc.frame_margins.height)),
+            ("left", width.or_else(|| read("leftmargin")).or(doc.frame_margins.width)), ("right", width.or(doc.frame_margins.width)),
+        ] {
+            if let Some(px) = px {
+                css.push_str(&format!("margin-{side}:{px}px;"));
+            }
+        }
+    }
     if let Some(c) = el.attr("bgcolor") {
         css.push_str(&format!("background-color:{};", legacy_color(c)));
     }

@@ -721,6 +721,7 @@ impl Tree {
         let spec = &self.nodes[pos].spec;
         let embedding = Embedding {
             name: spec.name.clone(),
+            margins: spec.margins,
             partition: self.partition,
             ancestors: spec.ancestors.clone(),
             origin_sandboxed: spec.origin_sandboxed,
@@ -1630,7 +1631,7 @@ impl Tree {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
+            margins: Default::default(), forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         let document = Document {
             handle, owner_scale: 1.0, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
@@ -1716,7 +1717,7 @@ mod tests {
         let mut app = crate::gui::snapshots::headless_app("frame-stores");
         let idx = crate::gui::snapshots::tab(&mut app, "A", "https://a.test/");
         let embedding = Embedding {
-            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], origin_sandboxed: false, sandbox_flags: 0, scripts_disabled: false, forms_disabled: false,
+            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], origin_sandboxed: false, sandbox_flags: 0, scripts_disabled: false, margins: Default::default(), forms_disabled: false,
             popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let config = Resources::new(false).config(&app, "https://b.test".into(), embedding, app.view_for(idx));
@@ -2066,7 +2067,7 @@ mod tests {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
+            margins: Default::default(), forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false, waiting: None }
     }

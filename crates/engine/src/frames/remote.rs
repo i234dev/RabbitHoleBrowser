@@ -311,6 +311,8 @@ pub struct RemoteFrame {
     pub id: u64,
     /// Initial target name from the owner, never a routing address.
     pub name: String,
+    /// What the frame element set for the body when the navigation began.
+    pub margins: rabbithole_dom::FrameMargins,
     pub navigation: u64,
     /// Snapshots share the initial navigation payload until handoff.
     pub request: Arc<Request>,
@@ -443,6 +445,7 @@ struct Siblings {
 struct RemoteParent {
     siblings: RefCell<Siblings>,
     name: String,
+    margins: rabbithole_dom::FrameMargins,
     ancestors: Vec<String>,
     scripts_disabled: bool,
     forms_disabled: bool,
@@ -458,6 +461,7 @@ struct RemoteParent {
 
 pub(super) struct RemoteNavigation {
     name: String,
+    margins: rabbithole_dom::FrameMargins,
     serial: u64,
     frame_policy: Vec<String>,
     request: Arc<Request>,
@@ -574,7 +578,7 @@ impl Engine {
         let isolation = self.frame_isolation.get_or_insert_with(Default::default);
         isolation.parent = Some(RemoteParent {
             siblings: RefCell::default(),
-            name: String::new(),
+            name: String::new(), margins: Default::default(),
             ancestors, scripts_disabled, forms_disabled: false, popups_allowed: false, origin_sandboxed,
             granted: Cell::new(0), root: Cell::new(0), proxies: RefCell::default(),
         });
@@ -602,6 +606,13 @@ impl Engine {
     pub fn set_remote_frame_name(&mut self, name: String) {
         if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
             parent.name = name;
+        }
+    }
+
+    /// Set the body margins that the frame element asks for.
+    pub fn set_remote_frame_margins(&mut self, margins: rabbithole_dom::FrameMargins) {
+        if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
+            parent.margins = margins;
         }
     }
 
@@ -776,6 +787,7 @@ impl Engine {
         }
         let Some(parent) = &state.parent else { return };
         page.frame_ancestor_origins = parent.ancestors.clone();
+        page.doc.frame_margins = parent.margins;
         page.frame_scripts_disabled = parent.scripts_disabled;
         page.frame_forms_disabled = parent.forms_disabled;
         page.frame_origin_sandboxed = parent.origin_sandboxed;
@@ -865,10 +877,11 @@ impl Engine {
             if len > limit { page.warn_frame(&request.url, &format!("gets no permissions: the {what} has {len} bytes, the limit is {limit}")); }
         }
         self.discard_frame_document(page, i);
+        let margins = rabbithole_dom::FrameMargins::of(&page.doc, node);
         let frame = &mut page.frames.children[i];
         let id = frame.id;
         frame.remote = Some(Box::new(RemoteNavigation {
-            name,
+            name, margins,
             serial: new_frame_id(), request: Arc::new(request), placement_only: false,
             frame_policy, loaded_document: None, sandbox,
         }));
@@ -1097,7 +1110,7 @@ impl Page {
             if let Some(remote) = &frame.remote {
                 if frame.pending.is_some() || frame.stale { continue; }
                 out.push(RemoteFrame {
-                    name: remote.name.clone(),
+                    name: remote.name.clone(), margins: remote.margins,
                     id: frame.id, navigation: remote.serial, request: Arc::clone(&remote.request),
                     placement_only: remote.placement_only,
                     frame_policy: remote.frame_policy.clone(),

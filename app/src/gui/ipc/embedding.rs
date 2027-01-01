@@ -4,7 +4,7 @@
 
 use rabbithole_engine::net::Initiator;
 use super::{policy, sites, wire::{Decode, Encode, Reader, WireError, Writer}};
-use rabbithole_engine::{FeatureSet, FrameContainer, MAX_ALLOW, MAX_PERMISSIONS_HEADER, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, gfx::Rect, layout::display_list::StickyAnchor};
+use rabbithole_engine::{FeatureSet, FrameContainer, FrameMargins, MAX_ALLOW, MAX_PAGE_MARGIN, MAX_PERMISSIONS_HEADER, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, gfx::Rect, layout::display_list::StickyAnchor};
 use rabbithole_engine::net::{Body, Destination, ReferrerPolicy, Request, Url};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -29,6 +29,8 @@ const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct Embedding {
     pub name: String,
+    /// What the frame element sets for the body of the document.
+    pub margins: FrameMargins,
     pub partition: u64,
     pub ancestors: Vec<String>,
     /// A unique document origin and a renderer with no site storage grant.
@@ -100,6 +102,17 @@ pub(crate) fn origin_url(origin: &str) -> Option<Url> {
     (url.is_http() && !url.host.is_empty() && url.origin() == origin).then_some(url)
 }
 
+fn write_margins(margins: FrameMargins, w: &mut Writer) {
+    margins.width.encode(w);
+    margins.height.encode(w);
+}
+
+fn read_margins(r: &mut Reader) -> Result<FrameMargins, WireError> {
+    let margins = FrameMargins { width: Option::<u32>::decode(r)?, height: Option::<u32>::decode(r)? };
+    if margins.width.max(margins.height).is_some_and(|px| px > MAX_PAGE_MARGIN) { return Err(WireError::Invalid("remote frame margins")); }
+    Ok(margins)
+}
+
 pub(super) fn read_name(r: &mut Reader) -> Result<String, WireError> { read_text(r, MAX_NAME) }
 
 fn read_ancestors(r: &mut Reader) -> Result<Vec<String>, WireError> {
@@ -113,6 +126,7 @@ impl Encode for Embedding {
         self.partition.encode(w);
         self.ancestors.encode(w);
         self.name.encode(w);
+        write_margins(self.margins, w);
         self.origin_sandboxed.encode(w);
         self.sandbox_flags.encode(w);
         self.scripts_disabled.encode(w);
@@ -126,7 +140,7 @@ impl Decode for Embedding {
         let partition = r.u64()?;
         if partition == 0 { return Err(WireError::Invalid("remote partition")); }
         Ok(Self {
-            partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?,
+            partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?, margins: read_margins(r)?,
             origin_sandboxed: bool::decode(r)?, sandbox_flags: r.u32()?,
             scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
             popups_disabled: bool::decode(r)?, frame_policy: Vec::new(), delegation: Delegation::default(),
@@ -310,13 +324,14 @@ pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
         || frame.name.len() > MAX_NAME || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
         || !frame.ancestors.iter().all(|s| origin_url(s).is_some())
         || !rabbithole_engine::frame_policy_fits(&frame.frame_policy)
+        || frame.margins.width.max(frame.margins.height).is_some_and(|px| px > MAX_PAGE_MARGIN)
         || frame.containers.len() > frame.ancestors.len() || !frame.containers.iter().all(valid_container)
         || !valid_descriptor_request(frame) {
         return None;
     }
     // Upper bound includes all vector lengths, scalars and optional fields,
     // not the name: see MAX_PAGE_NAMES.
-    Some(256 + 8 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
+    Some(256 + 18 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
         + frame.frame_policy.iter().map(|p| p.len() + 8).sum::<usize>()
         + frame.ancestors.iter().map(|o| o.len() + 8).sum::<usize>()
         + frame.request.body.as_ref().map_or(0, |b| b.data.len() + b.content_type.len())
@@ -394,6 +409,7 @@ impl Encode for Snapshot {
             }
             frame.ancestors.encode(w);
             frame.name.encode(w);
+            write_margins(frame.margins, w);
             frame.scripts_disabled.encode(w);
             frame.forms_disabled.encode(w);
             frame.popups_disabled.encode(w);
@@ -475,6 +491,7 @@ impl Decode for Snapshot {
             let ancestors = read_ancestors(r)?;
             let name = read_text(r, MAX_NAME)?;
             names += name.len();
+            let margins = read_margins(r)?;
             if referrer { if let Some(origin) = origin_url(&ancestors[0]) { request.set_client(Initiator::of(&origin)); request = request.with_referer(origin); } }
             let scripts_disabled = bool::decode(r)?;
             let forms_disabled = bool::decode(r)?;
@@ -492,7 +509,7 @@ impl Decode for Snapshot {
             let count = r.len(3)?;
             if count > ancestors.len() { return Err(WireError::Invalid("remote frame containers")); }
             let containers = (0..count).map(|_| read_container(r)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, sandbox_flags, popups_disabled, apps_disabled, top_disabled, top_unasked, frame_policy, containers, fullscreen, dark };
+            let frame = RemoteFrame { id, name, margins, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, sandbox_flags, popups_disabled, apps_disabled, top_disabled, top_unasked, frame_policy, containers, fullscreen, dark };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }

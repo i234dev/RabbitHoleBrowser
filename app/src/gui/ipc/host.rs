@@ -7939,7 +7939,7 @@ pub(crate) mod tests {
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
             origin_sandboxed: false, sandbox_flags: 0,
-            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+            scripts_disabled: false, margins: Default::default(), forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);
@@ -7965,7 +7965,7 @@ pub(crate) mod tests {
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
             origin_sandboxed: false, sandbox_flags: 0,
-            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+            scripts_disabled: false, margins: Default::default(), forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);
@@ -8009,7 +8009,7 @@ pub(crate) mod tests {
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
             origin_sandboxed: false, sandbox_flags: 0,
-            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+            scripts_disabled: false, margins: Default::default(), forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);
@@ -8218,7 +8218,7 @@ pub(crate) mod tests {
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
             origin_sandboxed: false, sandbox_flags: 0,
-            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+            scripts_disabled: false, margins: Default::default(), forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);

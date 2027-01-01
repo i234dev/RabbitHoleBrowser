@@ -1147,6 +1147,31 @@ fn replies_to_a_local_subframe_sender_reach_that_subframe_and_not_the_root() {
     check(&child, &mut child_page, "subGot.length===1 && rootGot.length===0");
 }
 
+/// An advertisement fills its frame because the frame element takes the
+/// margins of the document inside away.
+#[test]
+fn a_frame_element_sets_the_body_margins_of_its_document_in_either_process() {
+    use rabbithole_engine::FrameMargins;
+    let margins = "(d=>{const s=getComputedStyle(d.body);return [s.marginTop,s.marginRight,s.marginBottom,s.marginLeft].join()})";
+    let (mut top, _) = isolated(OWNER);
+    let mut page = top.load_html(r#"<body leftmargin=3 rightmargin=4 marginheight=5><iframe src="https://child.test" marginwidth=0 marginheight=12></iframe>
+        <iframe id=a marginwidth=0 marginheight=0 srcdoc="<body>"></iframe><iframe id=b marginwidth=1 srcdoc="<body marginwidth=7 topmargin=x>"></iframe>
+        <iframe id=c srcdoc="<body>"></iframe>"#, url(OWNER), VIEW);
+    check(&top, &mut page, &format!("{margins}(document)==='5px,8px,5px,3px'"));
+    check(&top, &mut page, &format!("document.body.setAttribute('marginwidth','20'), {margins}(document)==='5px,20px,5px,20px'"));
+    let sent = first(&top, &mut page);
+    assert_eq!(sent.margins, FrameMargins { width: Some(0), height: Some(12) });
+    for _ in 0..20 { top.tick(&mut page); std::thread::sleep(Duration::from_millis(5)); }
+    let inside = format!("[a,b,c].map(f=>f.contentDocument.body.attributes.length+':'+{margins}(f.contentDocument)).join(' ')");
+    check(&top, &mut page, &format!("{inside}==='0:0px,0px,0px,0px 2:8px,7px,8px,7px 0:8px,8px,8px,8px'"));
+
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(sent.ancestors.clone(), false, false);
+    child.set_remote_frame_margins(sent.margins);
+    let mut page = child.load_html("<iframe id=i srcdoc='<body>'></iframe>", url(CHILD), VIEW);
+    check(&child, &mut page, &format!("{margins}(document)==='12px,0px,12px,0px' && {margins}(i.contentDocument)==='8px,8px,8px,8px'"));
+}
+
 #[test]
 fn remote_siblings_are_bound_to_the_announced_origin_and_document() {
     use rabbithole_engine::RemoteSibling;

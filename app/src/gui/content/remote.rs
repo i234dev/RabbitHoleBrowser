@@ -80,6 +80,7 @@ impl State {
             engine.set_remote_parent(parent.ancestors.clone(), parent.scripts_disabled, parent.origin_sandboxed);
             engine.restrict_remote_sandbox(parent.sandbox_flags);
             engine.set_remote_frame_name(parent.name.clone());
+            engine.set_remote_frame_margins(parent.margins);
             if parent.forms_disabled { engine.disable_remote_forms(); }
             if !parent.popups_disabled { engine.allow_remote_popups(); }
         }

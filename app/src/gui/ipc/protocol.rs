@@ -1123,7 +1123,7 @@ mod tests {
             embedding: Some(Embedding {
                 name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
                 origin_sandboxed: false, sandbox_flags: 0,
-                scripts_disabled: true, forms_disabled: false, popups_disabled: true, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
+                scripts_disabled: true, margins: Default::default(), forms_disabled: false, popups_disabled: true, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
             }),
         };
         let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
@@ -1360,7 +1360,7 @@ mod tests {
             warped: false,
             ancestors: vec!["https://parent.test:8443".into()],
             scripts_disabled: false,
-            forms_disabled: false,
+            margins: Default::default(), forms_disabled: false,
             origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false,
             frame_policy: Vec::new(),
             containers: Vec::new(),

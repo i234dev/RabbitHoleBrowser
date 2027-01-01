@@ -20,7 +20,7 @@ fn frame(id: u64) -> RemoteFrame {
         warped: false,
         ancestors: vec![PARENT.into(), TOP.into()],
         scripts_disabled: true,
-        forms_disabled: false,
+        margins: Default::default(), forms_disabled: false,
         origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, apps_disabled: false, top_disabled: false, top_unasked: false,
         frame_policy: Vec::new(),
         containers: Vec::new(),
@@ -45,6 +45,7 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     request.referrer_policy = ReferrerPolicy::Origin;
     post.request = Arc::new(request);
     post.forms_disabled = true;
+    post.margins = FrameMargins { width: Some(0), height: Some(MAX_PAGE_MARGIN) };
     post.frame_policy = vec!["'self' https://child.test".into()];
     let data = to_bytes(&snapshot(vec![frame(1), post]));
     let decoded = from_bytes::<Snapshot>(&data).unwrap();
@@ -57,6 +58,7 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     assert_eq!(post.rect, frame(2).rect);
     assert_eq!(post.clip, frame(2).clip);
     assert!(post.interactive && post.scripts_disabled && post.forms_disabled);
+    assert_eq!(post.margins, FrameMargins { width: Some(0), height: Some(MAX_PAGE_MARGIN) });
     assert_eq!(post.ancestors, [PARENT, TOP]);
     assert_eq!(post.name, "context-2");
     assert_eq!(post.frame_policy, ["'self' https://child.test"]);
@@ -372,7 +374,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
         ancestors: chain,
         origin_sandboxed: true, sandbox_flags: rabbithole_engine::script::SANDBOX_NO_MODALS,
         scripts_disabled: false,
-        forms_disabled: true, popups_disabled: false,
+        margins: FrameMargins { width: Some(0), height: None }, forms_disabled: true, popups_disabled: false,
         frame_policy: Vec::new(),
         delegation: Default::default(),
     };
@@ -382,11 +384,15 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
     assert!(decoded.origin_sandboxed);
     assert_eq!(decoded.sandbox_flags, params.sandbox_flags);
     assert_eq!(decoded.name, "búsqueda");
+    assert_eq!(decoded.margins, params.margins);
     let mut large = frame(3);
     large.name = "x".repeat(MAX_NAME + 1);
     assert_eq!(descriptor_size(&large), None);
     assert!(refusal(&large).starts_with("not loaded"));
     assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![large]))).is_err());
+    let wide = FrameMargins { width: Some(MAX_PAGE_MARGIN + 1), height: None };
+    assert_eq!(descriptor_size(&RemoteFrame { margins: wide, ..frame(3) }), None);
+    assert!(from_bytes::<Embedding>(&to_bytes(&Embedding { margins: wide, ..params.clone() })).is_err());
     let oversized = Embedding { name: "x".repeat(MAX_NAME + 1), ..params.clone() };
     assert!(from_bytes::<Embedding>(&to_bytes(&oversized)).is_err());
     assert_eq!(decoded.ancestors, params.ancestors);
