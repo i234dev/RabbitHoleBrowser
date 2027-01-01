@@ -147,7 +147,7 @@ css/CSS2                                                 76      2554      2566 
 css/compositing                                          15       162       167   97.0%
 css/css-align                                           242      5424      5435   99.8%
 css/css-anchor-position                                 268     13571     13668   99.3%
-css/css-animations                                      129      1343      1431   93.9%
+css/css-animations                                      129      1344      1431   93.9%
 css/css-backgrounds                                     132      6227      6236   99.9%
 css/css-borders                                          85      1648      1709   96.4%
 css/css-box                                              53       958       982   97.6%
@@ -156,7 +156,7 @@ css/css-cascade                                         109      1150      1236 
 css/css-color                                            69     12737     12752   99.9%
 css/css-color-adjust                                     15       159       171   93.0%
 css/css-color-hdr                                         4       116       116  100.0%
-css/css-conditional                                     235      3146      3265   96.4%
+css/css-conditional                                     235      3148      3265   96.4%
 css/css-contain                                          98       449       499   90.0%
 css/css-content                                          12       272       276   98.6%
 css/css-counter-styles                                   12       156       158   98.7%
@@ -185,8 +185,8 @@ css/css-mixins                                           62       495       665 
 css/css-multicol                                         93      1564      1615   96.8%
 css/css-navigation                                       20        40        82   48.8%
 css/css-nesting                                          24       126       126  100.0%
-css/css-overflow                                        228      1093      1217   89.8%
-css/css-overscroll-behavior                              12        93       109   85.3%
+css/css-overflow                                        228      1098      1217   90.2%
+css/css-overscroll-behavior                              12        97       109   89.0%
 css/css-page                                             23       164       166   98.8%
 css/css-paint-api                                         2        26        28   92.9%
 css/css-parser-api                                        1         5        71    7.0%
@@ -196,7 +196,7 @@ css/css-pseudo                                           63       809       903 
 css/css-rhythm                                           17       132       183   72.1%
 css/css-ruby                                             23        73       109   67.0%
 css/css-scroll-anchoring                                 77        79        98   80.6%
-css/css-scroll-snap                                     191       755       852   88.6%
+css/css-scroll-snap                                     191       760       852   89.2%
 css/css-scrollbars                                       25        55        83   66.3%
 css/css-shadow                                           91       341       377   90.5%
 css/css-shapes                                          147      7519      7527   99.9%
@@ -207,7 +207,7 @@ css/css-tables                                          141       900       952 
 css/css-text                                            382      5734      5863   97.8%
 css/css-text-decor                                       48      1365      1376   99.2%
 css/css-transforms                                      108      5448      5516   98.8%
-css/css-transitions                                     127      3331      3439   96.9%
+css/css-transitions                                     127      3333      3439   96.9%
 css/css-typed-om                                        373     13002     13173   98.7%
 css/css-ui                                              116      2316      2462   94.1%
 css/css-values                                          289     10238     10438   98.1%
@@ -249,7 +249,7 @@ document-policy/required-policy                           5         0        14 
 dom                                                      11      2118      2339   90.6%
 dom/abort                                                10        72        72  100.0%
 dom/collections                                          12        30        60   50.0%
-dom/events                                              215       779       925   84.2%
+dom/events                                              215       781       925   84.4%
 dom/lists                                                 5       189       189  100.0%
 dom/nodes                                               396     15172     15363   98.8%
 dom/observable                                           48       428       507   84.4%
@@ -349,7 +349,7 @@ html/capability-delegation                                7         5        17 
 html/cross-origin-embedder-policy                        95       157       535   29.3%
 html/cross-origin-opener-policy                         164         8       621    1.3%
 html/document-isolation-policy                           59        25       288    8.7%
-html/dom                                                253     71757     72311   99.2%
+html/dom                                                253     71758     72311   99.2%
 html/editing                                            246       565       862   65.5%
 html/infrastructure                                     123       786      1194   65.8%
 html/interaction                                        207       414       842   49.2%
@@ -359,7 +359,7 @@ html/obsolete                                            15        50        55 
 html/rendering                                          158     10034     11705   85.7%
 html/scripting                                            3         4         4  100.0%
 html/select                                               1         5         5  100.0%
-html/semantics                                         2550     17884     21484   83.2%
+html/semantics                                         2550     17883     21484   83.2%
 html/syntax                                             403      8584      8797   97.6%
 html/the-xhtml-syntax                                    13     21366     25607   83.4%
 html/user-activation                                     23        38        57   66.7%
@@ -416,7 +416,7 @@ mathml/relations                                        100      1567      3373 
 measure-memory                                           14         4        18   22.2%
 media-capabilities                                       12       123       308   39.9%
 media-playback-quality                                    1        13        30   43.3%
-media-source                                             78       372       596   62.4%
+media-source                                             78       366       596   61.4%
 media-source/dedicated-worker                             9         3        67    4.5%
 media-source/managed                                      7         0        22    0.0%
 media-source/mse-for-webcodecs                            3         0         3    0.0%
@@ -655,7 +655,7 @@ web-animations                                            1       170       218 
 web-animations/animation-model                           27      2641      2826   93.5%
 web-animations/animation-trigger                          3         0         3    0.0%
 web-animations/interfaces                                45       844       873   96.7%
-web-animations/responsive                                40        83        99   83.8%
+web-animations/responsive                                40        95        99   96.0%
 web-animations/timing-model                              28       390       401   97.3%
 web-based-payment-handler                                 9        28        52   53.8%
 web-bundle/subresource-loading                           29         1        30    3.3%
@@ -749,4 +749,4 @@ xhr                                                     410      1007      2032 
 xhr/formdata                                             27       119       121   98.3%
 xml                                                       8        26        55   47.3%
 xml/xslt                                                  6         0       192    0.0%
-TOTAL                                                 38242   2081612   2170171   95.9%
+TOTAL                                                 38242   2081639   2170171   95.9%
