@@ -51,12 +51,16 @@ impl Os {
 /// rather than `cmd /c start`, because `cmd` would re-parse `&`, `|` and `^`
 /// in the address; the Rust runtime quotes the argument for `rundll32`, which
 /// hands it to the shell association without any further parsing.
-pub fn opener_command(os: Os, url: &str) -> (OsString, Vec<OsString>) {
-    match os {
+/// The program of Windows is named by its full path in the system directory.
+pub fn opener_command(os: Os, url: &str) -> Result<(OsString, Vec<OsString>), String> {
+    Ok(match os {
         Os::Linux => ("xdg-open".into(), vec![url.into()]),
         Os::MacOs => ("open".into(), vec![url.into()]),
-        Os::Windows => ("rundll32".into(), vec!["url.dll,FileProtocolHandler".into(), url.into()]),
-    }
+        Os::Windows => {
+            let program = crate::system_paths::system_program("rundll32.exe").map_err(|e| format!("Could not find rundll32: {e}"))?;
+            (program.into(), vec!["url.dll,FileProtocolHandler".into(), url.into()])
+        }
+    })
 }
 
 /// Spawn `program` with `args` (no shell) and reap it on a detached thread.
@@ -77,7 +81,7 @@ pub fn launch(program: &OsString, args: &[OsString]) -> Result<(), String> {
 
 /// Open `url` (already checked with [`external_url`]) in the default browser.
 pub fn open_in_default_browser(url: &str) -> Result<(), String> {
-    let (program, args) = opener_command(Os::current(), url);
+    let (program, args) = opener_command(Os::current(), url)?;
     launch(&program, &args)
 }
 
@@ -124,25 +128,6 @@ pub fn desktop_entry_is_us(contents: &str, desktop_id: &str, exe: &Path) -> bool
         }
     }
     false
-}
-
-/// The data of value `name` in `reg query` output (`    name    REG_SZ    data`).
-pub fn parse_reg_value(output: &str, name: &str) -> Option<String> {
-    for line in output.lines() {
-        let mut parts = line.split_whitespace();
-        if parts.next().map(|n| n.eq_ignore_ascii_case(name)) != Some(true) {
-            continue;
-        }
-        let ty = parts.next()?;
-        if !ty.starts_with("REG_") {
-            continue;
-        }
-        // The data may contain spaces: take everything after the type token.
-        let idx = line.find(ty)? + ty.len();
-        let data = line[idx..].trim();
-        return if data.is_empty() { None } else { Some(data.to_string()) };
-    }
-    None
 }
 
 /// Whether the registered https handler (ProgId and its open command) is us.
@@ -202,15 +187,28 @@ fn linux_is_default(exe: &Path) -> Option<bool> {
 
 #[cfg(target_os = "windows")]
 fn windows_is_default(exe: &Path) -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    let query = |key: &str, value: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("reg").arg("query").arg(key).args(value).creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let out = query(r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice", &["/v", "ProgId"])?;
-    let prog_id = parse_reg_value(&out, "ProgId")?;
-    let command = query(&format!(r"HKCR\{prog_id}\shell\open\command"), &["/ve"]).and_then(|o| parse_reg_value(&o, "(Default)")).unwrap_or_default();
+    use windows_sys::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+    let prog_id = registry_text(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice", "ProgId")?;
+    let command = registry_text(HKEY_CLASSES_ROOT, &format!(r"{prog_id}\shell\open\command"), "").unwrap_or_default();
     Some(reg_handler_is_us(&prog_id, &command, exe))
+}
+
+/// A text value of the registry (the key's default value for an empty
+/// `name`), with its environment variables expanded; `None` without one.
+#[cfg(target_os = "windows")]
+fn registry_text(root: windows_sys::Win32::System::Registry::HKEY, key: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, name) = (wide(key), wide(name));
+    let mut data = vec![0u16; 32768];
+    let mut size = (data.len() * 2) as u32;
+    // SAFETY: terminated names and a writable buffer of `size` bytes.
+    let status = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut size) };
+    if status != 0 {
+        return None;
+    }
+    let text = &data[..data.iter().position(|c| *c == 0)?];
+    (!text.is_empty()).then(|| String::from_utf16_lossy(text))
 }
 
 #[cfg(test)]
@@ -252,13 +250,15 @@ mod tests {
     #[test]
     fn opener_commands() {
         let url = external_url(NASTY).unwrap();
-        for os in [Os::Linux, Os::MacOs, Os::Windows] {
-            let (_, args) = opener_command(os, &url);
-            assert_eq!(args.last().unwrap(), &OsString::from(&url), "{os:?}");
+        assert_eq!(opener_command(Os::Linux, &url).unwrap(), ("xdg-open".into(), vec![url.clone().into()]));
+        assert_eq!(opener_command(Os::MacOs, &url).unwrap(), ("open".into(), vec![url.clone().into()]));
+        #[cfg(windows)]
+        {
+            let (program, args) = opener_command(Os::Windows, &url).unwrap();
+            assert_eq!(args, ["url.dll,FileProtocolHandler".into(), OsString::from(&url)]);
+            assert_eq!(Path::new(&program), crate::system_paths::system_program("rundll32.exe").unwrap());
+            assert!(Path::new(&program).is_absolute());
         }
-        assert_eq!(opener_command(Os::Linux, &url), ("xdg-open".into(), vec![url.clone().into()]));
-        assert_eq!(opener_command(Os::MacOs, &url), ("open".into(), vec![url.clone().into()]));
-        assert_eq!(opener_command(Os::Windows, &url), ("rundll32".into(), vec!["url.dll,FileProtocolHandler".into(), url.clone().into()]));
         // Metacharacters survive serialization untouched, as one argument.
         for c in [";", "&", "|", "$(id)", "`id`"] {
             assert!(url.contains(c), "{c} in {url}");
@@ -277,21 +277,25 @@ mod tests {
     }
 
     #[test]
-    fn registry_values() {
-        let out = "\r\nHKEY_CURRENT_USER\\Software\\X\\UserChoice\r\n    ProgId    REG_SZ    ChromeHTML\r\n\r\n";
-        assert_eq!(parse_reg_value(out, "ProgId").as_deref(), Some("ChromeHTML"));
-        assert_eq!(parse_reg_value(out, "Hash"), None);
-        let cmd = "    (Default)    REG_SZ    \"C:\\Program Files\\Other Browser\\other.exe\" -- \"%1\"\r\n";
-        let data = parse_reg_value(cmd, "(Default)").unwrap();
-        assert!(data.starts_with("\"C:\\Program Files\\Other Browser\\other.exe\""));
-        assert_eq!(parse_reg_value("ProgId REG_SZ", "ProgId"), None);
-        assert_eq!(parse_reg_value("", "ProgId"), None);
-
+    fn registered_handlers() {
+        let data = "\"C:\\Program Files\\Other Browser\\other.exe\" -- \"%1\"";
         let exe = Path::new("C:\\Apps\\rabbithole.exe");
         assert!(reg_handler_is_us("RabbitHoleURL", "", exe));
         assert!(reg_handler_is_us("X", "\"C:\\Apps\\rabbithole.exe\" \"%1\"", exe));
-        assert!(!reg_handler_is_us("ChromeHTML", &data, exe));
+        assert!(!reg_handler_is_us("ChromeHTML", data, exe));
         assert!(!reg_handler_is_us("ChromeHTML", "", exe));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_text_reads_named_and_default_values() {
+        use windows_sys::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE};
+        let version = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        let root = registry_text(HKEY_LOCAL_MACHINE, version, "SystemRoot").unwrap();
+        assert!(Path::new(&root).is_dir(), "{root}");
+        assert!(registry_text(HKEY_CLASSES_ROOT, r"exefile\shell\open\command", "").unwrap().starts_with("\"%1\""));
+        assert_eq!(registry_text(HKEY_LOCAL_MACHINE, version, "No such value"), None);
+        assert_eq!(registry_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\No such key", ""), None);
     }
 
     #[cfg(unix)]

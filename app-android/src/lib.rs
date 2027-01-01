@@ -22,6 +22,8 @@ mod profile;
 mod scripting;
 #[path = "../../app/src/settings.rs"]
 mod settings;
+#[path = "../../app/src/system_paths.rs"]
+mod system_paths;
 
 mod fallback;
 mod lab;

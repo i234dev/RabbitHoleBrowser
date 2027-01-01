@@ -287,11 +287,17 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
     dir.join(format!("{stem}-{}{ext}", crate::profile::now_secs()))
 }
 
+/// The file manager of Windows, by its full path.
+#[cfg(target_os = "windows")]
+fn explorer() -> Result<PathBuf, String> {
+    crate::system_paths::windows_program("explorer.exe").map_err(|e| format!("could not find the file manager: {e}"))
+}
+
 /// Open a file or folder with the system's default application.
 pub fn open_with_system(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("explorer");
+        let mut c = std::process::Command::new(explorer()?);
         c.arg(path);
         c
     };
@@ -316,7 +322,7 @@ pub fn show_in_folder(path: &Path) -> Result<(), String> {
     {
         let mut arg = std::ffi::OsString::from("/select,");
         arg.push(path.as_os_str());
-        return std::process::Command::new("explorer").arg(arg).spawn().map(|_| ()).map_err(|e| e.to_string());
+        return std::process::Command::new(explorer()?).arg(arg).spawn().map(|_| ()).map_err(|e| e.to_string());
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -328,6 +334,14 @@ pub fn show_in_folder(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use rabbithole_engine::net::{Initiator, Url};
+
+    #[cfg(windows)]
+    #[test]
+    fn the_file_manager_has_a_full_path() {
+        let path = explorer().unwrap();
+        assert!(path.is_absolute() && path.is_file(), "{path:?}");
+        assert_eq!(path, crate::system_paths::windows_program("explorer.exe").unwrap());
+    }
 
     #[test]
     fn unique_names() {

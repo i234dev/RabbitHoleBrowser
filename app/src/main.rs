@@ -12,6 +12,7 @@ mod mcp;
 mod profile;
 mod scripting;
 mod settings;
+mod system_paths;
 
 use std::process::ExitCode;
 
