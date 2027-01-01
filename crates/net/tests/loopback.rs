@@ -364,6 +364,24 @@ fn stacked_and_sloppy_content_codings() {
     assert_eq!((r.response.status, r.response.body.len()), (400, 0));
 }
 
+/// Five codings on one response are decoded; with six the request fails.
+#[test]
+fn layered_content_codings_up_to_the_limit() {
+    let srv = serve(Arc::new(|req: &Req| {
+        let layers: usize = req.path[1..].parse().unwrap();
+        let body = (0..layers).fold(b"layered body".to_vec(), |body, _| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&body).unwrap();
+            e.finish().unwrap()
+        });
+        (200, hv(&[("content-encoding", &vec!["gzip"; layers].join(", "))]), body)
+    }));
+    let f = fetcher();
+    let get = |path: &str| f.request(&Request::get(srv.url(path)).with_cache_mode(CacheMode::NoStore));
+    assert_eq!(get("/5").unwrap().body, b"layered body");
+    assert!(get("/6").is_err());
+}
+
 #[test]
 fn duplicate_urls_in_a_batch_are_fetched_once() {
     let srv = serve(Arc::new(|req: &Req| (200, hv(&[("cache-control", "no-store")]), req.path.clone().into_bytes())));

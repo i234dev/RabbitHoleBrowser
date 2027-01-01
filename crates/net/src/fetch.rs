@@ -2534,7 +2534,7 @@ impl Fetcher {
         let encoded = !crate::coding::content_codings(&resp.headers).is_empty();
         let content_length = if encoded { None } else { resp.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.trim_matches([' ', '\t']).parse::<u64>().ok()) };
         let h1_framing = resp.h1_framing.filter(|_| !encoded);
-        let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body) };
+        let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body).map_err(|e| FetchError::Io(e.to_string()))? };
         let body: Box<dyn Read + Send> = match &cache {
             // What the user's password opened is not kept: the cache answers
             // other sites too, and would write the password down for `Vary`.
