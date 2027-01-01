@@ -152,7 +152,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.87)
+## Status (v0.2.88)
 
 This release scrolls the menu or list that is on top under your finger or the
 wheel, and on Android the parts of a page that change while you scroll blank out
