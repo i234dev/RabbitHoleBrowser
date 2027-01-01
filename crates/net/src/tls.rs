@@ -436,8 +436,9 @@ mod imp {
                 let _ = self.conn.read_tls(&mut slice);
             }
             loop {
-                if !slice.is_empty() {
-                    self.conn.read_tls(&mut slice)?;
+                if !slice.is_empty() && self.conn.read_tls(&mut slice)? == 0 {
+                    // The library takes no more input.
+                    slice = &[];
                 }
                 let state = self.conn.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 let avail = state.plaintext_bytes_to_read();
@@ -447,7 +448,9 @@ mod imp {
                     self.conn.reader().read_exact(&mut self.plain[start..])?;
                 }
                 if state.peer_has_closed() {
+                    // Nothing after close_notify belongs to the session.
                     self.peer_closed = true;
+                    slice = &[];
                 }
                 if slice.is_empty() {
                     break;

@@ -31,6 +31,12 @@ fn trusted() -> &'static CertifiedIssuer<'static, KeyPair> {
 
 /// Serve one TLS connection with the requested certificate and echo a reply.
 fn serve(cert: &str, alpn: &[&[u8]]) -> (u16, JoinHandle<()>) {
+    serve_then(cert, alpn, &[])
+}
+
+/// [`serve`], with `after` behind the end of the session in the same write.
+fn serve_then(cert: &str, alpn: &[&[u8]], after: &[u8]) -> (u16, JoinHandle<()>) {
+    let after = after.to_vec();
     let root = trusted();
     let name = if cert == "wrong-name" { "other.test" } else { "localhost" };
     let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
@@ -61,10 +67,14 @@ fn serve(cert: &str, alpn: &[&[u8]]) -> (u16, JoinHandle<()>) {
         let mut b = [0u8; 4];
         if tls.read_exact(&mut b).is_ok() {
             assert_eq!(&b, b"ping");
-            tls.write_all(b"pong").unwrap();
-            tls.flush().unwrap();
+            conn.writer().write_all(b"pong").unwrap();
             conn.send_close_notify();
-            let _ = conn.complete_io(&mut s);
+            let mut out = Vec::new();
+            while conn.wants_write() {
+                conn.write_tls(&mut out).unwrap();
+            }
+            out.extend_from_slice(&after);
+            s.write_all(&out).unwrap();
         }
     });
     (port, h)
@@ -100,6 +110,26 @@ fn split_halves_roundtrip() {
     r.read_to_end(&mut got).unwrap();
     assert_eq!(got, b"pong");
     h.join().unwrap();
+}
+
+/// What follows close_notify is not part of the session.
+#[test]
+fn bytes_after_the_end_of_the_session_are_ignored() {
+    for split in [false, true] {
+        let (port, server) = serve_then("good", &[], b"more");
+        let mut c = transport::connect("https", "localhost", port, Alpn::H2OrHttp1, Duration::from_secs(10)).unwrap();
+        let mut got = Vec::new();
+        if split {
+            let (mut r, w) = c.stream.split().unwrap();
+            w.send(b"ping").unwrap();
+            r.read_to_end(&mut got).unwrap();
+        } else {
+            c.stream.write_all(b"ping").unwrap();
+            c.stream.read_to_end(&mut got).unwrap();
+        }
+        assert_eq!(got, b"pong");
+        server.join().unwrap();
+    }
 }
 
 fn refused(cert: &str) -> String {
