@@ -17,7 +17,7 @@ Chromium, WebKit, Gecko or system webview. It runs as a desktop browser on
 Linux, macOS and Windows, as a command line tool, as an MCP server for LLM
 agents, and as an Android app.
 
-[Download the latest release](https://github.com/i234dev/RabbitHoleBrowser/releases/latest): a Windows x64 zip, a Linux x64 tar.gz, a macOS arm64 (Apple silicon) tar.gz and an Android arm64 APK.
+[Download the latest release](https://github.com/i234dev/RabbitHoleBrowser/releases/latest): a Windows x64 zip, a Linux x64 tar.gz, a macOS arm64 (Apple silicon) tar.gz and an Android arm64 APK. The Windows build needs Windows 10 version 1607 or later (x64). It is tested on Windows 11.
 
 [See how it renders compared with Chrome](#rendering-compared-with-chrome).
 
@@ -154,17 +154,10 @@ process failure affects the tabs it hosts. The start-up log and
 
 ## Status (v0.2.88)
 
-This release scrolls the menu or list that is on top under your finger or the
-wheel, and on Android the parts of a page that change while you scroll blank out
-less often when you drag the page. In a strong flick they still can. Text that
-appears with a transition no longer stays hidden, and thumbnails with a caption
-stay inside their frame. Agents that use the MCP server get table rows whole and
-can read text that a page has not revealed yet. On the official CSS tests the
-named assertions passing went from 97.79 % to 97.80 % against 0.2.86 on the same
-machine (see the table below). Speedometer 3.1 against 0.2.86 is 0.3 % slower on
-macOS, 0.3 % slower on Linux and 0.2 % faster on Windows, and some of its
-workloads are slower. See the [release notes](CHANGELOG.md#0287) for the full
-list and known limits.
+This release shows adverts and other frames from other sites that stayed blank or
+were cut at the right, and draws clouds of 3D points. Agents that use the MCP
+server can be offered only the tools you choose. See the
+[release notes](CHANGELOG.md#0288) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|

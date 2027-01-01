@@ -6,6 +6,51 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.88
+
+Adverts and other frames embedded from another site that stayed blank now show
+their content. Some put their whole document in the name of the frame, which was
+cut, or write it from a script in the head, which lost it. A frame also gets the
+margins that the page asks for it, so its content no longer starts 8 pixels too
+far to the right and down with its edge cut off. A frame keeps its name when it
+goes on to another document, and a page with a long `Content-Security-Policy` no
+longer has all its frames from other sites blocked.
+
+The box that says that a frame did not start, for want of a process, stays under
+what the page keeps above the frame, such as a fixed bar or a menu. When a frame
+is not loaded, the console says why.
+
+Pages that show clouds of 3D points draw them. WebGL 1 has depth textures, float
+and half-float render targets and blending into them, and the vertex arrays and
+gradient lookups that it already offered now work.
+
+For agents that use the MCP server, `--tools` offers only the tools that it names,
+for a shorter list: `rabbithole mcp --tools open,find,read,snapshot,click`. A tool
+left out cannot be called, and replies do not advise it. The other tools keep all
+their abilities; see [Choosing the tools](docs/AI_INTERFACE.md#choosing-the-tools).
+
+JavaScript: an inherited property could be read or set wrongly after a garbage
+collection. And when the first script to run on a page was that of a frame, the page
+could stop working properly after that frame was removed.
+
+Files that you download on Windows and macOS carry the mark of a download, so the
+system checks them when you open them. The Windows build now states its minimum
+system: Windows 10 version 1607 or later, x64. It is tested on Windows 11. On an
+older one a message says why it does not start.
+
+This version also includes security repairs.
+
+### Changes to be aware of
+
+- An advert that stayed blank before uses memory, processor time and data now. A
+  test page with two of them takes about 95 MB more on a Galaxy S8 (1 January
+  2027).
+- On Android a page can still show that the process limit was reached, and some
+  frames can stay blank for other reasons.
+- Clouds of points are drawn without the graphics processor. One of 500,000 points
+  takes about two seconds for each picture on a Galaxy S8 and about three on an A50,
+  and the "Page not responding" notice can appear.
+
 ## 0.2.87
 
 A finger or the wheel scrolls what is on top at that point. A menu that hangs
