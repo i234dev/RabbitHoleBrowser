@@ -1,7 +1,7 @@
 //! Composition happens after the top raster, before any browser chrome.
 //! Child frames are never sent back to a parent renderer.
 
-use super::placeholder::{Hole, Key, PLACEHOLDERS};
+use super::placeholder::{Hole, Key, Kind, Place, PLACEHOLDERS};
 use super::{Frame, Node, Route, Tree, CHILD, MAX_TREE_PIXELS};
 use crate::gui::content::{cpu_filters, Backdrop};
 use crate::gui::frame_surface::{page_corner, painted, placement, Surface};
@@ -194,15 +194,21 @@ impl Display {
         if self.valid { &self.holes } else { &[] }
     }
 
-    /// The topmost placeholder under a point in page CSS px.
+    /// The placeholder that shows at a point in page CSS px. Where the page
+    /// covers it, the point is the page's.
     pub(super) fn hole_at(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hole> {
         if !self.current(scroll) { return None; }
         let (px, py) = (self.area.x + x * self.scale, self.area.y + y * self.scale);
-        self.holes.iter().rev().find(|h| h.rect.contains(px, py)).copied()
+        self.hole_of(px, py).copied()
     }
 
     /// No composition is available while an IME resize or a layout
     /// update is waiting for its matching raster.
+    fn hole_of(&self, px: f32, py: f32) -> Option<&Hole> {
+        let token = self.surface.hit(px, py).filter(|&token| token != 0)?;
+        self.holes.iter().find(|h| h.place.token == token && h.rect.contains(px, py))
+    }
+
     pub(super) fn interactive(&self, route: Route) -> Option<bool> {
         self.valid.then(|| self.layer(route).is_some_and(|p| p.interactive))
     }
@@ -341,7 +347,7 @@ impl Display {
     pub(super) fn exit_pixel(&self, route: Route, (x, y): (f32, f32), scroll: (f32, f32)) -> Option<Placement> {
         if self.scroll != scroll { return None; }
         let (px, py) = (self.area.x + x * self.scale, self.area.y + y * self.scale);
-        if !self.area.contains(px, py) || self.holes.iter().any(|h| h.rect.contains(px, py)) { return None; }
+        if !self.area.contains(px, py) || self.hole_of(px, py).is_some() { return None; }
         let token = self.surface.hit(px, py)?;
         self.layers.iter().chain(self.gap.iter())
             .find(|p| p.token == token && p.route == route && p.interactive).copied()
@@ -501,6 +507,8 @@ impl Tree {
             let Some((doc, frame)) = ready else {
                 // (A new picture is due: the keyboard waits for it.)
                 if parent.interactive && node.takes_keys() { display.away.extend(node.route()); }
+                // (Its box is painted when the documents are in place.)
+                if PLACEHOLDERS && node.placeholder().is_some() { continue; }
                 // The owner shows through a box that has no picture. If the
                 // player is resizing, retain the identity of its marker too.
                 let gap = node.document.as_ref().filter(|d| {
@@ -626,27 +634,64 @@ impl Tree {
         out
     }
 
+    /// Compose the placeholders of the last picture into the pixels that the
+    /// page left to their frames, as it would be done with a document: fixed
+    /// bars, menus and dialogs of the page stay above them. `draw` paints one
+    /// box, whose visible part is the rectangle.
+    pub(super) fn paint_holes(&mut self, root: &Frame, dst: &mut Canvas, draw: impl Fn(&mut Canvas, Rect, Kind, bool)) {
+        let display = &mut self.display;
+        if !display.valid { return; }
+        for hole in &display.holes {
+            let Place { origin, size, clip, owner, token } = hole.place;
+            let frame = if owner == 0 { Some(root) } else {
+                self.nodes.get(owner as usize - 1).and_then(|n| n.document.as_ref()?.frame.as_ref())
+            };
+            let Some(frame) = frame else { continue };
+            let matte = frame.mattes.iter().find(|m| m.id == hole.key.id);
+            let whole = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+            let turned = matte.filter(|m| m.xform.is_some());
+            // The same whole pixels that the surface writes.
+            let (x, y) = (origin.0.round(), origin.1.round());
+            let (left, top) = (clip.x.ceil().max(x), clip.y.ceil().max(y));
+            let part = Rect::new(left - x, top - y, clip.right().floor() - left, clip.bottom().floor() - top).intersect(&whole);
+            let part = if turned.is_some() { whole } else { part };
+            if part.is_empty() { continue; }
+            let picture = display.scratch.pixels(size, None, |canvas| draw(canvas, part, hole.kind, hole.retry));
+            let marker = rabbithole_engine::remote_frame_color(hole.key.id);
+            if let Some(matte) = turned {
+                display.surface.put_warped(dst, picture, size, origin, clip, marker, owner, token, matte);
+            } else {
+                display.surface.put_composed(dst, picture, size, origin, clip, marker, owner, token, matte, false);
+            }
+        }
+    }
+
     /// Placeholders sit where the live child would have been drawn.
     fn collect_holes(&mut self, root: &Frame, area: Rect, scale: f32) {
         let display = &mut self.display;
-        for node in &self.nodes {
+        for (index, node) in self.nodes.iter().enumerate() {
             let Some(stopped) = node.placeholder() else { continue };
             if node.spec.clip.is_empty() { continue; }
-            let (origin, pclip, pscroll, baked_at) = if node.owner.tab & CHILD != 0 {
+            let (owner, origin, pclip, pscroll, baked_at) = if node.owner.tab & CHILD != 0 {
                 let Some(layer) = display.layer(node.owner).filter(|p| p.warp.is_none()) else { continue };
                 let Some(owner) = self.nodes.iter().find(|n| n.route() == Some(node.owner)).and_then(|n| n.document.as_ref()) else { continue };
                 let Some(frame) = owner.frame.as_ref() else { continue };
                 if layer.revision != owner.revision { continue; }
-                (layer.origin, layer.clip, layer.scroll, (!frame.has_moving_layers()).then_some(frame.scroll))
+                if node.spec.warped && !frame.mattes.iter().any(|m| m.id == node.spec.id && m.xform.is_some()) { continue; }
+                (layer.token, layer.origin, layer.clip, layer.scroll, (!frame.has_moving_layers()).then_some(frame.scroll))
             } else {
                 if root.remote_revision != self.root_revision { continue; }
-                (page_corner(area), area, display.scroll, (!root.has_moving_layers()).then_some(root.scroll))
+                if node.spec.warped && !root.mattes.iter().any(|m| m.id == node.spec.id && m.xform.is_some()) { continue; }
+                (0, page_corner(area), area, display.scroll, (!root.has_moving_layers()).then_some(root.scroll))
             };
             let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, origin, pscroll, pclip, scale, baked_at);
-            let rect = Rect::new(x, y, node.spec.rect.w * scale, node.spec.rect.h * scale)
-                .intersect(&clip.intersect(&area));
-            if rect.is_empty() { continue; }
-            display.holes.push(Hole { key: Key::of(node), rect, kind: stopped.kind, retry: stopped.retry.is_some() });
+            let clip = clip.intersect(&area);
+            // (The clip of a turned box is around it all.)
+            let rect = if node.spec.warped { clip } else { Rect::new(x, y, node.spec.rect.w * scale, node.spec.rect.h * scale).intersect(&clip) };
+            let size = ((node.spec.rect.w * scale).round().max(1.0) as u32, (node.spec.rect.h * scale).round().max(1.0) as u32);
+            if rect.is_empty() || u64::from(size.0) * u64::from(size.1) > MAX_EMPTY_PIXELS { continue; }
+            let place = Place { origin: (x, y), size, clip, owner, token: (index + 1) as u8 };
+            display.holes.push(Hole { key: Key::of(node), rect, kind: stopped.kind, retry: stopped.retry.is_some(), place });
         }
     }
 
@@ -662,7 +707,7 @@ mod clear_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::embedded::{placeholder::Kind, Route};
+    use crate::gui::embedded::Route;
 
     #[test]
     fn only_a_matching_static_view_reuses_the_child_pixels() {
@@ -724,11 +769,24 @@ mod tests {
         d.scale = 2.0;
         d.area = Rect::new(0.0, 100.0, 400.0, 400.0);
         d.scroll = (0.0, 50.0);
-        d.holes.push(Hole { key, rect: Rect::new(20.0, 140.0, 100.0, 60.0), kind: Kind::ProcessLimit, retry: true });
+        // The page is 400 by 500 device pixels. A bar of its own covers the lower half of the box.
+        let (mut page, rect) = (Canvas::new(400, 500), Rect::new(20.0, 140.0, 100.0, 60.0));
+        let marker = rabbithole_engine::remote_frame_color(3);
+        page.data.fill(1);
+        for y in 140..170 { page.data[y * 400 + 20..][..100].fill(marker); }
+        assert!(d.surface.reset(&page));
+        let place = Place { origin: (20.0, 140.0), size: (100, 60), clip: rect, owner: 0, token: 1 };
+        d.holes.push(Hole { key, rect, kind: Kind::ProcessLimit, retry: true, place });
+        assert!(d.hole_at(30.0, 30.0, (0.0, 50.0)).is_none(), "not painted yet");
+        let mut picture = Canvas::new(100, 60);
+        picture.data.fill(7);
+        assert!(d.surface.put(&mut page, &picture, place.origin, rect, marker, 0, 1));
         // CSS (30, 30) is device (60, 160) inside the rect.
         assert_eq!(d.hole_at(30.0, 30.0, (0.0, 50.0)).map(|h| h.key), Some(key));
         assert!(d.hole_at(30.0, 30.0, (0.0, 60.0)).is_none(), "stale scroll");
         assert!(d.hole_at(200.0, 30.0, (0.0, 50.0)).is_none());
+        // CSS (30, 40) is device (60, 180): in the box, under the bar of the page.
+        assert!(d.hole_at(30.0, 40.0, (0.0, 50.0)).is_none(), "the page's own content");
         d.invalidate();
         assert!(d.hole_at(30.0, 30.0, (0.0, 50.0)).is_none());
     }

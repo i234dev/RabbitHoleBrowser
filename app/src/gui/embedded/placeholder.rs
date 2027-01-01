@@ -1,10 +1,12 @@
 //! Browser-drawn stand-ins for cross-site frames that stopped without
-//! showing anything. They are chrome: the parent renderer cannot read,
-//! style or trigger them. A tap relaunches a GET frame once, never a POST.
+//! showing anything. The parent renderer cannot read, style or trigger
+//! them. They take the place of the document: what the page shows above the
+//! frame stays above them and keeps its taps. A tap on one relaunches a GET
+//! frame once, never a POST.
 
 use super::{App, Node, Route, Tree};
 use crate::gui::chrome::{draw_centered, pal};
-use rabbithole_engine::gfx::Rect;
+use rabbithole_engine::gfx::{Canvas, Rect};
 use crate::gui::ipc::sites;
 use rabbithole_engine::net::Request;
 
@@ -80,6 +82,18 @@ pub(super) struct Hole {
     pub rect: Rect,
     pub kind: Kind,
     pub retry: bool,
+    pub place: Place,
+}
+
+/// The box of the frame in device pixels, and whose pixels it may take.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Place {
+    pub origin: (f32, f32),
+    pub size: (u32, u32),
+    pub clip: Rect,
+    pub owner: u8,
+    /// Its pixels in the surface have this token once it is painted.
+    pub token: u8,
 }
 
 impl Tree {
@@ -137,22 +151,24 @@ impl App {
     /// Neutral browser-drawn boxes over the frames that did not start.
     pub(in crate::gui) fn draw_embedded_placeholders(&mut self, scale: f32) {
         if !PLACEHOLDERS { return; }
-        let holes: Vec<_> = self.tabs.get(self.active).map(|t| t.embeds.placeholders().collect()).unwrap_or_default();
-        let p = pal();
-        for (rect, kind, retry) in holes {
-            self.canvas.push_clip(rect);
-            self.canvas.fill_rect(rect, p.panel_bg);
-            self.canvas.stroke_rect(rect, [scale.max(1.0); 4], [p.field_border; 4], [0; 4], 0.0);
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some(frame) = tab.frame.as_ref() else { return };
+        let (fonts, bold, regular) = (&self.engine.fonts, self.ui_font_bold, self.ui_font);
+        tab.embeds.paint_holes(frame, &mut self.canvas, |canvas, rect, kind, retry| {
+            let p = pal();
+            canvas.push_clip(rect);
+            canvas.fill_rect(rect, p.panel_bg);
+            canvas.stroke_rect(rect, [scale.max(1.0); 4], [p.field_border; 4], [0; 4], 0.0);
             let line = 22.0 * scale;
             let top = rect.y + (rect.h - if retry { 2.0 * line } else { line }) / 2.0;
             let title = Rect::new(rect.x, top, rect.w, line);
-            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 14.0 * scale, kind.title(), title, p.text);
+            draw_centered(canvas, fonts, bold, 14.0 * scale, kind.title(), title, p.text);
             if retry {
                 let hint = Rect::new(rect.x, top + line, rect.w, line);
-                draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 12.0 * scale, "Tap to retry", hint, p.text_muted);
+                draw_centered(canvas, fonts, regular, 12.0 * scale, "Tap to retry", hint, p.text_muted);
             }
-            self.canvas.pop_clip();
-        }
+            canvas.pop_clip();
+        });
     }
 
     /// A place came free, perhaps by closing another tab: the first refused

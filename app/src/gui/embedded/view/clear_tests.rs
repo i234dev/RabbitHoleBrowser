@@ -343,3 +343,37 @@ fn a_page_that_scrolls_under_a_dialog_is_painted_only_beside_it() {
     let areas = areas.into_inner();
     assert!(areas[..2] == [6300.0; 2] && areas[2] == areas[3] && areas[2] <= 6300.0 - 48.0 * 32.0, "{areas:?}");
 }
+
+/// The box for a frame that did not start takes the pixels of the frame, not
+/// those of a bar that the page keeps above it, nor its taps.
+#[test]
+fn a_placeholder_stays_under_the_fixed_bar_of_the_page() {
+    use super::super::placeholder::{Kind, Stopped};
+    let bar = Rect::new(0.0, 20.0, W as f32, 16.0);
+    let root = frame(W, H, |x, y| if inside(x, y) { remote_frame_color(1) } else { page_pixel(x, y) },
+        vec![boxed(W, VIEW, LayerMotion::Fixed, vec![(bar, Color::rgb(0, 0, 255))])]);
+    let mut tree = Tree::default();
+    node(&mut tree, ROOT, BOX, RemoteAnchor::Document, child());
+    tree.nodes[0].document = None;
+    tree.nodes[0].stopped = Some(Stopped::new(Kind::ProcessLimit, Some(&Request::get(Url::parse_absolute("https://child.test/").unwrap()))));
+    for scroll in [0, 17, 29] {
+        let mut dst = window(&mut tree, &root, scroll as f32);
+        let area = Rect::new(0.0, TOP as f32, W as f32, VIEW as f32);
+        tree.collect_holes(&root, area, 1.0);
+        assert_eq!(tree.placeholders().count(), 1);
+        tree.paint_holes(&root, &mut dst, |canvas, rect, _, _| canvas.fill_rect(rect, Color::rgb(250, 250, 0)));
+        let in_bar = |y: u32| (20..36).contains(&y);
+        check(&dst, |x, y| match () {
+            _ if in_bar(y) => 0x0000ff,
+            _ if inside(x, y + scroll) => 0xfafa00,
+            _ => page_pixel(x, y + scroll),
+        }, &format!("scroll {scroll}"));
+        let mut boxes = 0;
+        for y in 0..VIEW {
+            let hit = tree.display.hole_at(BOX.0 as f32 + 2.5, y as f32 + 0.5, (0.0, scroll as f32)).is_some();
+            assert_eq!(hit, inside(BOX.0, y + scroll) && !in_bar(y), "scroll {scroll}, line {y}");
+            boxes += u32::from(hit);
+        }
+        assert!(boxes > 0, "scroll {scroll}");
+    }
+}
