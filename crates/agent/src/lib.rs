@@ -19,8 +19,10 @@ pub mod shot;
 pub mod snapshot;
 pub mod summary;
 pub mod table;
+pub mod tool_set;
 pub mod tools;
 pub mod wait;
 
 pub use browser::{Agent, Config, Out};
-pub use tools::{call, definitions, parse_line, TOOLS};
+pub use tool_set::ToolSet;
+pub use tools::{call, definitions, definitions_of, parse_line, TOOLS};

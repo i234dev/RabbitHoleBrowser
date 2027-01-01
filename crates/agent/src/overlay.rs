@@ -19,11 +19,11 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn note(&self) -> String {
+    pub fn note(&self, tools: crate::ToolSet) -> String {
         if self.covers >= 0.3 {
             format!("covers the page ({}% of the viewport)", (self.covers * 100.0).round())
         } else if self.cookie {
-            "cookie banner (dismiss: click ref=\"cookies\" rejects)".to_string()
+            format!("cookie banner{}", tools.hint("click", " (dismiss: click ref=\"cookies\" rejects)"))
         } else {
             format!("overlay over {}% of the viewport", (self.covers * 100.0).round())
         }

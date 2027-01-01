@@ -18,6 +18,7 @@ use crate::ax::{clip_text, esc, Kind, UNSEEN};
 use crate::browser::{fence, Agent, Out};
 use crate::refs::Ref;
 use crate::table::Slot;
+use crate::tool_set::ToolSet;
 
 /// Default snapshot budget (tokens).
 pub const SNAPSHOT_TOKENS: usize = 2500;
@@ -34,6 +35,11 @@ pub const TOOLS: &[&str] = &["open", "snapshot", "read", "find", "click", "type"
 
 /// JSON schemas of the tools (MCP `tools/list`).
 pub fn definitions() -> Vec<Value> {
+    definitions_of(ToolSet::default())
+}
+
+/// The schemas of some of them, in the same order.
+pub fn definitions_of(tools: ToolSet) -> Vec<Value> {
     let r = json!({ "type": "string", "description": "@eN or @fN" });
     let selector = json!({ "type": "string", "description": "Unique CSS, instead of ref" });
     let dialog = json!({ "type": "string", "description": "accept|dismiss|text" });
@@ -41,7 +47,7 @@ pub fn definitions() -> Vec<Value> {
     // validates it, so the schema stays short in every tool that takes it.
     let until = json!({ "type": ["string", "object"] });
     let timeout = json!({ "type": "integer", "minimum": 0, "maximum": 30000 });
-    vec![
+    let mut all = vec![
         json!({ "name": "open", "description": "Load URL/history; default summary. find returns passages; summary=true adds overview; snapshot/full returns tree.",
             "inputSchema": { "type": "object", "properties": {
                 "url": { "type": "string", "description": "URL|back|forward|reload" },
@@ -72,7 +78,7 @@ pub fn definitions() -> Vec<Value> {
                 "ref": r.clone(), "max_tokens": { "type": "integer", "description": "Default 4000" }, "offset": { "type": "integer", "description": "Character offset to continue from" },
                 "links": { "type": "boolean", "default": true }, "cites": { "type": "boolean", "default": false }
             } } }),
-        json!({ "name": "find", "description": "Find any text terms with context; cheaper than read for facts. Also role/name or CSS selector; returns refs and absent terms.",
+        json!({ "name": "find", "description": format!("Find any text terms with context{}. Also role/name or CSS selector; returns refs and absent terms.", tools.hint("read", "; cheaper than read for facts")),
             "inputSchema": { "type": "object", "properties": {
                 "text": { "type": ["string", "array"], "items": { "type": "string" } }, "role": { "type": "string" }, "name": { "type": "string" }, "selector": { "type": "string" }, "limit": { "type": "integer" },
                 "window": { "type": "integer", "minimum": 0, "maximum": 4096, "description": "Passage chars: default 240, cap 3x; 0: first 120" },
@@ -121,7 +127,9 @@ pub fn definitions() -> Vec<Value> {
                 }, "required": ["tool"], "additionalProperties": false } },
                 "full": { "type": "boolean" }
             }, "required": ["steps"], "additionalProperties": false } }),
-    ]
+    ];
+    all.retain(|tool| tool["name"].as_str().is_some_and(|name| tools.has(name)));
+    all
 }
 
 fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -276,8 +284,9 @@ fn action_wait(name: &str, a: &Value, default: Duration) -> Result<Option<Action
 /// call: then nothing new was seen, which "satisfied" would hide.
 fn wait_status(agent: &mut Agent, observation: &crate::wait::Observation, absent: bool, there: bool) -> String {
     let status = if there {
-        let hint = if std::mem::replace(&mut agent.waited, true) { "" } else { "; name a text that is still missing, or use gone=true to wait until this one goes" };
-        format!("Already on the page, nothing waited for{hint}.")
+        let hint = if std::mem::replace(&mut agent.waited, true) { "" } else { "; name a text that is still missing" };
+        let gone = if hint.is_empty() { "" } else { agent.cfg.tools.hint("find", ", or use gone=true to wait until this one goes") };
+        format!("Already on the page, nothing waited for{hint}{gone}.")
     } else if observation.matched {
         // A wait that took a while is worth knowing; "after 0 ms" is not.
         let ms = observation.elapsed.as_millis();
@@ -322,7 +331,19 @@ fn dispatch_with_wait(agent: &mut Agent, name: &str, a: &Value, explicit: Option
 }
 
 /// Run a tool. Errors are user-facing messages.
+///
+/// The only way to one, for the MCP server, the CLI and the steps of a batch:
+/// what `Config::tools` leaves out is refused here.
 pub fn call(agent: &mut Agent, name: &str, args: &Value) -> Result<Out, String> {
+    let tools = agent.cfg.tools;
+    tools.check(name)?;
+    match run(agent, name, args) {
+        Ok(out) => Ok(Out { text: tools.reword(out.text), ..out }),
+        Err(error) => Err(tools.reword(error)),
+    }
+}
+
+fn run(agent: &mut Agent, name: &str, args: &Value) -> Result<Out, String> {
     let args = if args.is_null() { json!({}) } else { args.clone() };
     agent.touched.clear();
     agent.brief = name == "scroll" && b(&args, "brief").unwrap_or(false);
@@ -397,7 +418,8 @@ fn dispatch(agent: &mut Agent, name: &str, a: &Value) -> Result<Out, String> {
             agent.ensure_loaded(ti)?;
             let r = action_ref(agent, ti, a)?.ok_or("click needs ref or selector")?;
             if truncated_list(agent, ti, &r).is_some() {
-                return Err(format!("{r} is a truncated list, not a control; use snapshot ref={r} to see its remaining items"));
+                let how = if agent.cfg.tools.has("snapshot") { format!("; use snapshot ref={r} to see its remaining items") } else { String::new() };
+                return Err(format!("{r} is a truncated list, not a control{how}"));
             }
             Ok(Out::text(agent.click_with_options(ti, &r, b(a, "hover").unwrap_or(false), b(a, "force").unwrap_or(false), b(a, "double").unwrap_or(false))?))
         }
@@ -416,7 +438,7 @@ fn dispatch(agent: &mut Agent, name: &str, a: &Value) -> Result<Out, String> {
         }
         "tabs" => tabs(agent, a),
         "debug" => debug(agent, a),
-        other => Err(format!("unknown tool: {other} (tools: {})", TOOLS.join(", "))),
+        other => Err(format!("unknown tool: {other} (tools: {})", agent.cfg.tools.names().join(", "))),
     }
 }
 
@@ -443,6 +465,7 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         let tool = step.get("tool").and_then(Value::as_str).ok_or_else(|| error("tool needs a string"))?;
         if tool == "batch" { return Err(error("nested batch is not allowed")); }
         if !TOOLS.contains(&tool) { return Err(error("unknown tool")); }
+        agent.cfg.tools.check(tool).map_err(|refused| error(&refused))?;
         let args = match step.get("args") {
             Some(value) if value.is_object() => value.clone(),
             Some(_) => return Err(error("args needs an object")),
@@ -510,11 +533,14 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
 /// Selector extensions of other automation tools, which are not CSS.
 const NOT_CSS: &[&str] = &[":has-text(", ":text(", ":text-is(", ":text-matches(", ":contains(", ":nth-match(", ":visible", ">>"];
 
+/// Advice of an error that several tools give.
+pub(crate) const SEARCH_BY_WORDS: &str = " Search by words with find text=\"…\" (role=… or name=… narrow it), then use the ref it gives.";
+
 fn parse_selector(selector: &str) -> Result<Vec<rabbithole_engine::css::Selector>, String> {
     // Before parsing: a list with one bad selector may still parse.
     let quoted = selector.split(['"', '\'']).step_by(2).collect::<Vec<_>>().join("\"\"");
     if let Some(what) = NOT_CSS.iter().find(|what| quoted.contains(**what)) {
-        return Err(format!("{}{} is not CSS. Search by words with find text=\"…\" (role=… or name=… narrow it), then use the ref it gives.", what.trim_end_matches('('), if what.ends_with('(') { "()" } else { "" }));
+        return Err(format!("{}{} is not CSS.{SEARCH_BY_WORDS}", what.trim_end_matches('('), if what.ends_with('(') { "()" } else { "" }));
     }
     let tokens = Tokenizer::tokenize(selector);
     SelectorParser::new(&tokens).parse_list().filter(|list| !list.is_empty()).ok_or_else(|| format!("invalid selector: {selector}"))
@@ -551,7 +577,7 @@ fn action_ref(agent: &mut Agent, ti: usize, a: &Value) -> Result<Option<String>,
     let Some(value) = a.get("selector") else { return Ok(None) };
     let selector = value.as_str().map(str::trim).filter(|selector| !selector.is_empty()).ok_or("selector needs a nonempty string")?;
     let nodes = selector_nodes(agent, ti, selector)?;
-    if nodes.len() != 1 { return Err(format!("selector matched {} elements; expected exactly one; use find to inspect refs", nodes.len())); }
+    if nodes.len() != 1 { return Err(format!("selector matched {} elements; expected exactly one{}", nodes.len(), agent.cfg.tools.hint("find", "; use find to inspect refs"))); }
     let (frame, node) = nodes[0];
     let page = &agent.tabs[ti].frames[frame];
     let is_form = page.doc.is_element(node, "form");
@@ -1035,6 +1061,7 @@ fn match_container(page: &rabbithole_engine::Page, node: NodeId, own_len: usize,
 }
 
 fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Option<&[String]>, role: Option<&str>, name: Option<&str>, limit: usize, context: usize) -> String {
+    let tools = agent.cfg.tools;
     let tab = &mut agent.tabs[ti];
     let order = search_order(tab);
     let role = role.map(str::to_lowercase);
@@ -1202,7 +1229,7 @@ fn find_elements(agent: &mut Agent, ti: usize, root: &crate::ax::Ax, terms: Opti
         }
     }
     if total > lines.len() { body.push_str(&format!("\n({} more matches; raise limit)", total - lines.len())); }
-    if omitted_links > 0 { body.push_str(&format!("\n({omitted_links} redundant links omitted; use role=link to include)")); }
+    if omitted_links > 0 { body.push_str(&format!("\n({omitted_links} redundant links omitted{})", tools.hint("find", "; use role=link to include"))); }
     body
 }
 
@@ -1361,6 +1388,7 @@ struct FillOperation {
 }
 
 fn fill_forms(agent: &mut Agent, ti: usize) -> (Vec<(String, usize, NodeId)>, String) {
+    let tools = agent.cfg.tools;
     let tab = &mut agent.tabs[ti];
     let mut forms = Vec::new();
     let mut lines = Vec::new();
@@ -1372,7 +1400,7 @@ fn fill_forms(agent: &mut Agent, ti: usize) -> (Vec<(String, usize, NodeId)>, St
         }
     }
     let listing = if lines.is_empty() {
-        "No forms on this page (controls outside forms are in the snapshot).".to_string()
+        format!("No forms on this page{}.", tools.hint("snapshot", " (controls outside forms are in the snapshot)"))
     } else {
         fence(&lines.join("\n"))
     };
@@ -2054,7 +2082,7 @@ fn advance_background(agent: &mut Agent) {
             // own watchdog budget (a 10 ms cap would abort its work).
             let (_,mut out)=agent.engine.observe_page_tasks(page,deadline);
             if let Some(nav)=&out.navigation {
-                events.push(format!("Background script requested navigation to {}; follow with debug follow=true.",nav.request.url));
+                events.push(format!("Background script requested navigation to {}{}.",nav.request.url,agent.cfg.tools.hint("debug","; follow with debug follow=true")));
             }
             page.script.pending_navigation=out.navigation.take();
             page.script.new_windows.append(&mut out.new_windows);

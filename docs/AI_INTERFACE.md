@@ -2,7 +2,7 @@
 
 RabbitHole can be driven by LLM agents over **MCP** (`rabbithole mcp`, JSON-RPC
 2.0 on stdio) or from a shell (`rabbithole agent`). Both use the same thirteen
-tools, implemented in `crates/agent`. This document is the specification of
+tools, implemented in `crates/agent`; `--tools` [offers only some of them](#choosing-the-tools). This document is the specification of
 that interface: the tools, the snapshot grammar, the auto-wait and diff
 semantics, the error messages, and the safety rules.
 
@@ -49,6 +49,47 @@ The tool-budget test checks the compact `tools/list` result object,
 under 200 UTF-8 bytes. This is a catalogue-size gate, separate from model tokens,
 page output and the surrounding JSON-RPC envelope.
 
+### Choosing the tools
+
+The model pays for the tool list in every session. `--tools` offers only the
+tools it names:
+
+```sh
+rabbithole mcp --tools open,find,read,snapshot,click
+```
+
+These five are enough to look things up, and make `tools/list` about 3,500 characters
+long instead of about 7,100. The value is a comma-separated list of names of the table
+above; they are listed in the order of the table, whatever order is given. The
+server does not start, and says which names are valid, if a name is unknown or
+repeated, if the list is empty, if it has neither `open` nor `tabs` (no page
+could be loaded), or if the option is given twice. Without the option all the
+tools are offered. `rabbithole agent` takes it too.
+
+* A tool left out cannot be called. A direct call answers `tool not enabled:
+  debug (enabled: open, read)`, and a `batch` with such a step is refused before
+  its first step runs. The list is fixed for the life of the process.
+* Replies and the MCP `instructions` do not advise a tool that was left out.
+  Without `tabs`, the event of a new tab gives its whole address, so that `open`
+  can load it.
+
+It limits which tools the model can call, not what the remaining ones can do:
+
+* Page scripts still run (`--no-js` turns them off; but the model can turn them
+  on again with `open javascript=true`). Without `debug` the model cannot run a
+  script in a page it has opened, but `open` accepts `data:` addresses, whose
+  page can hold a script written by the model. That page has an origin of its
+  own and cannot read other sites' pages or cookies.
+* `click` can press any button, also one that submits a form, buys or deletes.
+  `type` and `fill` submit forms with `submit=true`, `type key=Enter` presses
+  the focused control, and `scroll load_more=true` clicks a "load more" button.
+* `open` covers part of other tools: it searches (`find=`), returns the full
+  tree (`snapshot=true`), and opens tabs and contexts (`new_tab`, `context`).
+  Any address can also carry data out in its URL. To limit the sites, use
+  `--allow`.
+* Without `tabs` the model cannot save downloads or sessions to disk. The
+  profile still keeps cookies and storage unless `--ephemeral` is given.
+
 ### CLI
 
 `rabbithole agent` exposes the same tools:
@@ -71,7 +112,7 @@ possible) or `<tool> {json arguments}`. Positional arguments: `open URL`,
 `click REF`, `type REF TEXT`, `fill REF`, `find TEXT`, `scroll DIRECTION|REF`,
 `network ID`, `tabs ACTION ID`, `debug JS…`, `snapshot REF`, `read REF`.
 
-Options shared with `rabbithole mcp`: `--bot`, `--no-robots`,
+Options shared with `rabbithole mcp`: `--tools` ([above](#choosing-the-tools)), `--bot`, `--no-robots`,
 `--ephemeral` (in-memory profile; the default profile is `<profile>/agent`),
 `--profile DIR`, `--allow d1,d2` (domain allowlist; a value without any domain
 is an error), `--allow-local`, `--allow-file`, `--live`, `--timeout MS`,
@@ -662,6 +703,8 @@ written to disk unless `tabs action=download` asks for it.
   clicks it; if there is none it fails and asks the agent to choose. It never
   accepts.
 * **Downloads** are reported, not saved.
+* **Fewer tools.** `--tools` refuses every tool it does not name. See
+  [what that does and does not limit](#choosing-the-tools).
 
 ### Network and file access
 

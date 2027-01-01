@@ -12,6 +12,7 @@ use rabbithole_engine::Page;
 use crate::ax::{clip_text, esc, Ax, Kind};
 use crate::overlay::Overlay;
 use crate::refs::RefMap;
+use crate::tool_set::ToolSet;
 
 /// Text that a `read` without arguments may not return whole (characters).
 const LONG_TEXT: usize = 12_000;
@@ -76,8 +77,13 @@ impl Counts {
 
 /// Render the summary lines (without the `[page]` header).
 pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -> Vec<String> {
+    render_for(ToolSet::default(), page, root, refs, overlays)
+}
+
+/// The same, advising only the tools on offer.
+pub(crate) fn render_for(tools: ToolSet, page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -> Vec<String> {
     let mut out = Vec::new();
-    let notes: HashMap<NodeId, String> = overlays.iter().map(|o| (o.node, o.note())).collect();
+    let notes: HashMap<NodeId, String> = overlays.iter().map(|o| (o.node, o.note(tools))).collect();
 
     // Overlays and dialogs first: they block everything else.
     let mut dialogs = Vec::new();
@@ -208,7 +214,8 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
         } else {
             "read shows it in parts".to_string()
         };
-        out.push(format!("text: {chars} chars in main ({how})"));
+        let how = if tools.has("read") { format!(" ({how})") } else { String::new() };
+        out.push(format!("text: {chars} chars in main{how}"));
     }
 
     // Forms, with their fields.
@@ -251,7 +258,7 @@ pub fn render(page: &Page, root: &Ax, refs: &mut RefMap, overlays: &[Overlay]) -
         out.push("forms:".into());
         out.extend(form_lines);
         if eligible > shown {
-            out.push(format!("  … +{} more forms (fill lists them all)", eligible - shown));
+            out.push(format!("  … +{} more forms{}", eligible - shown, tools.hint("fill", " (fill lists them all)")));
         }
         if preferences > 0 { out.push(format!("  … +{preferences} formularios sin campos de texto")); }
         if !loose.is_empty() {

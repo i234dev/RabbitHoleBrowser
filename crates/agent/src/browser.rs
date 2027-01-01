@@ -21,6 +21,7 @@ use crate::ax::{self, clip_text, esc, Ax, BuildOptions, BuildStats, FrameView, G
 use crate::overlay::{self, Overlay, Reach};
 use crate::refs::{Ref, RefMap};
 use crate::snapshot::{self, RenderCtx};
+use crate::tool_set::ToolSet;
 use crate::wait::{self, Settled};
 
 /// Startup configuration.
@@ -54,6 +55,8 @@ pub struct Config {
     /// `open` and navigating actions return the full snapshot instead of
     /// the short page summary (default false).
     pub full_snapshot_on_open: bool,
+    /// The tools on offer (default: all). The others are refused.
+    pub tools: ToolSet,
 }
 
 impl Default for Config {
@@ -71,6 +74,7 @@ impl Default for Config {
             test_public_addrs: Vec::new(),
             system_fonts: false,
             full_snapshot_on_open: false,
+            tools: ToolSet::default(),
         }
     }
 }
@@ -296,7 +300,7 @@ pub struct Agent {
     /// The controls the current action is for (frame, node).
     pub(crate) touched: Vec<(usize, NodeId)>,
     /// Suggest `network` for content that came from an API: once, and then
-    /// only to a client that uses it. One without the tool cannot say so.
+    /// only to a client that uses it. Never in a session without the tool.
     pub(crate) hint_network: bool,
     pub(crate) uses_network: bool,
     /// The reply will be cut to its first line (an earlier step of a batch).
@@ -325,6 +329,7 @@ impl Agent {
         engine.loader.fetcher.net = NetContext::restricted(policy.clone());
         let default = Context::new("default", cfg.profile_dir.clone());
         let fonts_loaded = cfg.system_fonts;
+        let hint_network = cfg.tools.has("network");
         let mut a = Agent {
             engine,
             cfg,
@@ -345,7 +350,7 @@ impl Agent {
             feed_known: false,
             brief: false,
             touched: Vec::new(),
-            hint_network: true,
+            hint_network,
             uses_network: false,
             one_line: false,
         };
@@ -401,9 +406,10 @@ impl Agent {
 
     /// Index of the active tab.
     pub fn tab_index(&self) -> Result<usize, String> {
-        let ti = self.active.ok_or("No page open: call open with a url first.")?;
+        let how = self.cfg.tools.hint("open", ": call open with a url first");
+        let ti = self.active.ok_or_else(|| format!("No page open{how}."))?;
         if self.tabs[ti].frames.is_empty() && self.tabs[ti].pending.is_none() {
-            return Err("No page open in this tab: call open with a url first.".into());
+            return Err(format!("No page open in this tab{how}."));
         }
         Ok(ti)
     }
@@ -526,13 +532,13 @@ impl Agent {
                     };
                     drop(stream);
                     let msg = format!(
-                        "Download #{} offered: \"{}\" ({}, {}) from {} — not saved. Save it with tabs action=download id={} path=FILE.",
+                        "Download #{} offered: \"{}\" ({}, {}) from {} — not saved.{}",
                         d.id,
                         esc(&d.name),
                         d.size.map(human_size).unwrap_or_else(|| "size unknown".into()),
                         d.content_type,
                         short_url(&d.url),
-                        d.id
+                        if self.cfg.tools.has("tabs") { format!(" Save it with tabs action=download id={} path=FILE.", d.id) } else { String::new() }
                     );
                     self.downloads.push(d);
                     self.tabs[ti].events.push(msg.clone());
@@ -648,7 +654,13 @@ impl Agent {
             self.tabs[ni].pending_request = Some(request.clone());
             self.tabs[ni].opener = Some(opener);
             let id = self.tabs[ni].id;
-            self.tabs[ti].events.push(format!("New tab t{id} opened: {} (switch with tabs action=switch id={id})", short_url(&u.to_string())));
+            let url = u.to_string();
+            self.tabs[ti].events.push(if self.cfg.tools.has("tabs") {
+                format!("New tab t{id} opened: {} (switch with tabs action=switch id={id})", short_url(&url))
+            } else {
+                // The only way to it is its address, so it is given whole.
+                format!("New tab t{id} opened: {}{}", clip_text(&url, 2000), self.cfg.tools.hint("open", " (open this url to see it)"))
+            });
         }
     }
 
@@ -682,12 +694,13 @@ impl Agent {
             refused = page.take_refused_local().or(refused.take());
         });
         self.keep_console(ti, lines, refused);
+        let how = self.cfg.tools.hint("debug", " (debug console=true)");
         let tab = &mut self.tabs[ti];
         let errors = tab.console.iter().filter(|(l, _)| l == "error").count();
         if errors > tab.console_reported_errors {
             let n = errors - tab.console_reported_errors;
             let last = tab.console.iter().rev().find(|(l, _)| l == "error").map(|(_, m)| clip_text(m, 120)).unwrap_or_default();
-            tab.events.push(format!("{n} new JS error(s), last: \"{}\" (debug console=true)", esc(&last)));
+            tab.events.push(format!("{n} new JS error(s), last: \"{}\"{how}", esc(&last)));
             tab.console_reported_errors = errors;
         }
     }
@@ -801,7 +814,7 @@ impl Agent {
         let (root, stats, overlays) = self.whole_tree(ti, include_hidden);
         let page = &self.tabs[ti].frames[0];
         let viewport = rabbithole_engine::gfx::Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
-        let notes: HashMap<NodeId, String> = overlays.iter().map(|o| (o.node, o.note())).collect();
+        let notes: HashMap<NodeId, String> = overlays.iter().map(|o| (o.node, o.note(self.cfg.tools))).collect();
         let focus_node = match focus {
             Some(r) => Some(resolve_in(&self.tabs[ti].refs, r, &self.tabs[ti].frames)?),
             None => None,
@@ -834,15 +847,17 @@ impl Agent {
         body.push('\n');
         body.push_str(&lines.join("\n"));
         let mut out = fence(&body);
+        let tools = self.cfg.tools;
         let mut notes = Vec::new();
         if clipped > 0 {
-            notes.push(format!("{clipped} text(s) shortened (…): read gives the main text whole."));
+            notes.push(format!("{clipped} text(s) shortened (…){}.", tools.hint("read", ": read gives the main text whole")));
         }
         if lines.is_empty() && focus.is_none() {
-            notes.push("The page shows no content: it may be rendered by scripts that failed or still load (debug console=true shows errors; read or network may still help).".to_string());
+            notes.push(no_content(tools));
         }
         if cut {
-            notes.push(format!("Snapshot cut at max_tokens={max_tokens}: expand a section with snapshot ref=@eN, or use read for the main text."));
+            let how = tools.hints(&[("snapshot", "expand a section with snapshot ref=@eN"), ("read", "use read for the main text")]).join(", or ");
+            notes.push(format!("Snapshot cut at max_tokens={max_tokens}{}{how}.", if how.is_empty() { "" } else { ": " }));
         }
         if !include_hidden && (stats.hidden_text_chars > 40 || stats.hidden_items > 0) {
             notes.push(format!(
@@ -852,7 +867,7 @@ impl Agent {
         }
         if let Some(o) = overlays.iter().find(|o| o.covers >= 0.3) {
             let r = self.tabs[ti].refs.lookup(0, o.node).map(|r| format!("@e{r}")).unwrap_or_default();
-            notes.push(format!("An overlay {r} covers the page: deal with it first{}.", if o.cookie { " (click ref=\"cookies\" rejects cookies)" } else { "" }));
+            notes.push(format!("An overlay {r} covers the page: deal with it first{}.", if o.cookie { tools.hint("click", " (click ref=\"cookies\" rejects cookies)") } else { "" }));
         }
         notes.extend(self.page_notes(ti));
         if !notes.is_empty() {
@@ -867,7 +882,14 @@ impl Agent {
     pub fn summary_text(&mut self, ti: usize) -> Result<String, String> {
         let (root, stats, overlays) = self.tree(ti, false);
         let mut text = self.page_overview_text(ti, &root, &overlays, true, None);
-        if stats.unseen > 0 { text.push_str(&format!("\n{} items are not visible yet (opacity:0): read, find and snapshot give them, marked.", stats.unseen)); }
+        if stats.unseen > 0 {
+            let how = match self.cfg.tools.hints(&[("read", "read"), ("find", "find"), ("snapshot", "snapshot")])[..] {
+                [] => String::new(),
+                [one] => format!(": {one} gives them, marked"),
+                [ref first @ .., last] => format!(": {} and {last} give them, marked", first.join(", ")),
+            };
+            text.push_str(&format!("\n{} items are not visible yet (opacity:0){how}.", stats.unseen));
+        }
         Ok(text)
     }
 
@@ -881,7 +903,7 @@ impl Agent {
         self.tabs[ti].header_given = None;
         let header = self.snapshot_line(ti);
         let tab = &mut self.tabs[ti];
-        let mut lines = crate::summary::render(&tab.frames[0], root, &mut tab.refs, overlays);
+        let mut lines = crate::summary::render_for(self.cfg.tools, &tab.frames[0], root, &mut tab.refs, overlays);
         if !summary {
             lines.retain(|line| line.starts_with("⚠ "));
         }
@@ -894,19 +916,22 @@ impl Agent {
             body.push_str(results);
         }
         let mut out = fence(&body);
+        let tools = self.cfg.tools;
         let mut notes = Vec::new();
         if empty {
-            notes.push("The page shows no content: it may be rendered by scripts that failed or still load (debug console=true shows errors; read or network may still help).".to_string());
+            notes.push(no_content(tools));
         }
         if let Some(o) = overlays.iter().find(|o| o.covers >= 0.3) {
             let r = self.tabs[ti].refs.lookup(0, o.node).map(|r| format!("@e{r}")).unwrap_or_default();
-            notes.push(format!("An overlay {r} covers the page: deal with it first{}.", if o.cookie { " (click ref=\"cookies\" rejects cookies)" } else { "" }));
+            notes.push(format!("An overlay {r} covers the page: deal with it first{}.", if o.cookie { tools.hint("click", " (click ref=\"cookies\" rejects cookies)") } else { "" }));
         }
         notes.extend(self.page_notes(ti));
         if summary {
             // The tool descriptions say it too: once per session is enough.
-            let advice = if self.one_line || std::mem::replace(&mut self.advised, true) { "" } else { ": find locates facts on it with context; read gives its text from the beginning, or the section of a heading ref; snapshot shows the full tree" };
-            notes.push(format!("Summary only{advice}."));
+            let advice = if self.one_line || std::mem::replace(&mut self.advised, true) { String::new() } else {
+                tools.hints(&[("find", "find locates facts on it with context"), ("read", "read gives its text from the beginning, or the section of a heading ref"), ("snapshot", "snapshot shows the full tree")]).join("; ")
+            };
+            notes.push(format!("Summary only{}{advice}.", if advice.is_empty() { "" } else { ": " }));
         }
         if !notes.is_empty() {
             out.push('\n');
@@ -946,7 +971,7 @@ impl Agent {
                     Some(f) => format!("@f{}", tab.refs.assign_form(0, f)),
                     None => format!("@e{}", tab.refs.assign(0, pw, "textbox", "password")),
                 };
-                notes.push(format!("Page requires login (form detected at {r}; fill ref={r} to see its fields)."));
+                notes.push(format!("Page requires login (form detected at {r}{}).", if self.cfg.tools.has("fill") { format!("; fill ref={r} to see its fields") } else { String::new() }));
             }
         }
         notes
@@ -1168,7 +1193,9 @@ impl Agent {
                 if let Some(r) = r {
                     m.push_str(&format!(", largest {}x{} at ({}, {}) in the viewport", r.w, r.h, r.x, r.y));
                 }
-                m.push_str(" (a style-only change; screenshot to see it).");
+                m.push_str(" (a style-only change");
+                m.push_str(self.cfg.tools.hint("screenshot", "; screenshot to see it"));
+                m.push_str(").");
                 lines.push(m);
             } else if same_document_navigation {
                 lines.push("No change in the page content.".into());
@@ -1185,7 +1212,7 @@ impl Agent {
             if self.brief { d.brief(); }
             d.cap(40);
             lines.push(fence(&d.lines.join("\n")));
-            if d.lines != all {
+            if d.lines != all && self.cfg.tools.has("snapshot") {
                 lines.push("snapshot ref=\"changes\" lists every change of this action.".into());
                 self.tabs[ti].changes = all.clone();
             }
@@ -1589,6 +1616,17 @@ fn resolve_in(refs: &RefMap, r: &str, frames: &crate::frame_set::FrameSet) -> Re
         return Err(format!("{parsed} ({desc}) no longer exists (page re-rendered)."));
     }
     Ok((frame, node))
+}
+
+/// Note on a page without content.
+fn no_content(tools: ToolSet) -> String {
+    let others = tools.hints(&[("read", "read"), ("network", "network")]).join(" or ");
+    let mut how = tools.hints(&[("debug", "debug console=true shows errors")]).join("");
+    if !others.is_empty() {
+        how.push_str(&format!("{}{others} may still help", if how.is_empty() { "" } else { "; " }));
+    }
+    let how = if how.is_empty() { how } else { format!(" ({how})") };
+    format!("The page shows no content: it may be rendered by scripts that failed or still load{how}.")
 }
 
 /// Find the Ax node for (frame, node).

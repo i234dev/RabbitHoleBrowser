@@ -792,7 +792,7 @@ pub fn agent(args: &[String]) -> Result<(), String> {
             return false;
         }
         if line == "help" {
-            emit(&format!("tools: {}\nsyntax: <tool> [positional] [key=value ...] | <tool> {{json}}", rabbithole_agent::TOOLS.join(", ")));
+            emit(&format!("tools: {}\nsyntax: <tool> [positional] [key=value ...] | <tool> {{json}}", agent.cfg.tools.names().join(", ")));
             return true;
         }
         match rabbithole_agent::parse_line(line) {
@@ -841,7 +841,7 @@ pub fn agent(args: &[String]) -> Result<(), String> {
     use std::io::{BufRead, IsTerminal};
     let tty = std::io::stdin().is_terminal();
     if tty {
-        eprintln!("rabbithole agent — tools: {} (help, quit)", rabbithole_agent::TOOLS.join(", "));
+        eprintln!("rabbithole agent — tools: {} (help, quit)", agent.cfg.tools.names().join(", "));
     }
     let stdin = std::io::stdin();
     loop {

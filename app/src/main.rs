@@ -67,6 +67,8 @@ AGENT / MCP OPTIONS:
     --allow <D1,D2>       Only load these domains (and their subdomains)
     --allow-local         Also reach localhost and private network addresses (blocked by default)
     --allow-file          Allow file: URLs (blocked by default; web pages can never read them)
+    --tools <T1,T2>       Offer only these tools, e.g. open,find,read,snapshot,click (default: all);
+                          the others are not listed and cannot be called
     --live                Serve a live view of the agent's tab on a local HTTP port
     --timeout <MS>        Cap of the auto-wait after loads and actions (default 5000)
 

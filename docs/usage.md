@@ -89,6 +89,9 @@ Claude Code:
 claude mcp add rabbithole -- /path/to/rabbithole mcp
 ```
 
+`--tools open,find,read,snapshot,click` after `mcp` offers only those tools, for
+a shorter tool list; see [Choosing the tools](AI_INTERFACE.md#choosing-the-tools).
+
 Claude Desktop (or any MCP client), in its `mcpServers` configuration:
 
 ```json
