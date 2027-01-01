@@ -33,6 +33,16 @@ mod windows {
         Ok(())
     }
 
+    /// Say in a message box why the program does not start. The rule above is
+    /// not in force, so the system shows the box (a service notification) and
+    /// this process loads no library to draw it.
+    pub fn show_start_failure(text: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_SERVICE_NOTIFICATION};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        // SAFETY: terminated texts, and no owner window.
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("RabbitHole").as_ptr(), MB_ICONERROR | MB_SERVICE_NOTIFICATION) };
+    }
+
     fn directory(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
         let mut path = vec![0u16; 32768];
         // SAFETY: writable buffer of the stated length.

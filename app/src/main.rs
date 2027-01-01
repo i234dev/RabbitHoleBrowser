@@ -96,7 +96,11 @@ fn main() -> ExitCode {
     // First: every role of this program loads libraries after this.
     #[cfg(windows)]
     if let Err(e) = system_paths::load_libraries_from_the_system_only() {
-        eprintln!("rabbithole: cannot restrict the library search to the system directory: {e}");
+        let text = format!("RabbitHole cannot start: Windows did not accept the rule that loads libraries from the system directory only ({e}).");
+        eprintln!("rabbithole: {text}");
+        if opens_window(std::env::args().skip(1).find(|a| !a.starts_with("--jit")).as_deref()) {
+            system_paths::show_start_failure(&text);
+        }
         return ExitCode::FAILURE;
     }
     if let Some(mb) = std::env::var("RH_ALLOC_TRAP_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -200,6 +204,17 @@ fn run_window(rest: &[String], private: bool) -> Result<(), String> {
     gui::run(urls, gui::GuiOptions { private, new_window: true, from_page })
 }
 
+/// Does a command line with this first argument open a window ([`run`])? The
+/// others are tools, whose messages go to stderr alone.
+#[cfg(any(windows, test))]
+fn opens_window(first: Option<&str>) -> bool {
+    const TOOLS: &[&str] = &["help", "version", "screenshot", "diff", "text", "reader", "links", "dump", "cookies", "js", "click", "consent", "mcp", "agent", "ui-bench", "ui-session"];
+    match first {
+        None | Some("--private" | "--incognito" | "--new-window") => true,
+        Some(first) => !first.starts_with('-') && !TOOLS.contains(&first),
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let first = args.first().map(String::as_str);
     match first {
@@ -230,5 +245,20 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("ui-session") => gui::session::run(&args[1..]),
         Some(url) if url.starts_with('-') => Err(format!("unknown option `{url}` (try --help)")),
         Some(_) => gui::run(args.to_vec(), gui::GuiOptions::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opens_window;
+
+    #[test]
+    fn only_command_lines_that_open_a_window_may_show_a_message() {
+        for first in [None, Some("--private"), Some("--incognito"), Some("--new-window"), Some("https://example.com/"), Some("page.html")] {
+            assert!(opens_window(first), "{first:?}");
+        }
+        for first in ["--renderer", "--version", "-h", "mcp", "agent", "js", "screenshot", "ui-session"] {
+            assert!(!opens_window(Some(first)), "{first}");
+        }
     }
 }
