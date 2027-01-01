@@ -122,6 +122,54 @@ fn a_popup_gives_its_whole_address_when_there_is_no_tabs_tool() {
     assert!(ours(&reply).contains(&format!("https://popup.test/{} (open this url to see it)", "a".repeat(150))), "{reply}");
 }
 
+/// What a reply says itself about each of four rare cases: a download, a list
+/// cut by the snapshot, content that came from an API, and a script that asks
+/// to navigate between two calls.
+fn rare_replies(tools: &str) -> [String; 4] {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("rh-tool-selection-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let items: String = (0..60).map(|i| format!("<li><a href='/{i}'>Item number {i}</a></li>")).collect();
+    std::fs::write(dir.join("index.html"), format!("<main><a id=file href=/file.bin>File</a><button id=more onclick=\"fetch('/posts.json').then(r=>r.json()).then(d=>d.forEach(t=>{{let p=document.createElement('p');p.textContent=t;document.querySelector('main').append(p)}}))\">More</button><ul>{items}</ul></main>")).unwrap();
+    std::fs::write(dir.join("posts.json"), r#"["Rabbits in the snow", "Carrots of the season", "Very deep burrows"]"#).unwrap();
+    std::fs::write(dir.join("file.bin"), [0u8; 100]).unwrap();
+    // Later than the wait after loading looks ahead.
+    std::fs::write(dir.join("later.html"), "<title>Later</title><p>Text</p><script>setTimeout(()=>{location.href='/index.html'},1500)</script>").unwrap();
+    let base = rabbithole_engine::reftest::serve_dir(dir.clone()).unwrap();
+    let mut agent = Agent::new(Config { settle_cap: Duration::from_secs(3), allow_local: true, tools: ToolSet::parse(tools).unwrap(), ..Config::default() });
+    let url = format!("{base}index.html");
+    text(&mut agent, "open", json!({ "url": url }));
+    let api = text(&mut agent, "click", json!({ "selector": "#more" }));
+    assert!(api.contains("Very deep burrows"), "{api}");
+    let download = text(&mut agent, "click", json!({ "selector": "#file" }));
+    let snapshot = text(&mut agent, "open", json!({ "url": url, "max_tokens": 200 }));
+    let list = snapshot.split("expand ").nth(1).unwrap_or_else(|| panic!("no cut list: {snapshot}"));
+    let list: String = list.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '@').collect();
+    let cut = text(&mut agent, "click", json!({ "ref": list }));
+    text(&mut agent, "open", json!({ "url": format!("{base}later.html") }));
+    std::thread::sleep(Duration::from_millis(1700));
+    let background = text(&mut agent, "click", json!({ "selector": "#none" }));
+    let _ = std::fs::remove_dir_all(&dir);
+    [download, cut, api, background].map(|reply| ours(&reply))
+}
+
+#[test]
+fn rare_replies_advise_only_the_tools_on_offer() {
+    let [download, cut, api, background] = rare_replies(&TOOLS.join(","));
+    assert!(download.contains("not saved. Save it with tabs action=download id=1 path=FILE."), "{download}");
+    assert!(cut.contains("is a truncated list, not a control; use snapshot ref=@e"), "{cut}");
+    assert!(api.contains("API hint: ") && api.contains("with network id="), "{api}");
+    assert!(background.contains("Background script requested navigation to ") && background.contains("/index.html; follow with debug follow=true."), "{background}");
+
+    let [download, cut, api, background] = rare_replies("open,find,read,click");
+    assert!(download.contains("Download #1 offered: ") && download.trim_end().ends_with("— not saved."), "{download}");
+    assert!(cut.ends_with("is a truncated list, not a control"), "{cut}");
+    assert!(!api.contains("API hint") && !api.contains("network"), "{api}");
+    assert!(background.contains("Background script requested navigation to ") && background.contains("/index.html.") && !background.contains("debug"), "{background}");
+    // The usual five keep the advice they can follow.
+    assert!(rare_replies(READING)[1].contains("use snapshot ref=@e"));
+}
+
 #[test]
 fn a_tool_left_out_cannot_be_called_directly_or_in_a_batch() {
     let url = page("<title>Before</title><p>Text</p>");
