@@ -778,6 +778,11 @@ fn event_lifetime_of_the_control_of_a_label() {
 /// An id that the host kept too long ends in an error that is logged, and the page goes on.
 #[test]
 fn event_lifetime_of_an_id_kept_too_long() {
+    // Not run in the mode that reports every use of a freed object: this test uses some on purpose.
+    if std::env::var("RH_GC_QUARANTINE").is_ok_and(|limit| limit != "0") {
+        eprintln!("left out: the numbers of freed objects are held back");
+        return;
+    }
     use crate::host::{node_data, node_of, wrap, HeldNode, NodeRef};
     type Use = fn(&mut crate::js::Realm, ObjectId);
     let uses: [(&str, Use); 7] = [
