@@ -210,12 +210,12 @@ pub(crate) fn cached_bridge_object(realm: &mut Realm, cache: &BridgeObjectCache,
         entry.lifetime.upgrade()?;
         (entry.object, entry.target, entry.marker)
     };
-    // A GC sweep can recycle the object slot before collecting its marker.
-    let actual = realm.heap.try_get(target)?.props.get(key)?.value.as_object()?;
+    // A GC sweep can empty or recycle the object slot before collecting its marker.
+    let actual = realm.heap.try_get_cached(target)?.props.get(key)?.value.as_object()?;
     if actual != marker {
         return None;
     }
-    if object != target && !matches!(&realm.heap.try_get(object)?.kind, rabbithole_js::ObjectKind::Proxy { target: t, .. } if *t == target) {
+    if object != target && !matches!(&realm.heap.try_get_cached(object)?.kind, rabbithole_js::ObjectKind::Proxy { target: t, .. } if *t == target) {
         return None;
     }
     realm.heap.upgrade_weak(object)
@@ -952,5 +952,40 @@ mod proxy_document_tests {
         end_collection(&mut env, &mut host);
         let document = host.realm().get_own_property(token, &slot).unwrap().value.as_object().expect("a document was handed over");
         assert!(host.realm().heap.try_get(document).is_some(), "the proxy names a document that is gone");
+    }
+
+    /// Between two steps of a sweep the object of an entry can be gone while its marker is not:
+    /// the cache says then that it has none.
+    #[test]
+    fn a_bridged_object_that_the_sweep_has_freed_is_not_found() {
+        use rabbithole_js::heap::GcBudget;
+        let (mut env, mut host) = setup("<body></body>");
+        let cache = BridgeObjectCache::default();
+        let tested: Result<(), String> = host.enter(&mut env, |realm| {
+            let key = PropertyKey::Symbol(state().borrow().frame_proxy_lifetime);
+            realm.heap.finish_cycle();
+            // The sweep goes up the table: the marker has to lie well above the object.
+            let mut made: Vec<_> = (0..5000).map(|_| realm.new_object()).collect();
+            made.sort_unstable();
+            let object = made[0];
+            cache_bridge_object(realm, &cache, key.clone(), 7, object, object);
+            let marker = cache.borrow()[&7].marker;
+            assert!(marker.0 > object.0 + 1000, "the marker does not lie above the object: nothing is tested");
+            assert!(cached_bridge_object(realm, &cache, &key, 7).is_some());
+            // A collection that finds everything but the object and its marker in use.
+            realm.heap.finish_cycle();
+            let roots: Vec<_> = (0..realm.heap.len() as u32).map(ObjectId).filter(|&o| o != object && o != marker && realm.heap.try_get_cached(o).is_some()).collect();
+            realm.heap.start_cycle(&roots);
+            assert!(realm.heap.mark_step(&mut GcBudget::unlimited()));
+            while realm.heap.try_get_cached(object).is_some() {
+                assert!(!realm.heap.sweep_step(&mut GcBudget::units(64)), "the sweep has ended: nothing is tested");
+            }
+            assert!(cache.borrow()[&7].lifetime.upgrade().is_some(), "the marker is gone too: nothing is tested");
+            assert!(cached_bridge_object(realm, &cache, &key, 7).is_none());
+            realm.heap.finish_cycle();
+            assert!(cache.borrow().is_empty(), "the entry stays without its marker");
+            Ok(())
+        });
+        tested.unwrap();
     }
 }
