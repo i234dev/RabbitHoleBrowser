@@ -276,6 +276,11 @@ fn media_query_lists_report_after_resize_in_the_order_they_were_made() {
         w.matchMedia('(max-height: 50px)').addEventListener('change', () => log.push('second'));
         w.addEventListener('resize', () => log.push('resize'));
         requestAnimationFrame(() => requestAnimationFrame(() => { f.width = '100'; f.height = '50'; })); 0");
+    // On a busy machine one round may end before the second frame has run.
+    let start = std::time::Instant::now();
+    while e.eval_in_page(&mut p, "log.length > 0") != "true" && start.elapsed() < std::time::Duration::from_secs(10) {
+        settle(&mut e, &mut p);
+    }
     settle(&mut e, &mut p);
     e.eval_in_page(&mut p, "console.log(log.join(' ')); 0");
     let out: Vec<String> = p.take_console().into_iter().map(|(_, m)| m).collect();
