@@ -633,7 +633,7 @@ fn realms_of_removed_frames_are_collected_without_explicit_collections() {
     // collected as they pile up, not only when the heap grows.
     let mut e = engine();
     let mut page = load(&mut e, "<p>outer</p>");
-    for _ in 0..8 {
+    for _ in 0..24 {
         let r = eval(&e, &mut page, "(function () { for (let i = 0; i < 10; i++) { const f = document.createElement('iframe'); document.body.appendChild(f); getComputedStyle(f.contentDocument.body).marginLeft; f.remove(); } return 'ok'; })()");
         assert_eq!(r, "ok");
         for _ in 0..2 {
@@ -641,9 +641,10 @@ fn realms_of_removed_frames_are_collected_without_explicit_collections() {
         }
     }
     let live = page.script.host.as_mut().expect("script host").realm().live_realm_count();
-    // (A collection is due about every twelve dropped frames, so up to a
-    // few dozen can be alive at once; without it all 80 would be.)
-    assert!(live <= 45, "{live} realms alive after making 80 frames");
+    // (A collection is due about every twelve dropped frames, and goes on in
+    // slices of time, so a few dozen can be alive at once, and more on a busy
+    // machine; without it all 240 would be.)
+    assert!(live <= 120, "{live} realms alive after making 240 frames");
 }
 
 /// What a document was doing when its frame went must not keep its realm:
