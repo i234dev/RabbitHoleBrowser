@@ -50,6 +50,8 @@ This version also includes security repairs.
 - Clouds of points are drawn without the graphics processor. One of 500,000 points
   takes about two seconds for each picture on a Galaxy S8 and about three on an A50,
   and the "Page not responding" notice can appear.
+- Speedometer 3.1 is about 1 % slower than in 0.2.87: 0.9 % on macOS, 1.2 % on Linux
+  and 0.5 % on Windows.
 
 ## 0.2.87
 
