@@ -360,10 +360,10 @@ pub struct CanvasStore {
     next: u32,
     /// The pixel bytes each realm holds in bitmaps and patterns.
     held: HashMap<u64, Rc<Cell<u64>>>,
-    /// The budget gives way, up to twice its size, for the running
-    /// operation: no collection was possible, so what is charged may be
-    /// garbage.
-    lenient: bool,
+    /// Bytes the budget gives way by for the running operation, at most as
+    /// many as it has: no collection was possible, or one under script kept
+    /// too much, so what is charged may be garbage.
+    leave: u64,
     /// How each realm's pixels grew since the last collection it saw.
     growth: HashMap<u64, Growth>,
     /// The most budgeted bytes a realm has held (for tests).
@@ -451,12 +451,13 @@ impl CanvasStore {
     /// (the one about to be replaced).
     pub(crate) fn room(&self, owner: u64, except: Option<u32>) -> u64 {
         let replaced = except.and_then(|id| self.surfaces.get(&id)).and_then(|s| s.charge.as_ref()).map_or(0, |c| c.bytes);
-        let limit = budget().saturating_mul(if self.lenient { 2 } else { 1 });
+        let limit = budget().saturating_add(self.leave);
         limit.saturating_sub(self.charged(owner).saturating_sub(replaced))
     }
 
-    pub(crate) fn set_lenient(&mut self, lenient: bool) {
-        self.lenient = lenient;
+    /// Let the budget be passed by so many bytes.
+    pub(crate) fn set_leave(&mut self, bytes: u64) {
+        self.leave = bytes;
     }
 
     /// Before `bytes` more for realm `owner`, `collections` having started
@@ -1921,7 +1922,7 @@ mod budget_tests {
         let owner = u64::MAX;
         store(|st| {
             let whole = st.room(owner, None);
-            st.set_lenient(true);
+            st.set_leave(budget());
             assert_eq!(st.room(owner, None), whole * 2);
         });
         let operation = || -> Result<(), ()> {
@@ -1930,6 +1931,32 @@ mod budget_tests {
         };
         assert!(operation().is_err());
         store(|st| assert_eq!(st.room(owner, None), budget()));
+    }
+
+    /// A collection under script may keep a canvas that only looks in use: the next one is had
+    /// all the same, and the pixels go with the cycle that follows.
+    #[test]
+    fn a_canvas_is_had_when_a_number_keeps_the_last_one() {
+        use crate::tests::{run, setup};
+        let (mut env, mut host) = setup("<body></body>");
+        // (Each takes the whole budget; pages that are not written take no memory.)
+        let make = "new OffscreenCanvas(16384, 16384).getContext('2d')";
+        run(&mut env, &mut host, &format!("var x = {make};"));
+        let id = host.realm().eval("x.canvas", "test.js").unwrap().as_object().unwrap();
+        let number = std::hint::black_box([id.0 as u64; 3]);
+        let drawn = format!("x = null; x = {make}; x.fillRect(0, 0, 1, 1); console.log(x.getImageData(0, 0, 1, 1).data[3]);");
+        assert_eq!(run(&mut env, &mut host, &drawn), ["255"]);
+        run(&mut env, &mut host, "x = null;");
+        if std::env::var_os("RH_GC_SCAN").is_some() {
+            // (The stack was not read: no cycle is owed for that.)
+            host.realm().gc();
+        }
+        while host.realm().exact_cycle_pending() {
+            host.gc_after_task();
+        }
+        reap();
+        assert_eq!(canvas_pixel_bytes(), 0);
+        std::hint::black_box(&number);
     }
 
     #[test]

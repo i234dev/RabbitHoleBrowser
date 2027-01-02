@@ -87,6 +87,18 @@ fn few(limit: usize) -> impl Drop {
     one
 }
 
+/// What `js` answers once it is `want`, or what it still answers after a second.
+/// (A clip that starts over has no picture for some 50 ms, twice a second with
+/// these short ones: one look can fall on that.)
+fn soon(e: &mut Engine, page: &mut Page, js: &str, want: impl Fn(&str) -> bool) -> String {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let got = eval(e, page, js);
+        if want(&got) || std::time::Instant::now() >= end { return got; }
+        settle(e, page, 30);
+    }
+}
+
 const HEARS: &str = "['error', 'emptied', 'abort', 'pause', 'waiting', 'stalled'].forEach(t => v.addEventListener(t, () => log.push(t + vs.indexOf(v))));";
 const EACH: &str = "seen(v, play);";
 const POST: f32 = 420.0;
@@ -114,7 +126,7 @@ fn every_video_of_a_long_list_plays_whenever_it_is_seen() {
                 let all = buttons(&mut e, &mut page);
                 assert!(!all.is_empty() && all.iter().all(|b| b.0 != "nothing" && b.1), "{what}, {src} at {at}: {all:?}");
                 settle(&mut e, &mut page, 700);
-                let on = eval(&e, &mut page, "vs.filter(v => { const r = v.getBoundingClientRect(), m = r.top + r.height / 2; return m > 0 && m < innerHeight; }).map(v => +(!v.paused && v.readyState >= 2 && v.getVideoPlaybackQuality().totalVideoFrames > 0)).join('')");
+                let on = soon(&mut e, &mut page, "vs.filter(v => { const r = v.getBoundingClientRect(), m = r.top + r.height / 2; return m > 0 && m < innerHeight; }).map(v => +(!v.paused && v.readyState >= 2 && v.getVideoPlaybackQuality().totalVideoFrames > 0)).join('')", |on| on.bytes().all(|b| b == b'1'));
                 assert!(on.bytes().all(|b| b == b'1'), "{what}, {src} at {at}: {on}");
                 assert!(live_decoders() <= 3, "{what}, {src} at {at}: {}", live_decoders());
             }
@@ -223,7 +235,8 @@ fn a_video_that_finds_no_decoder_waits_with_the_button() {
         assert!(shown, "{src}: tapped, and still there");
         set_all_in_use(false);
         settle(&mut e, &mut page, 4000);
-        assert_eq!(eval(&e, &mut page, "[vs[0].paused, vs[0].readyState, vs[0].currentTime > 0].join()"), "false,4,true", "{src}");
+        let plays = "false,4,true";
+        assert_eq!(soon(&mut e, &mut page, "[vs[0].paused, vs[0].readyState, vs[0].currentTime > 0].join()", |now| now == plays), plays, "{src}");
     }
 }
 

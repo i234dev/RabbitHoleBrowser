@@ -1522,6 +1522,10 @@ impl Worker {
             let ms = since.elapsed().clamp(RECLAIM_LOOK, RECLAIM_LOOK_MOST).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
+        if let Some(d) = rabbithole_js::alloc::pool_return_due() {
+            let ms = d.as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if let Some(at) = self.rest_due {
             let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0 + 1.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));

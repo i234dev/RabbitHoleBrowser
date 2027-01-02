@@ -267,9 +267,11 @@ fn executor_garbage_is_collected(drive: Drive) {
     eprintln!("worker heap clean after {ticks} ticks in {:?}: live {} slots {}", started.elapsed(), h["live_objects"], h["slots"]);
     assert!(clean, "the garbage of the executor was collected after the task ({ticks} ticks, {:?}): {h}", started.elapsed());
     // The table follows: one more cycle after the big one lets its empty tail go.
+    // (Not while the numbers of freed objects are held back, see `Heap::trim_slots`.)
+    let held_back = std::env::var("RH_GC_QUARANTINE").is_ok_and(|v| v != "0");
     let shrinking = Instant::now();
     let mut table_ticks = 0;
-    loop {
+    while !held_back {
         let _ = engine.tick(&mut page);
         if drive == Drive::WithIdleTime {
             engine.idle_gc(&mut page, Instant::now() + Duration::from_millis(4));
@@ -277,7 +279,8 @@ fn executor_garbage_is_collected(drive: Drive) {
         table_ticks += 1;
         let h = worker_heap(&engine, &mut page);
         let (live, slots) = (h["live_objects"].as_u64().unwrap(), h["slots"].as_u64().unwrap());
-        if slots <= live * 4 + 50_000 {
+        // (A table that is an eighth full or more is left as it is, see `Realm::gc_followup_pending`.)
+        if slots <= (live * 4 + 50_000).max(live * 8) {
             eprintln!("worker table near its live size after {table_ticks} more ticks in {:?}: live {live} slots {slots}", shrinking.elapsed());
             break;
         }
@@ -406,8 +409,10 @@ fn explicit_collection_reaches_the_workers() {
     let mut page = open(&mut engine, &origin, "/page");
     tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
     say(&mut engine, &mut page, false, "churn", &|t| t.contains("churned 800000 0"));
+    // (The cycle that follows one under script may have freed it already.)
+    let before = worker_heap(&engine, &mut page)["live_objects"].as_u64().unwrap();
     let freed = page.collect_garbage();
-    assert!(freed > 0, "the collection freed the worker's garbage");
+    assert!(freed > 0 || before < 100_000, "the collection freed the worker's garbage: {before} before");
     let h = worker_heap(&engine, &mut page);
     assert!(h["live_objects"].as_u64().unwrap() < 100_000, "the worker heap was collected: {h}");
     let freed_again = page.compact_garbage();

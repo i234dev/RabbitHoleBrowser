@@ -269,8 +269,10 @@ fn paced_compaction_enabled() -> bool {
 const GC_SLICE_BYTES: isize = 512 << 10;
 /// Idle time shorter than this is left alone.
 /// A cycle that frees at least this many objects, leaving at most an eighth of the table alive, is followed by one more.
-const GC_FOLLOWUP_MIN_FREED: usize = 200_000;
+const GC_FOLLOWUP_MIN_FREED: usize = 50_000;
 const GC_IDLE_MIN: std::time::Duration = std::time::Duration::from_micros(300);
+/// How long idle time has to bring the cycle that is owed before it runs between tasks.
+const GC_EXACT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// `RH_GC_STRESS=1`: a whole collection at every safe point.
 #[cfg(test)]
@@ -302,6 +304,13 @@ pub(crate) struct GcPacing {
     pub blocked_bytes: isize,
     /// Roots the stack added to the last cycle.
     pub stack_roots: usize,
+    /// Since when a cycle with exact roots is owed: the last one had roots
+    /// from the stack (see [`Realm::gc_after_task`]).
+    pub exact_owed: Option<std::time::Instant>,
+    /// It does not wait for idle time.
+    pub exact_soon: bool,
+    /// The cycle owed has started and goes on between tasks.
+    pub exact_running: bool,
     /// How many objects may be allocated between cycles, in percent of the
     /// objects the last cycle left alive (at least 50 000), `RH_GC_GROWTH`.
     pub growth: usize,
@@ -343,6 +352,9 @@ impl GcPacing {
             scan: true,
             blocked_bytes: 512 << 20,
             stack_roots: 0,
+            exact_owed: None,
+            exact_soon: false,
+            exact_running: false,
             cycle_start: std::time::Instant::now(),
             busy_work: std::time::Duration::ZERO,
             last_done: std::time::Instant::now(),
@@ -1732,12 +1744,73 @@ impl Realm {
         }
         let mut roots = self.gc_roots();
         self.gcx.stack_roots = 0;
-        if self.gcx.scan && self.something_runs() {
-            if let Some(top) = crate::conservative::stack_top() {
-                self.gcx.stack_roots = crate::conservative::stack_roots(&self.heap, top, &mut roots);
+        self.gcx.exact_running = false;
+        if !self.something_runs() {
+            self.gcx.exact_running = self.gcx.exact_owed.take().is_some();
+        } else {
+            if self.gcx.scan {
+                if let Some(top) = crate::conservative::stack_top() {
+                    self.gcx.stack_roots = crate::conservative::stack_roots(&self.heap, top, &mut roots);
+                }
+            }
+            // (Also in the test mode that leaves the stack out: the cycles come as in the others.)
+            if (self.gcx.stack_roots > 0 || !self.gcx.scan) && self.gcx.exact_owed.is_none() {
+                self.gcx.exact_owed = Some(std::time::Instant::now());
             }
         }
         roots
+    }
+
+    /// Whether the last cycle had roots from the native stack: it may have kept
+    /// objects that nothing uses.
+    #[cfg(test)]
+    pub(crate) fn stack_was_read(&self) -> bool {
+        self.gcx.stack_roots > 0
+    }
+
+    /// Whether a cycle with exact roots is owed or under way.
+    pub fn exact_cycle_pending(&self) -> bool {
+        self.gcx.exact_owed.is_some() || self.gcx.exact_running
+    }
+
+    /// The cycle owed starts when the running task ends.
+    pub fn hasten_exact_cycle(&mut self) {
+        self.gcx.exact_soon = self.gcx.exact_owed.is_some();
+    }
+
+    /// The cycle owed, to its end or until `deadline`; for a host that has
+    /// nothing to do and no idle slices to give. Returns whether more remains.
+    pub fn finish_owed_gc(&mut self, deadline: std::time::Instant) -> bool {
+        while self.exact_cycle_pending() && self.gc_idle_slices_work() && self.gc_block == 0 && !self.something_runs() {
+            if std::time::Instant::now() >= deadline {
+                return true;
+            }
+            self.gc_idle(deadline);
+        }
+        false
+    }
+
+    /// The host calls this after a task, with nothing running. A number on the
+    /// native stack that equals the number of an object keeps that object (and
+    /// all it refers to) in every cycle that starts while the number is there,
+    /// so one cycle with exact roots follows a cycle that read the stack. Idle
+    /// time has it first ([`Realm::gc_idle`]); a page that has none, or whose
+    /// idle slices do nothing, gets it here, a slice after each task.
+    pub fn gc_after_task(&mut self) {
+        if !self.exact_cycle_pending() || !self.gc_enabled || self.gc_block != 0 || self.gcx.no_gc || self.something_runs() {
+            return;
+        }
+        // (Once it has started it goes on.)
+        if !self.gcx.exact_soon && self.gc_idle_slices_work() && self.gcx.exact_owed.is_some_and(|since| since.elapsed() < GC_EXACT_WAIT) {
+            return;
+        }
+        if !self.gcx.incremental {
+            self.gc();
+            return;
+        }
+        let deadline = std::time::Instant::now() + self.gcx.slice;
+        // (The cycle that read the stack may still be under way.)
+        while self.exact_cycle_pending() && self.gc_slice(crate::heap::GcBudget::until(deadline), false) && std::time::Instant::now() < deadline {}
     }
 
     /// A script or a native is running: native code may hold values.
@@ -1896,6 +1969,19 @@ impl Realm {
         true
     }
 
+    /// The host data of every object that [`Realm::collect_in_native`], just
+    /// called with the same `held`, kept only for a number on the native stack.
+    /// (No cycle runs, and nothing is freed.)
+    pub fn for_each_kept_by_stack(&mut self, held: &[Value], f: &mut dyn FnMut(&dyn Any)) {
+        if self.gcx.stack_roots == 0 || self.heap.phase() != crate::heap::GcPhase::Idle {
+            return;
+        }
+        let mut roots = self.gc_roots();
+        roots.extend(held.iter().filter_map(|v| v.as_object()));
+        self.prepare_weak_realms(&mut roots);
+        self.heap.visit_unreached(&roots, f);
+    }
+
     /// How much more scripts may allocate until the next cycle, by what the
     /// one that ends now took from them.
     fn set_headroom(&mut self) {
@@ -1907,6 +1993,8 @@ impl Realm {
 
     /// Thresholds for the next cycle, from the heap left by this one.
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
+        let was_exact = std::mem::take(&mut self.gcx.exact_running);
+        self.gcx.exact_soon &= self.gcx.exact_owed.is_some();
         self.flush_stress();
         let keyed = self.heap.withheld();
         if !keyed.is_empty() && self.on_keyed_collected.is_none_or(|forget| forget(self, &keyed)) {
@@ -1919,9 +2007,10 @@ impl Realm {
         // slot numbers that were just in use (the objects made at the end of the
         // burst, mostly garbage by the time the next cycle runs): one more cycle
         // then lets the table's empty tail go. Never a second one for that, and
-        // none once a follow-up has run.
-        let was_followup = std::mem::take(&mut self.gc_followup);
-        if self.gc_followup_enabled && !was_followup && freed >= GC_FOLLOWUP_MIN_FREED && self.heap.live_count * 8 <= self.heap.len() {
+        // none once a follow-up has run. (The cycle owed after one that read the
+        // stack does not count as one: it frees what that one left of the burst.)
+        let pending = std::mem::take(&mut self.gc_followup);
+        if self.gc_followup_enabled && (!pending || was_exact) && (pending || freed >= GC_FOLLOWUP_MIN_FREED) && self.heap.live_count * 8 <= self.heap.len() {
             self.gc_followup = true;
         }
         let g = self.gcx.growth;
@@ -2152,7 +2241,7 @@ impl Realm {
         if self.compactor.is_some() && self.frames.is_empty() && self.native_depth == 0 && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !self.gc_due_now() {
             self.paced_compaction_slice();
         }
-        if !self.gc_due_now() || self.gcx.no_gc {
+        if !self.gc_due_now() || self.gcx.no_gc || self.exact_cycle_first() {
             return;
         }
         if !self.gcx.incremental {
@@ -2161,6 +2250,27 @@ impl Realm {
         }
         let slice = self.gcx.slice;
         self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + slice), false);
+    }
+
+    /// A cycle is due while something runs, and the last one read the stack: one
+    /// more like it would keep what that one kept wrongly, and what was made
+    /// since. So it waits for the end of the task, with exact roots then, unless
+    /// the task goes on to allocate much more (the object table does not shrink
+    /// as easily as the rest: it has the least room).
+    fn exact_cycle_first(&mut self) -> bool {
+        if self.gcx.exact_owed.is_none() || !self.something_runs() {
+            return false;
+        }
+        let (objects, bytes) = self.gc_trigger();
+        let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
+        if self.heap.allocated_since_gc > objects + objects / 4 || grown > bytes + bytes / 2 || self.gc_external_bytes > 2 * self.gc_bytes_budget.max(GC_EXTERNAL_MIN_BYTES) {
+            return false;
+        }
+        self.gcx.exact_soon = true;
+        // (That cycle answers these: while they stand, each call of a native looks again.)
+        self.gc_requested = false;
+        self.gc_external_due = false;
+        true
     }
 
     /// One short slice of the compaction pass started after a paced cycle
@@ -2237,7 +2347,7 @@ impl Realm {
         loop {
             let now = std::time::Instant::now();
             if deadline <= now + GC_IDLE_MIN {
-                return self.heap.phase() != crate::heap::GcPhase::Idle || self.compactor.is_some();
+                return self.heap.phase() != crate::heap::GcPhase::Idle || self.compactor.is_some() || self.gcx.exact_owed.is_some();
             }
             if self.heap.phase() == crate::heap::GcPhase::Idle {
                 if let Some(mut c) = self.compactor.take() {
@@ -2252,7 +2362,7 @@ impl Realm {
                         self.last_compaction = Some(c.stats);
                         self.compacted_at = self.heap.allocated_total;
                         self.compaction_passes += 1;
-                        return false;
+                        return self.gcx.exact_owed.is_some();
                     }
                     self.compactor = Some(c);
                     return true;
@@ -2261,7 +2371,7 @@ impl Realm {
                     self.gc_trim_pending = false;
                     self.heap.trim_slots();
                 }
-                if !self.gc_idle_requested && !self.gc_followup && !self.gc_due(1, 2) {
+                if !self.gc_idle_requested && !self.gc_followup && self.gcx.exact_owed.is_none() && !self.gc_due(1, 2) {
                     return false;
                 }
             }
@@ -2271,7 +2381,13 @@ impl Realm {
                     // (the next idle call would do it, but may not come).
                     self.gc_trim_pending = false;
                     self.heap.trim_slots();
-                    return false;
+                    // (A host that is told that nothing is left may not come back.)
+                    return self.gcx.exact_owed.is_some();
+                }
+                if self.gcx.exact_owed.is_some() {
+                    // The cycle that ended was under way when this one was asked for, and
+                    // had roots from the stack: the one asked for has exact ones.
+                    continue;
                 }
                 self.gc_idle_requested = false;
                 self.heap.shrink_slots();

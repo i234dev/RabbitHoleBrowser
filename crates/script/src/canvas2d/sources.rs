@@ -40,7 +40,7 @@ struct Bitmap {
 
 struct Pattern {
     pixels: Pixels,
-    _charge: Charge,
+    charge: Charge,
 }
 
 /// Straight RGBA with its provenance.
@@ -177,6 +177,10 @@ pub(crate) fn canvas_size(realm: &Realm, v: &Value) -> Option<(u32, u32)> {
     canvas_element(realm, v).map(attribute_size)
 }
 
+/// What the budget gives way by when a collection under script did not free
+/// enough: as much again, and a quarter on Android, where memory is short.
+pub(super) const INEXACT_LEAVE: u64 = if cfg!(target_os = "android") { 4 } else { 1 };
+
 /// Before `bytes` are refused for want of budget (`except` being the surface
 /// they replace), collect what garbage holds. `held` are the values still in
 /// use.
@@ -191,17 +195,42 @@ pub(crate) fn make_room(realm: &mut Realm, bytes: u64, except: Option<u32>, held
     }
     let collections = realm.gc_pacing_report()[3];
     let (short, pressure) = store_unsynced(|st| {
-        st.set_lenient(false);
+        st.set_leave(0);
         (bytes > st.room(owner, except), st.pressure(owner, bytes, collections))
     });
     if short || pressure > 1 || collect_always() {
         let collected = realm.collect_in_native(held);
-        store_unsynced(|st| st.set_lenient(short && !collected));
+        let still = short && store_unsynced(|st| bytes > st.room(owner, except));
+        if !collected && short {
+            store_unsynced(|st| st.set_leave(super::budget()));
+        } else if still {
+            // What only looks in use stays until a cycle with exact roots: it
+            // follows this task, and the operation does not wait for it.
+            let looks = kept_by_stack(realm, owner, held);
+            if looks > 0 {
+                realm.hasten_exact_cycle();
+                store_unsynced(|st| st.set_leave(looks.min(super::budget() / INEXACT_LEAVE)));
+            }
+        }
     } else if pressure > 0 {
         // (Done in slices at the script's next safe points.)
         realm.request_collection();
     }
     Room
+}
+
+/// The bytes charged to `owner` for objects that the last collection kept only
+/// for a number on the stack.
+fn kept_by_stack(realm: &mut Realm, owner: u64, held: &[Value]) -> u64 {
+    let (mut bytes, mut canvases) = (0, Vec::new());
+    let Some(total) = store_unsynced(|st| st.held.get(&owner).cloned()) else { return 0 };
+    realm.for_each_kept_by_stack(held, &mut |data| match data.downcast_ref::<Held>() {
+        Some(Held::Canvas { id, .. }) => canvases.push(*id),
+        Some(Held::Bitmap(Bitmap { charge: Some(charge), .. })) if Rc::ptr_eq(&charge.total, &total) => bytes += charge.bytes,
+        Some(Held::Pattern(Pattern { charge, .. })) if Rc::ptr_eq(&charge.total, &total) => bytes += charge.bytes,
+        _ => {}
+    });
+    bytes + store_unsynced(|st| canvases.iter().filter_map(|id| st.surfaces.get(id)).filter(|s| s.owner == owner).filter_map(|s| s.charge.as_ref()).map(|c| c.bytes).sum::<u64>())
 }
 
 /// Held by the operation [`make_room`] was asked for: a budget that gave way
@@ -211,7 +240,7 @@ pub(crate) struct Room;
 
 impl Drop for Room {
     fn drop(&mut self) {
-        store_unsynced(|st| st.set_lenient(false));
+        store_unsynced(|st| st.set_leave(0));
     }
 }
 
@@ -767,7 +796,7 @@ fn pattern_new(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         let before = charged();
         let Some(charge) = store(|st| st.charge(owner, pixels.rgba.len() as u64)) else { return Ok(Value::Null) };
         account(realm, before);
-        realm.set_slot(obj, Box::new(Held::Pattern(Pattern { pixels, _charge: charge })));
+        realm.set_slot(obj, Box::new(Held::Pattern(Pattern { pixels, charge })));
     }
     // (Made last: a collection above would free it.)
     Ok(size_object(realm, &shape, natural.as_ref()))

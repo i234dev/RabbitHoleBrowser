@@ -522,6 +522,7 @@ impl ScriptHost {
             return;
         }
         realm.gc_idle(std::time::Instant::now() + budget);
+        realm.gc_after_task();
     }
 
     /// A collection cycle of this worker's heap has started and is not over.
@@ -532,7 +533,7 @@ impl ScriptHost {
     /// Collector work is left for this worker's heap: a cycle under way, or the
     /// one more cycle that follows a big one (it needs ticks to be offered).
     pub(crate) fn gc_work_pending(&self) -> bool {
-        self.agent.realm_mut().gc_idle_slices_work() && (self.gc_cycle_running() || self.agent.realm_mut().gc_followup_pending())
+        self.agent.realm_mut().gc_idle_slices_work() && (self.gc_cycle_running() || self.agent.realm_mut().gc_followup_pending() || self.agent.realm_mut().exact_cycle_pending())
     }
 
     /// Idle-time collector work for the workers' heaps (see `Realm::gc_idle`,

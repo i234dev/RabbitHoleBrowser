@@ -1938,12 +1938,63 @@ impl Heap {
         self.marking = true;
     }
 
+    /// Call `f` with the host data of the objects that `roots` do not reach.
+    /// Between cycles: it marks, and frees nothing.
+    pub(crate) fn visit_unreached(&mut self, roots: &[ObjectId], f: &mut dyn FnMut(&dyn Any)) {
+        debug_assert!(self.phase == GcPhase::Idle);
+        self.marks.clear();
+        self.marks.resize(self.objects.len(), WHITE);
+        self.grey.clear();
+        self.weak.clear();
+        self.ephemerons.clear();
+        for &r in roots {
+            if self.objects.get(r.0 as usize).is_some_and(|o| o.is_some()) {
+                shade(&mut self.marks, &mut self.grey, r);
+            }
+        }
+        self.mark_reached(&mut GcBudget::unlimited());
+        self.weak_realms.clear();
+        for (o, _) in self.objects.iter().zip(&self.marks).filter(|(_, &m)| m == WHITE) {
+            if let Some(Object { kind: ObjectKind::Host(data), .. }) = o {
+                f(&**data);
+            }
+        }
+    }
+
     /// Mark within `budget`; `true` once marking is complete (the cycle
     /// then sweeps).
     pub fn mark_step(&mut self, budget: &mut GcBudget) -> bool {
         if self.phase != GcPhase::Marking {
             return true;
         }
+        if !self.mark_reached(budget) {
+            return false;
+        }
+        #[cfg(feature = "gc-detector")]
+        if self.quarantine.is_some() {
+            self.quarantine_check();
+        }
+        self.marking = false;
+        self.phase = GcPhase::Sweeping;
+        let Heap { links, marks, .. } = self;
+        links.retain(|(owner, _)| marks[owner.0 as usize] != WHITE);
+        if links.capacity() > 4 * links.len() + 1024 { links.shrink_to(2 * links.len()); }
+        // Weak realms whose functions were not reached.
+        for (r, roots) in self.weak_realms.iter_mut().enumerate() {
+            if roots.take().is_some() {
+                self.dead_realms.push(r as u16);
+            }
+        }
+        self.weak_realms.clear();
+        self.sweep_at = 0;
+        self.sweep_end = self.objects.len();
+        self.swept.clear();
+        self.withheld_before = self.withheld.len();
+        true
+    }
+
+    /// Mark what the grey objects reach, within `budget`; `true` once none is left.
+    fn mark_reached(&mut self, budget: &mut GcBudget) -> bool {
         // Objects taken from the grey stack wait in a short queue before
         // being scanned: their slot is prefetched when they enter it and
         // their parts (property storage, boxed kind) half-way through, so
@@ -2049,30 +2100,9 @@ impl Heap {
                 }
             }
             if grey.is_empty() {
-                break;
+                return true;
             }
         }
-        #[cfg(feature = "gc-detector")]
-        if self.quarantine.is_some() {
-            self.quarantine_check();
-        }
-        self.marking = false;
-        self.phase = GcPhase::Sweeping;
-        let Heap { links, marks, .. } = self;
-        links.retain(|(owner, _)| marks[owner.0 as usize] != WHITE);
-        if links.capacity() > 4 * links.len() + 1024 { links.shrink_to(2 * links.len()); }
-        // Weak realms whose functions were not reached.
-        for (r, roots) in self.weak_realms.iter_mut().enumerate() {
-            if roots.take().is_some() {
-                self.dead_realms.push(r as u16);
-            }
-        }
-        self.weak_realms.clear();
-        self.sweep_at = 0;
-        self.sweep_end = self.objects.len();
-        self.swept.clear();
-        self.withheld_before = self.withheld.len();
-        true
     }
 
     /// Sweep within `budget`: free unmarked objects, drop the entries of

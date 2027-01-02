@@ -849,18 +849,37 @@ pub(crate) fn release_document(realm: &mut Realm, state: &Rc<RefCell<HostState>>
     drop((imports, reactions));
 }
 
-/// The host of realm `index` is gone: the realm (and the host objects that
-/// live with it: its setup's roots, node wrappers, prototypes) lives on
-/// only while something can still run its code (see
-/// `Realm::set_realm_weak`).
-pub(crate) fn make_weak(realm: &mut Realm, index: u16, state: &Rc<RefCell<HostState>>) {
-    let Ok(st) = state.try_borrow() else { return };
+/// The host objects that live with the realm of `st`: its setup's roots, node wrappers and prototypes.
+fn host_objects(st: &HostState) -> std::collections::HashSet<rabbithole_js::ObjectId> {
     let mut own: std::collections::HashSet<rabbithole_js::ObjectId> = st.own_roots.iter().copied().collect();
     own.extend(st.wrappers.values().copied());
     own.extend(st.protos.values().copied());
     own.extend(st.child_lists.values().map(|list| list.array));
     own.insert(st.root_array);
     own.insert(st.document_obj);
+    own
+}
+
+/// The roots that the setup of the realm `serial` left from `start` on, without
+/// those of other realms made meanwhile (a frame's setup can need the realm of
+/// its parent): these must outlive this one.
+pub(crate) fn setup_roots(realm: &Realm, start: usize, serial: u64) -> Vec<rabbithole_js::ObjectId> {
+    let table = table(realm);
+    // (The first realm of an agent makes the map of live ranges, which stays with the agent.)
+    let mut others: std::collections::HashSet<rabbithole_js::ObjectId> = table.and_then(|table| table.live_range_states).into_iter().collect();
+    for entry in table.iter().flat_map(|table| table.entries.iter().flatten()).filter(|entry| entry.serial > serial) {
+        others.extend(host_objects(&entry.state.borrow()));
+    }
+    realm.extra_roots.get(start..).unwrap_or(&[]).iter().filter_map(|v| v.as_object()).filter(|id| !others.contains(id)).collect()
+}
+
+/// The host of realm `index` is gone: the realm (and the host objects that
+/// live with it: its setup's roots, node wrappers, prototypes) lives on
+/// only while something can still run its code (see
+/// `Realm::set_realm_weak`).
+pub(crate) fn make_weak(realm: &mut Realm, index: u16, state: &Rc<RefCell<HostState>>) {
+    let Ok(st) = state.try_borrow() else { return };
+    let own = host_objects(&st);
     drop(st);
     realm.extra_roots.retain(|v| !v.as_object().is_some_and(|o| own.contains(&o)));
     realm.set_realm_weak(index, own.into_iter().collect());

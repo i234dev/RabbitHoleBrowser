@@ -255,7 +255,9 @@ fn temporaries_inside_native_callbacks_are_not_refused() {
     sort: async () => { await settle(); let read = 0, n = 0; [3, 1, 2, 5, 4, 7, 6, 9, 8].sort((a, b) => { if (n++ < 8) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return a - b; }); return read; },
     after: async () => { await settle(); let read = 0; for (let i = 0; i < 6; i++) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
 "#;
-    let settle = "async function settle() { await new Promise(r => setTimeout(r, 0)); const x = new OffscreenCanvas(8192, 8192).getContext('2d'); x.fillRect(0, 0, 1, 1); if (x.getImageData(0, 0, 1, 1).data[3] !== 255) throw new Error('the budget is not empty'); x.canvas.width = 0; }\n";
+    // (A number on the stack can keep a canvas of the case before, and the budget gives way by it:
+    // it goes with the cycle that follows, and the second time the budget is empty.)
+    let settle = "async function settle() { for (let turn = 0; turn < 2; turn++) { for (let i = 0; i < 40; i++) await new Promise(r => setTimeout(r, 2)); const x = new OffscreenCanvas(8192, 8192).getContext('2d'); x.fillRect(0, 0, 1, 1); if (x.getImageData(0, 0, 1, 1).data[3] !== 255) throw new Error('the budget is not empty'); x.canvas.width = 0; } for (let i = 0; i < 40; i++) await new Promise(r => setTimeout(r, 2)); }\n";
     let source = page(cases).replacen("async function main", &format!("{settle}async function main"), 1);
     assert_eq!(run(&source), ["map:8", "forEach:8", "sort:8", "after:6"]);
 }

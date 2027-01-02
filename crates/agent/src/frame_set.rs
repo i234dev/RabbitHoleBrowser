@@ -32,6 +32,10 @@ fn page_by_id(page: &Page, id: u64) -> Option<&Page> {
 }
 
 impl FrameSet {
+    pub(crate) fn finish_owed_gc(&mut self, engine: &Engine, deadline: std::time::Instant) -> bool {
+        self.root.as_mut().is_some_and(|page| engine.finish_owed_gc(page, deadline))
+    }
+
     pub fn from_page(page: Page) -> Self {
         let entry=Entry { id:page.frame_id, parent:None, document:page.doc.weak_identity() };
         Self { root:Some(page), entries:vec![entry] }

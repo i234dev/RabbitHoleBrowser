@@ -6,6 +6,7 @@
 mod autocookies;
 mod bookmarks;
 mod cli;
+mod commands;
 mod gui;
 mod history;
 mod mcp;

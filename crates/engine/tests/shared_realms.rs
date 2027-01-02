@@ -489,6 +489,33 @@ fn removed_frames_keep_their_objects_but_lose_their_document() {
     assert_eq!(eval(&e, &mut page, "try { inner.textContent = 'x'; } catch (e) {} String(document.body.textContent.includes('x'))"), "false");
 }
 
+/// A page without scripts gets its realm while the one of a frame is set up,
+/// when the frame's handler is the first script to run. What the page's realm
+/// needs is not the frame's: it stays when the frame is removed.
+#[test]
+fn a_page_outlives_the_frame_whose_script_ran_first() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, r#"<style>body{margin:0}iframe{display:block;border:0;width:300px;height:200px}</style>
+        <iframe id="f" srcdoc="<style>body{margin:0}button{display:block;width:200px;height:100px}</style><button onclick='parent.document.title = 1'>go</button>"></iframe>"#);
+    engine.pointer_down(&mut page, 20.0, 20.0, 0, Default::default());
+    engine.pointer_up(&mut page, 20.0, 20.0, 0, Default::default());
+    settle(&engine, &mut page);
+    assert_eq!(page.doc.title().as_deref(), Some("1"), "the click ran the handler in the frame");
+    eval(&engine, &mut page, "document.getElementById('f').remove()");
+    settle(&engine, &mut page);
+    for _ in 0..2 {
+        page.collect_garbage();
+    }
+    // A long task is reported to a function that only the page's realm holds.
+    assert_eq!(eval(&engine, &mut page, "var t = Date.now(); while (Date.now() - t < 80) {} 'done'"), "done");
+    assert_eq!(eval(&engine, &mut page, "var d = document.createElement('div'); d.innerHTML = '<p>a</p>'; d.attributes.length + d.firstChild.localName"), "0p");
+    // The frame's realm was the first of the heap and is gone: new frames get realms of their own.
+    eval(&engine, &mut page, "for (const id of ['g', 'h']) { const e = document.createElement('iframe'); e.id = id; e.srcdoc = '<p>' + id; document.body.append(e); }");
+    settle(&engine, &mut page);
+    let own = "var g = document.getElementById('g'), h = document.getElementById('h'); [g.contentDocument === document, h.contentDocument === document, g.contentWindow.Array === h.contentWindow.Array, g.contentWindow.Array === Array, h.contentWindow.Array === Array, g.contentDocument.body.textContent, h.contentDocument.body.textContent, frames.length].join()";
+    assert_eq!(eval(&engine, &mut page, own), "false,false,false,false,false,g,h,2");
+}
+
 #[test]
 fn cross_origin_frames_get_no_objects() {
     let mut e = engine();

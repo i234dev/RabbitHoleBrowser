@@ -313,6 +313,18 @@ pub fn short_url(u: &str) -> String {
 }
 
 impl Agent {
+    /// Collector work that is owed, for about `slice`; returns whether more
+    /// remains. For the time between two commands: the pages have no other
+    /// idle time.
+    pub fn rest(&mut self, slice: Duration) -> bool {
+        let deadline = std::time::Instant::now() + slice;
+        let mut more = false;
+        for tab in &mut self.tabs {
+            more |= tab.frames.finish_owed_gc(&self.engine, deadline);
+        }
+        more
+    }
+
     pub fn new(cfg: Config) -> Agent {
         let mut engine = if cfg.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.system_generics = cfg.system_fonts;

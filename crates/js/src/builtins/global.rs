@@ -443,10 +443,11 @@ fn inspect_held(realm: &mut Realm, v: &Value, depth: usize) -> String {
             }
             match &realm.obj(id).kind {
                 ObjectKind::Array { .. } => {
-                    let items = realm.create_list_from_array_like(v.clone()).unwrap_or_default();
-                    // (Taken off again with `v`.)
+                    let mut items = realm.create_list_from_array_like(v.clone()).unwrap_or_default();
+                    // (Only these are printed. Taken off again with `v`.)
+                    items.truncate(100);
                     realm.native_roots.extend(items.iter().cloned());
-                    let parts: Vec<String> = items.iter().take(100).map(|x| inspect(realm, x, depth + 1)).collect();
+                    let parts: Vec<String> = items.iter().map(|x| inspect(realm, x, depth + 1)).collect();
                     format!("[ {} ]", parts.join(", "))
                 }
                 ObjectKind::Error => realm.error_to_string(v),

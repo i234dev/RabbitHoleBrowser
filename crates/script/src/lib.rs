@@ -728,7 +728,8 @@ impl ScriptHost {
             Some(agent) if worker.is_none() => {
                 // The first realm of an agent made ahead of its document
                 // (see `Agent::new_for_page`) is this document's.
-                let unclaimed = agent::table(agent.realm_mut()).is_some_and(|t| t.entries.first().is_none_or(Option::is_none));
+                // (Not once it had one: a collected realm's number is given out again by `create_realm`.)
+                let unclaimed = agent::table(agent.realm_mut()).is_some_and(|t| t.entries.is_empty());
                 let index = if unclaimed { 0 } else { agent.realm_mut().create_realm() };
                 (agent.clone(), index)
             }
@@ -983,9 +984,7 @@ impl ScriptHost {
         }
         {
             let realm = host.agent.realm_mut();
-            // (The first realm of an agent makes the map of live ranges, which stays with the agent.)
-            let of_agent = agent::table(realm).and_then(|table| table.live_range_states);
-            let own: Vec<rabbithole_js::ObjectId> = realm.extra_roots.get(roots_before..).unwrap_or(&[]).iter().filter_map(|v| v.as_object()).filter(|id| Some(*id) != of_agent).collect();
+            let own = agent::setup_roots(realm, roots_before, serial);
             host.state.borrow_mut().own_roots = own;
             realm.switch_realm(outer_realm);
             realm.back_to_realm(left);
@@ -2337,6 +2336,21 @@ impl ScriptHost {
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
         canvas2d::reap();
         self.agent.realm_mut().gc_idle(deadline)
+    }
+
+    /// The cycle that is owed to this host's heap and its workers', to its end
+    /// or until `deadline`. Returns whether more remains.
+    pub fn finish_owed_gc(&mut self, deadline: std::time::Instant) -> bool {
+        let mut more = self.agent.realm_mut().finish_owed_gc(deadline);
+        self.for_each_worker_realm(&mut |_, realm| more |= realm.finish_owed_gc(deadline));
+        canvas2d::reap();
+        more
+    }
+
+    /// Collector work after a task, when idle time did not bring it (see
+    /// `Realm::gc_after_task`).
+    pub fn gc_after_task(&mut self) {
+        self.agent.realm_mut().gc_after_task();
     }
 
     /// Request one full collection in idle time (see

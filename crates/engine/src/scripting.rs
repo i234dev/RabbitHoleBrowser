@@ -3617,7 +3617,11 @@ impl Engine {
     /// Run due timers, rAF callbacks and microtasks. Call from the UI loop;
     /// `Page::next_script_due` says when the next call is needed.
     pub fn tick(&self, page: &mut Page) -> ScriptOutcome {
-        self.tick_tasks(page, None).1
+        let out = self.tick_tasks(page, None).1;
+        if let Some(host) = page.script.host.as_mut() {
+            host.gc_after_task();
+        }
+        out
     }
 
     /// HTML "update the rendering" before painting a frame: the Resize /
@@ -3844,6 +3848,20 @@ impl Engine {
         for c in page.frames.children.iter_mut() {
             if let Some(child) = c.page.as_mut() {
                 more |= self.idle_gc(child, deadline);
+            }
+        }
+        more
+    }
+
+    /// For embedders without idle time, when nothing is waited for: the
+    /// collection cycle that is owed after one under script (see
+    /// `Realm::gc_after_task`), to its end or until `deadline`. Returns
+    /// whether more remains.
+    pub fn finish_owed_gc(&self, page: &mut Page, deadline: std::time::Instant) -> bool {
+        let mut more = page.script.host.as_mut().is_some_and(|h| h.finish_owed_gc(deadline));
+        for c in page.frames.children.iter_mut() {
+            if let Some(child) = c.page.as_mut() {
+                more |= self.finish_owed_gc(child, deadline);
             }
         }
         more

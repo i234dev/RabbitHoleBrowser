@@ -851,7 +851,16 @@ pub fn quarantine_cache() {
 /// Live bytes must have fallen this far from their high mark since the last
 /// pool-return round to start another (see [`pool_return_tick`]).
 const RETURN_MIN_FALL: isize = 8 << 20;
+/// When they fell this far, in one round or several, the system allocator is
+/// told to return what it keeps of the large blocks, too.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRIM_MIN_FALL: isize = 64 << 20;
+/// How far they fell in the rounds since that was last done.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static UNTRIMMED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const RETURN_MIN_INTERVAL_MS: u64 = 2_000;
+/// The last round that was due did not start: another reclaim ran.
+static RETURN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const RETURN_BACKOFF_MS: u64 = 30_000;
 /// A round starts no sooner than this many times what the last one took.
 const RETURN_SHARE: u64 = 20;
@@ -891,6 +900,32 @@ fn mono_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// How long until [`pool_return_tick`] starts the round it put off because the
+/// last one was too recent; None: live bytes have not fallen. For a thread
+/// that sleeps until something happens: nothing else would call it again.
+pub fn pool_return_due() -> Option<std::time::Duration> {
+    if HIGH_LIVE.load(Ordering::Relaxed) - process_bytes_in_use() < RETURN_MIN_FALL {
+        return None;
+    }
+    let since = mono_ms().saturating_sub(LAST_RETURN_MS.load(Ordering::Relaxed));
+    let left = return_wait(LAST_RETURN_TOOK_MS.load(Ordering::Relaxed), false).saturating_sub(since);
+    // (Another reclaim runs, which can take seconds: no busy waiting.)
+    let least = if RETURN_REFUSED.load(Ordering::Relaxed) { RETURN_MIN_INTERVAL_MS } else { 100 };
+    Some(std::time::Duration::from_millis(left.max(least)))
+}
+
+/// Make glibc give back the free pages inside its heaps. Once it had to free a
+/// large block with `munmap` it serves the next ones of up to 32 MB from there,
+/// and it returns only the free end of each heap by itself. (macOS: [`large`].)
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_system_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: a plain libc call; any thread may make it at any time.
+    unsafe { malloc_trim(0) };
+}
+
 /// The policy that gives freed memory back to the OS without a request from a
 /// page navigation: call it from a thread's idle tick or after it freed a lot
 /// (a frame removed, a collection). Cheap when nothing is due (a few atomic
@@ -917,12 +952,20 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
     if last != 0 && now.saturating_sub(last) < wait {
         return false;
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let fall = high - live;
     let wrapped = move |st: ReclaimStats, took: std::time::Duration| {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if UNTRIMMED.fetch_add(fall, Ordering::Relaxed) + fall >= TRIM_MIN_FALL {
+            UNTRIMMED.store(0, Ordering::Relaxed);
+            trim_system_heap();
+        }
         LAST_RETURN_EMPTY.store(st.released_chunks == 0 && st.decommitted_pages == 0, Ordering::Relaxed);
         LAST_RETURN_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
         done(st, took)
     };
     let started = bg::start(Box::new(wrapped), true, return_reserve(LAST_RETURN_TOOK_MS.load(Ordering::Relaxed)));
+    RETURN_REFUSED.store(!started, Ordering::Relaxed);
     if !started {
         return false;
     }
@@ -1628,7 +1671,7 @@ unsafe impl GlobalAlloc for RhAlloc {
         }
         check_large(layout.size());
         account(layout.size() as isize);
-        let p = System.alloc(layout);
+        let p = large::alloc(layout);
         sample::on_alloc(p, layout.size());
         p
     }
@@ -1646,7 +1689,7 @@ unsafe impl GlobalAlloc for RhAlloc {
         // pages are already zero and are not touched until used).
         check_large(layout.size());
         account(layout.size() as isize);
-        let p = System.alloc_zeroed(layout);
+        let p = large::alloc_zeroed(layout);
         sample::on_alloc(p, layout.size());
         p
     }
@@ -1675,7 +1718,7 @@ unsafe impl GlobalAlloc for RhAlloc {
             return;
         }
         account(-(layout.size() as isize));
-        System.dealloc(p, layout)
+        large::dealloc(p, layout)
     }
 
     #[inline]
@@ -1696,11 +1739,14 @@ unsafe impl GlobalAlloc for RhAlloc {
         check_large(new_size);
         account(new_size as isize - layout.size() as isize);
         sample::on_free(p);
-        let q = System.realloc(p, layout, new_size);
+        let q = large::realloc(p, layout, new_size);
         sample::on_alloc(q, new_size);
         q
     }
 }
+
+#[path = "alloc_large.rs"]
+mod large;
 
 #[path = "alloc_sample.rs"]
 mod sample;

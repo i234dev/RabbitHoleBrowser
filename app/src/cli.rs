@@ -838,20 +838,18 @@ pub fn agent(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    use std::io::{BufRead, IsTerminal};
+    use std::io::IsTerminal;
     let tty = std::io::stdin().is_terminal();
     if tty {
         eprintln!("rabbithole agent — tools: {} (help, quit)", agent.cfg.tools.names().join(", "));
     }
-    let stdin = std::io::stdin();
+    let commands = crate::commands::Commands::read(std::io::stdin())?;
     loop {
         if tty {
             eprint!("> ");
         }
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            break;
-        }
+        let Some(line) = commands.next(|slice| agent.rest(slice)) else { break };
+        let line = line.map_err(|e| e.to_string())?;
         if !run_line(&mut agent, &line) {
             break;
         }

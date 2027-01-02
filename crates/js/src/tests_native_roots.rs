@@ -26,6 +26,8 @@ fn realm(stress: u8, scan: bool, jit: Option<u32>) -> Realm {
     #[cfg(not(feature = "jit"))]
     let _ = jit;
     realm.eval(JUNK, "native_roots.js").unwrap();
+    // (The environment may have had a cycle start while the realm was made, and another owed.)
+    realm.gc();
     realm
 }
 
@@ -233,4 +235,169 @@ fn where_the_stack_is_unknown_endless_allocation_is_stopped() {
     assert!(r.gc_idle(std::time::Instant::now() + std::time::Duration::from_secs(60)) || r.heap.live_objects() < live / 10);
     assert!(r.heap.live_objects() < live / 10);
     assert_eq!(r.eval("junk()", "native_roots.js").unwrap().as_number(), Some(200.0));
+}
+
+/// A number on the stack that equals an object's keeps it in every cycle that starts under script.
+/// One cycle with exact roots follows, in idle time or between tasks, and only one.
+#[test]
+fn a_cycle_with_exact_roots_follows_one_that_read_the_stack() {
+    for idle in [true, false] {
+        let mut r = realm(0, true, None);
+        let id = make(&mut r, 7);
+        let number = black_box([id.0 as u64; 3]);
+        for _ in 0..3 {
+            let before = r.heap.gc_cycles;
+            r.request_collection();
+            while r.heap.gc_cycles == before || r.gc_in_progress() {
+                r.eval("junk()", "native_roots.js").unwrap();
+            }
+            assert!(r.stack_was_read() && is(&r, id, 7));
+        }
+        assert!(r.exact_cycle_pending());
+        let more = |r: &mut Realm| {
+            if idle {
+                while r.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(20)) {}
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(260));
+                // (A slice ends by the clock: on a loaded machine the cycle needs several times as many.)
+                for n in 0..100_000 {
+                    r.gc_after_task();
+                    if n >= 1000 && !r.exact_cycle_pending() {
+                        break;
+                    }
+                }
+            }
+        };
+        more(&mut r);
+        assert!(!r.heap.in_use(id), "the number still keeps it (idle: {idle})");
+        black_box(&number);
+        let cycles = r.heap.gc_cycles;
+        assert!(!r.exact_cycle_pending());
+        more(&mut r);
+        assert_eq!(r.heap.gc_cycles, cycles);
+    }
+}
+
+/// While that cycle is owed, the next one that is due under script waits for the end of the task
+/// and has exact roots; a task that goes on allocating is not left without one.
+#[test]
+fn the_next_cycle_waits_for_the_end_of_the_task() {
+    let mut r = realm(0, true, None);
+    // (The room that a busy script gets between two cycles depends on how long they take.)
+    r.gc_headroom_enabled = false;
+    let id = make(&mut r, 7);
+    let number = black_box([id.0 as u64; 3]);
+    let before = r.heap.gc_cycles;
+    r.request_collection();
+    while r.heap.gc_cycles == before || r.gc_in_progress() {
+        r.eval("junk()", "native_roots.js").unwrap();
+    }
+    assert!(r.stack_was_read() && r.exact_cycle_pending());
+    let before = r.heap.gc_cycles;
+    r.request_collection();
+    r.eval("junk()", "native_roots.js").unwrap();
+    assert!(r.heap.gc_cycles == before && !r.gc_in_progress() && is(&r, id, 7));
+    // (No 250 ms: it was due.)
+    for _ in 0..1000 {
+        r.gc_after_task();
+    }
+    assert!(r.heap.gc_cycles == before + 1 && !r.heap.in_use(id) && !r.exact_cycle_pending());
+    black_box(&number);
+    // One long task: cycles start in it all the same.
+    let before = r.heap.gc_cycles;
+    r.eval("for (let i = 0; i < 20000; i++) junk();", "native_roots.js").unwrap();
+    assert!(r.heap.gc_cycles > before + 2, "{} cycles", r.heap.gc_cycles - before);
+}
+
+/// What only a number on the stack keeps is told apart from what script uses.
+#[test]
+fn what_only_the_stack_keeps_is_told_apart() {
+    let mut r = realm(0, true, None);
+    let host = |r: &mut Realm, n: u32| {
+        let o = r.new_object();
+        r.set_slot(o, Box::new(n));
+        o
+    };
+    let (used, left) = (host(&mut r, 1), host(&mut r, 2));
+    r.define_global("used", Value::Object(used));
+    let number = black_box([left.0 as u64; 3]);
+    r.gcx.stack_roots = 1;
+    let mut seen: Vec<u32> = Vec::new();
+    r.for_each_kept_by_stack(&[], &mut |data| seen.extend(data.downcast_ref::<u32>()));
+    assert_eq!(seen, [2]);
+    seen.clear();
+    r.for_each_kept_by_stack(&[Value::Object(left)], &mut |data| seen.extend(data.downcast_ref::<u32>()));
+    assert!(seen.is_empty() && r.heap.in_use(left));
+    black_box(&number);
+}
+
+/// Idle time that ends a cycle that read the stack has more to do: the host may sleep after it.
+#[test]
+fn idle_time_goes_on_to_the_cycle_that_is_owed() {
+    let mut r = realm(0, true, None);
+    let id = make(&mut r, 7);
+    let number = black_box([id.0 as u64; 3]);
+    r.eval("var kept = []; for (let i = 0; i < 30000; i++) kept.push({ i, a: [i] });", "native_roots.js").unwrap();
+    while r.gc_in_progress() {
+        r.eval("junk()", "native_roots.js").unwrap();
+    }
+    while r.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(20)) {}
+    assert!(!r.exact_cycle_pending());
+    let id = { let _ = id; make(&mut r, 8) };
+    let number = black_box([number[0], id.0 as u64, id.0 as u64]);
+    r.gcx.slice = std::time::Duration::ZERO;
+    r.request_collection();
+    while !r.gc_in_progress() {
+        r.eval("junk()", "native_roots.js").unwrap();
+    }
+    assert!(r.stack_was_read() && r.exact_cycle_pending());
+    while r.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(20)) {}
+    assert!(!r.exact_cycle_pending() && !r.heap.in_use(id), "idle time ended with a cycle owed");
+    black_box(&number);
+}
+
+/// A collection asked for in idle time has exact roots, also when a cycle that read the stack was
+/// under way: that one does not stand for it.
+#[test]
+fn a_cycle_under_way_is_not_the_one_asked_for() {
+    let mut r = realm(0, true, None);
+    let id = make(&mut r, 7);
+    let number = black_box([id.0 as u64; 3]);
+    r.gcx.slice = std::time::Duration::ZERO;
+    r.request_collection();
+    while !r.gc_in_progress() {
+        r.eval("junk()", "native_roots.js").unwrap();
+    }
+    assert!(r.stack_was_read());
+    r.request_idle_gc();
+    while r.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(20)) {}
+    assert!(!r.heap.in_use(id) && !r.exact_cycle_pending() && !r.idle_gc_requested() && !r.gc_in_progress());
+    black_box(&number);
+}
+
+/// After a burst one more cycle lets the end of the table go; the one owed after a cycle that read
+/// the stack does not take its place.
+#[test]
+fn the_cycle_owed_is_not_the_one_that_follows_a_burst() {
+    let mut r = realm(0, true, None);
+    r.gc_followup_enabled = true;
+    r.gc_enabled = false;
+    let id = make(&mut r, 7);
+    let number = black_box([id.0 as u64; 3]);
+    r.eval("var k = []; for (let i = 0; i < 150000; i++) k.push({ i }); k = null;", "native_roots.js").unwrap();
+    r.gc_enabled = true;
+    let before = r.heap.gc_cycles;
+    r.request_collection();
+    while r.heap.gc_cycles == before || r.gc_in_progress() {
+        r.eval("junk()", "native_roots.js").unwrap();
+    }
+    assert!(r.stack_was_read() && r.exact_cycle_pending() && r.gc_followup_pending());
+    r.hasten_exact_cycle();
+    while r.exact_cycle_pending() {
+        r.gc_after_task();
+    }
+    assert!(!r.heap.in_use(id) && r.gc_followup_pending());
+    while r.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(20)) {}
+    assert!(!r.gc_followup_pending() && !r.exact_cycle_pending());
+    black_box(&number);
 }

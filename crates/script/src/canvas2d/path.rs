@@ -331,8 +331,17 @@ fn reserve(realm: &mut Realm, v: &Value, more: usize, args: &[Value]) -> JsResul
         // (Where nothing can be collected, as in a comparison function of
         // `sort`, the limit gives way.)
         let held = [args, std::slice::from_ref(v)].concat();
-        let limit = if realm.collect_in_native(&held) { limit } else { limit * 2 };
-        fits = path_mut(realm, v).is_some_and(|p| p.reserve(more, limit));
+        let collected = realm.collect_in_native(&held);
+        fits = path_mut(realm, v).is_some_and(|p| p.reserve(more, if collected { limit } else { limit * 2 }));
+        if !fits && collected {
+            // (It may have kept paths that only look in use.)
+            let mut looks = 0;
+            realm.for_each_kept_by_stack(&held, &mut |data| looks += data.downcast_ref::<Path>().map_or(0, |p| (p.room.0 * std::mem::size_of::<f64>()) as u64));
+            if looks > 0 {
+                realm.hasten_exact_cycle();
+                fits = path_mut(realm, v).is_some_and(|p| p.reserve(more, limit + looks.min(limit / super::sources::INEXACT_LEAVE)));
+            }
+        }
     }
     if !fits {
         return Err(too_long(realm));

@@ -50,12 +50,20 @@ impl Traces {
     /// How much of the stack tells two places apart.
     const NEAR: usize = 128 << 10;
 
+    /// Bytes of stack beyond which the place is not taken: a recursion without end.
+    const DEEP: usize = 1 << 20;
+
     #[inline(never)]
     fn here(&mut self) -> Rc<Backtrace> {
         let at = crate::stack::current_sp().next_multiple_of(8);
         let top = *self.top.get_or_insert_with(|| crate::stack::thread_stack_bounds().map_or(0, |(_, high)| high));
         if top <= at {
             return Rc::new(Backtrace::force_capture());
+        }
+        if top - at > Self::DEEP {
+            // (Thousands of frames in each of thousands of cycles fill the memory; a report
+            // still has the script's place and where the object was met.)
+            return self.known.entry(0).or_insert_with(|| Rc::new(Backtrace::disabled())).clone();
         }
         let code = Traces::here as fn(&mut Traces) -> Rc<Backtrace> as usize;
         let mut hash = 0u64;
