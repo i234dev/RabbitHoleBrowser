@@ -1,17 +1,17 @@
 {
-  "browser_version": "0.2.87",
-  "source_revision_before_documentation_commit": "342510715c737a97495a0b07e915a0cb39298eae",
-  "binary": "RabbitHole 0.2.87 candidate, macOS arm64 desktop executable built with the release profile on a MacBook Air M5",
+  "browser_version": "0.2.88",
+  "source_revision_before_documentation_commit": "1066c2c7ed983101d73bd84caf546ae0eb0310e4",
+  "binary": "RabbitHole 0.2.88 candidate, macOS arm64 desktop executable built with the release profile on a MacBook Air M5",
   "profile": "release",
   "jit": "on",
-  "binary_sha256": "cd8d9c6e9c5b62e570460bf5202363097b146180dde33ed352146853d4eb1d44",
+  "binary_sha256": "07ac5f9747f280310bfc1e788d45396f3bd639ba43d3bcd04ff2deb345c97eff",
   "performance_measurement": false,
   "scope": "Internal about:home screenshot taken with the headless screenshot command. Metrics retain their recorded revisions, dates and test conditions.",
-  "visual_review": "Mobius emblem, version 0.2.87, links and the first rows of the compatibility table with the figures of 1 January 2027; nothing cut or misplaced.",
+  "visual_review": "Mobius emblem, version 0.2.88, links and the first rows of the compatibility table with the figures of 2 January 2027; nothing cut or misplaced.",
   "viewport_css_px": [
     1100,
     902
   ],
-  "captured_utc": "2027-01-01T05:25:09Z",
-  "png_sha256": "e1def2527447e201d112de51a9beac856b214b1e32fc6e8f16cbbc2fd7578078"
+  "captured_utc": "2027-01-02T11:10:52Z",
+  "png_sha256": "dec495a6dc964749670910f5aabea6f52ed3de59bbc86aa032d7b3eec8f7e02f"
 }
