@@ -96,7 +96,8 @@ fn a_fast_script_is_not_held_by_a_slow_one() {
 /// before its element have: what it tells this page would be lost.
 #[test]
 fn a_frame_runs_after_the_scripts_before_it() {
-    let html = r#"<iframe srcdoc="<script>parent.before = 1</script>"></iframe><script src=a.js></script>
+    // (An icon of its own: the default one would be asked of the network.)
+    let html = r#"<link rel=icon href="data:,"><iframe srcdoc="<script>parent.before = 1</script>"></iframe><script src=a.js></script>
         <script>addEventListener('message', e => ran.push(e.data))</script>
         <iframe srcdoc="<script>parent.after = 1; parent.postMessage('ready', '*')</script>"></iframe><script src=b.js></script>"#;
     let loaded = loader().load_html(html, Url::parse_absolute("http://a.test/").unwrap(), VIEW);
